@@ -21,7 +21,7 @@
 
       <div class="workspace-bar" role="group" aria-label="Working folder">
         <span class="ws-label" id="ws-label-folder" title="Active project workspace">Working Folder:</span>
-        <span class="ws-path" id="ws-path-display" title="Click to enter a path">D:\Ashish_P\AI-Tools\custom-OCT</span>
+        <span class="ws-path" id="ws-path-display" title="Click to enter a path">Loading workspace...</span>
         <select id="ws-quick-switch" class="select-input select-xs" title="Switch between authorized workspace roots" aria-label="Switch workspace" style="display:none;"></select>
         <button class="btn btn-xs btn-ghost" id="btn-copy-ws-path" title="Copy current workspace path to clipboard">Copy</button>
         <button class="btn btn-xs btn-ghost" id="btn-browse-folder" title="Browse for a project folder">Browse...</button>
@@ -55,6 +55,8 @@
         <span class="status-dot"></span>
         <span class="status-text">Connected</span>
       </div>
+      <button class="icon-btn" id="btn-gemini-sleep-mode" aria-pressed="false" title="Sleep Mode: when ON, Gemini's own shell-execution prompts are auto-approved without waiting for you (file edits and untrusted or dangerous commands still escalate). Every approval is logged."><span class="btn-icon" id="icon-sleep-mode"></span> <span id="sleep-mode-label">Sleep Mode: OFF</span></button>
+      <button class="icon-btn" id="btn-open-sessions" title="Browse and resume past Claude / Gemini CLI sessions" aria-label="Session history">Sessions</button>
       <button class="icon-btn" id="btn-settings" title="Workbench settings" aria-label="Settings"></button>
       <button class="icon-btn" id="btn-toggle-inspector" title="Show or hide the task inspector (Ctrl+I)" aria-label="Toggle task inspector" aria-pressed="true"></button>
       <button class="icon-btn icon-btn-danger" id="btn-shutdown" title="Terminate all processes and close the workbench" aria-label="Shutdown workbench">Shutdown</button>
@@ -142,6 +144,10 @@
           <button class="icon-btn icon-btn-danger" id="btn-term-stop" title="Terminate terminal process tree" aria-label="Terminate terminal">Terminate</button>
           <button class="icon-btn" id="btn-term-clear" title="Clear the visible buffer (nothing is sent to the process)" aria-label="Clear buffer">Clear Buffer</button>
         </div>
+      </div>
+      <div class="pane-collapsed-label" id="collapsed-label-terminal">
+        <span class="pane-icon" id="icon-collapsed-terminal"></span>
+        <span class="pane-title-text">Terminal</span>
       </div>
       <div class="terminal-meta-bar">
         <span class="meta-item"><span class="meta-label">PID</span> <span id="term-pid">-</span></span>
@@ -272,6 +278,31 @@
         <button class="btn btn-sm btn-success" id="btn-appr-approve">
           <span class="btn-icon" id="icon-appr-check"></span> Approve Plan
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: CLI Session History (Claude + Gemini) -->
+  <div class="modal-backdrop" id="modal-sessions" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="modal-sessions-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div class="modal-title" id="modal-sessions-title">
+          <span>Session History</span>
+        </div>
+        <button class="btn-close" id="btn-close-sessions" title="Close (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="segmented sessions-filter-tabs" id="sessions-filter-tabs" role="tablist" aria-label="Filter sessions">
+          <button class="filter-btn active" data-agent="all" id="btn-sessions-filter-all">All</button>
+          <button class="filter-btn" data-agent="claude" id="btn-sessions-filter-claude" title="Claude sessions, including any that delegated work to Gemini">Claude</button>
+          <button class="filter-btn" data-agent="gemini" id="btn-sessions-filter-gemini" title="Gemini used standalone, with no Claude session">Gemini (standalone)</button>
+        </div>
+        <div class="sessions-list" id="sessions-list-container">
+          <div class="empty-state">No past sessions recorded yet.</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="modal-hint">Resuming restarts that terminal with the CLI's own <code>--resume</code>, bringing its full conversation history back.</span>
       </div>
     </div>
   </div>

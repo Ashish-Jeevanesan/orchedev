@@ -6,12 +6,26 @@ import { spawn, execSync } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { fileURLToPath } from 'url';
 
-const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
-const SESSION_FILE = path.join(CWD, '.workbench_session.json');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CWD = process.env.WORKBENCH_CWD || path.resolve(__dirname, '..');
+const SESSION_FILE = path.join(os.tmpdir(), 'orchedev_session.json');
 const USER_DATA_DIR = path.join(os.tmpdir(), 'workbench_edge_profile');
 
 function findBrowserBinary() {
+  if (process.platform === 'darwin') {
+    const macPaths = [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+    ];
+    for (const p of macPaths) {
+      if (fs.existsSync(p)) return p;
+    }
+    return null;
+  }
+
   const edgePaths = [
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
@@ -35,6 +49,8 @@ function findBrowserBinary() {
   return null;
 }
 
+const DB_PATH = process.env.WORKBENCH_DB_PATH || path.join(CWD, 'data', 'orchedev.db');
+
 async function main() {
   console.log('===============================================================');
   console.log('  Starting Claude + Gemini Agent Workbench (Desktop App Mode)');
@@ -44,7 +60,7 @@ async function main() {
     cwd: CWD,
     port: process.env.PORT ? Number(process.env.PORT) : 0,
     // Durable local work queue: created on first start, resumed on later starts
-    dbPath: process.env.WORKBENCH_DB_PATH || path.join(CWD, 'data', 'orchedev.db')
+    dbPath: DB_PATH
   });
 
   const { port, sessionToken } = await server.start();
@@ -65,7 +81,7 @@ async function main() {
 
   console.log(`[Launcher] Workbench running on loopback: http://127.0.0.1:${port}`);
   console.log(`[Launcher] Authentication: Per-launch session token generated`);
-  console.log(`[Launcher] Task persistence: Explicitly Session-Only`);
+  console.log(`[Launcher] Work queue (durable): ${DB_PATH}`);
 
   // Target URL passes token in hash fragment (never transmitted in HTTP headers or access logs)
   const appUrl = `http://127.0.0.1:${port}/#token=${sessionToken}`;
@@ -86,7 +102,11 @@ async function main() {
     appWindow.unref();
   } else if (!process.env.HEADLESS) {
     console.log('[Launcher] Opening in default browser...');
-    execSync(`start ${appUrl}`, { stdio: 'ignore' });
+    if (process.platform === 'darwin') {
+      execSync(`open "${appUrl}"`, { stdio: 'ignore' });
+    } else {
+      execSync(`start ${appUrl}`, { stdio: 'ignore' });
+    }
   } else {
     console.log('[Launcher] Running in HEADLESS mode (window spawn skipped)');
   }

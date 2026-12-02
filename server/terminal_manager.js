@@ -4,6 +4,9 @@
 
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
+import crypto from 'crypto';
+import { execSync } from 'child_process';
 import pty from '@homebridge/node-pty-prebuilt-multiarch';
 import { ProcessManager } from '../core/process_manager.js';
 import { logger } from './logger.js';
@@ -15,6 +18,8 @@ import {
   effectiveCommand,
   slugify
 } from './terminal_profiles.js';
+import { fileURLToPath as __toPath } from 'url';
+const __serverDir = path.dirname(__toPath(import.meta.url));
 
 const MAX_SCROLLBACK_BYTES = 1024 * 1024; // 1 MB bounded scrollback replay buffer
 const MCP_TOOL_TIMEOUT_MS = 15 * 60 * 1000; // long-running workbench tools (delegate with wait, ask_parent)
@@ -47,7 +52,7 @@ function tomlString(value) {
 }
 
 export class TerminalManager {
-  constructor({ cwd, profileStore = null, profileStorePath = null, store = null }) {
+  constructor({ cwd, profileStore = null, profileStorePath = null, store = null, geminiSettingsPath = null }) {
     this.cwd = cwd;
     this.projectCwd = cwd;
     this.terminals = new Map(); // id -> terminalRecord (live process state)
@@ -65,6 +70,15 @@ export class TerminalManager {
     this.instances = new Map();
     this.instanceCounters = new Map(); // profile slug -> last used index (IDs are never reused)
     this.store = store; // WorkStore: persists extra terminals + auto-pickup preference
+    this.geminiSettingsPath = geminiSettingsPath
+      || process.env.WORKBENCH_GEMINI_SETTINGS_PATH
+      || path.join(os.homedir(), '.gemini', 'settings.json');
+    // Debounced "output has gone quiet" tracking per terminal id, independent of
+    // terminalRecord so listeners survive a restartTerminal() recreating the record.
+    this._outputWatch = new Map(); // id -> { buffer: '', timer: null, lastDataAt: 0 }
+    this._quietListeners = new Map(); // id -> Set<(bufferSnapshot: string) => void>
+    this._globalExitListeners = new Set();
+    this._geminiServerNamesWritten = new Set();
     for (const [id, def] of Object.entries(PRIMARY_TERMINALS)) {
       const profile = this.profileStore.get(def.profileId);
       this.instances.set(id, {
@@ -134,6 +148,60 @@ export class TerminalManager {
       try { this.store.setSetting(`autoPickup.${id}`, !!enabled); } catch (e) {}
     }
     return inst.autoPickup;
+  }
+
+  clearScrollback(id) {
+    const term = this.terminals.get(id);
+    if (term) {
+      term.scrollbackBuffer = '';
+    }
+  }
+
+  onGlobalExit(listener) {
+    if (typeof listener === 'function') {
+      this._globalExitListeners.add(listener);
+    }
+  }
+
+  // Register a listener fired with a bounded snapshot of recent raw PTY output once
+  // that terminal's output has gone quiet for ~500ms. Used for things that need to
+  // read a fully-drawn prompt/screen rather than a single arbitrary data chunk.
+  onQuietOutput(id, listener) {
+    if (!this._quietListeners.has(id)) this._quietListeners.set(id, new Set());
+    this._quietListeners.get(id).add(listener);
+  }
+
+  // True if no PTY output has been received for this terminal in the last quietMs.
+  // Used to avoid injecting synthetic input while the agent is mid-output.
+  isIdle(id, quietMs = 500) {
+    const w = this._outputWatch.get(id);
+    if (!w || !w.lastDataAt) return true;
+    return (Date.now() - w.lastDataAt) >= quietMs;
+  }
+
+  _feedOutputWatch(id, chunk) {
+    const listeners = this._quietListeners.get(id);
+    if (!this._outputWatch.has(id)) {
+      this._outputWatch.set(id, { buffer: '', timer: null, lastDataAt: 0 });
+    }
+    const w = this._outputWatch.get(id);
+    w.lastDataAt = Date.now();
+
+    if (!listeners || listeners.size === 0) return; // nothing to assemble a buffer for
+
+    w.buffer += chunk;
+    const MAX_WATCH_BYTES = 8192;
+    if (w.buffer.length > MAX_WATCH_BYTES) {
+      w.buffer = w.buffer.slice(-MAX_WATCH_BYTES);
+    }
+
+    if (w.timer) clearTimeout(w.timer);
+    w.timer = setTimeout(() => {
+      const snapshot = w.buffer;
+      for (const fn of listeners) {
+        try { fn(snapshot); } catch (e) {}
+      }
+    }, 500);
   }
 
   setWorkbenchConnection({ port, sessionToken }) {
@@ -253,7 +321,7 @@ export class TerminalManager {
   // ──────────────────────────────────────────────────────────────────────────
 
   _bridgeArgs(id, role, resolvedCwd) {
-    const bridgeScript = path.join(this.cwd, 'server', 'mcp', 'workbench_mcp_bridge.js');
+    const bridgeScript = path.join(__serverDir, 'mcp', 'workbench_mcp_bridge.js');
     const args = [
       bridgeScript,
       '--agent', id,
@@ -267,9 +335,11 @@ export class TerminalManager {
     return args;
   }
 
-  _claudeConfigPath(id, resolvedCwd) {
-    const fileName = id === 'claude' ? 'claude_mcp_config.json' : `claude_mcp_config_${id}.json`;
-    return path.join(resolvedCwd, '.workbench', fileName);
+  // Claude MCP configs live in the OS temp dir (never inside the project folder, which
+  // may be synced between machines) -- one file per Claude terminal instance.
+  _claudeConfigPath(id) {
+    const fileName = id === 'claude' ? 'orchedev_claude_mcp_config.json' : `orchedev_claude_mcp_config_${id}.json`;
+    return path.join(os.tmpdir(), fileName);
   }
 
   _geminiServerName(id) {
@@ -286,8 +356,12 @@ export class TerminalManager {
     }
   }
 
-  getTerminalConfig(id, targetCwd = null) {
+  // sessionOpts: { sessionId, resumeSessionId }. Both Claude Code and Gemini CLI accept
+  // --session-id <uuid> to assign a known id to a brand-new conversation, and
+  // --resume <id> to reopen a past one.
+  getTerminalConfig(id, targetCwd = null, sessionOpts = {}) {
     const inst = this._requireInstance(id);
+    const { sessionId = null, resumeSessionId = null } = sessionOpts || {};
     const profile = this.profileStore.get(inst.profileId);
     if (!profile) {
       throw new TerminalInstanceError(`Profile '${inst.profileId}' for terminal '${id}' no longer exists`, 'ERR_UNKNOWN_PROFILE', 404);
@@ -303,12 +377,19 @@ export class TerminalManager {
     const env = {};
     const connected = !!(this.workbenchPort && this.sessionToken);
 
+    if (inst.integration === 'claude' || inst.integration === 'gemini') {
+      if (resumeSessionId) {
+        args.push('--resume', resumeSessionId);
+      } else if (sessionId) {
+        args.push('--session-id', sessionId);
+      }
+    }
+
     if (inst.integration === 'claude') {
       env.MCP_TOOL_TIMEOUT = String(MCP_TOOL_TIMEOUT_MS);
       if (connected) {
         try {
-          const mcpConfigPath = this._claudeConfigPath(id, resolvedCwd);
-          fs.mkdirSync(path.dirname(mcpConfigPath), { recursive: true });
+          const mcpConfigPath = this._claudeConfigPath(id);
           this._rememberConfigFile(mcpConfigPath);
           const mcpConfig = {
             mcpServers: {
@@ -320,6 +401,7 @@ export class TerminalManager {
           };
           fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
           args.push('--mcp-config', mcpConfigPath);
+          this.generatedFiles.add(mcpConfigPath);
           logger.info('TERMINAL:MCP_CONFIG_PREPARED', `Prepared Claude MCP configuration in ${mcpConfigPath}`, {
             terminalId: id,
             mcpConfigPath,
@@ -336,37 +418,8 @@ export class TerminalManager {
       env.GEMINI_CLI_TRUST_WORKSPACE = 'true';
       if (connected) {
         const serverName = this._geminiServerName(id);
-        try {
-          const geminiDir = path.join(resolvedCwd, '.gemini');
-          fs.mkdirSync(geminiDir, { recursive: true });
-          const settingsPath = path.join(geminiDir, 'settings.json');
-          let settings = {};
-          this._rememberConfigFile(settingsPath);
-          if (fs.existsSync(settingsPath)) {
-            try {
-              settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-            } catch (e) {
-              settings = {};
-            }
-          }
-          settings.mcpServers = settings.mcpServers || {};
-          settings.mcpServers[serverName] = {
-            command: 'node',
-            args: this._bridgeArgs(id, inst.primary ? null : inst.role, resolvedCwd),
-            trust: true,
-            timeout: MCP_TOOL_TIMEOUT_MS
-          };
-          fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
-          args.push('--allowed-mcp-server-names', serverName);
-          logger.info('TERMINAL:MCP_CONFIG_PREPARED', `Prepared Gemini workspace MCP configuration in ${settingsPath}`, {
-            terminalId: id,
-            settingsPath,
-            serverName,
-            port: this.workbenchPort
-          });
-        } catch (err) {
-          logger.error('TERMINAL:MCP_CONFIG_ERROR', `Failed to write Gemini MCP settings: ${err.message}`, { error: err.message });
-        }
+        this._writeGeminiMcpSettings(id, resolvedCwd);
+        args.push('--allowed-mcp-server-names', serverName);
       }
     } else if (inst.integration === 'codex') {
       if (connected) {
@@ -383,7 +436,7 @@ export class TerminalManager {
         env.WORKBENCH_PORT = String(this.workbenchPort);
         env.WORKBENCH_TOKEN = this.sessionToken;
         env.WORKBENCH_PROJECT_CWD = resolvedCwd;
-        env.WORKBENCH_MCP_BRIDGE = path.join(this.cwd, 'server', 'mcp', 'workbench_mcp_bridge.js');
+        env.WORKBENCH_MCP_BRIDGE = path.join(__serverDir, 'mcp', 'workbench_mcp_bridge.js');
       }
     }
 
@@ -395,7 +448,132 @@ export class TerminalManager {
     };
   }
 
-  startTerminal(id, { cols = 80, rows = 24, cwd = null } = {}, onData, onExit) {
+  // Gemini CLI layers a PROJECT-level <cwd>/.gemini/settings.json on top of the global
+  // ~/.gemini/settings.json, and project settings win. We only ever write the global
+  // file (see _writeGeminiMcpSettings below) -- but a stale project-level file left over
+  // from before this codebase migrated to the global-only approach (or from a prior,
+  // now-dead instance of this same workbench that happened to run older code) silently
+  // overrides whatever correct port/token we write globally, with NO error or visible
+  // symptom other than MCP staying OFFLINE forever. Confirmed by direct reproduction:
+  // found and neutralized exactly such a file during live debugging, which is what
+  // finally fixed a real MCP:OFFLINE case that writing the global file alone did not.
+  // Called every time we're about to (re)spawn or self-heal Gemini's config, so a stray
+  // project-level override can never silently reappear and shadow the global file again.
+  _neutralizeStaleProjectGeminiSettings(id, targetCwd) {
+    const projectSettingsPath = path.join(targetCwd, '.gemini', 'settings.json');
+    if (path.resolve(projectSettingsPath) === path.resolve(this.geminiSettingsPath)) return;
+    if (!fs.existsSync(projectSettingsPath)) return;
+    const serverName = this._geminiServerName(id);
+    try {
+      const raw = fs.readFileSync(projectSettingsPath, 'utf8');
+      const settings = JSON.parse(raw);
+      if (settings.mcpServers && settings.mcpServers[serverName]) {
+        delete settings.mcpServers[serverName];
+        if (Object.keys(settings.mcpServers).length === 0) delete settings.mcpServers;
+        fs.writeFileSync(projectSettingsPath, JSON.stringify(settings, null, 2), 'utf8');
+        logger.warn('TERMINAL:MCP_CONFIG_PROJECT_OVERRIDE_REMOVED', `Removed stale project-level MCP override that would have shadowed the global config: ${projectSettingsPath}`, {
+          projectSettingsPath,
+          serverName
+        });
+      }
+    } catch (err) {
+      logger.warn('TERMINAL:MCP_CONFIG_PROJECT_OVERRIDE_CHECK_FAILED', `Could not inspect project-level ${projectSettingsPath}: ${err.message}`, { error: err.message });
+    }
+  }
+
+  _geminiEntry(id, targetCwd) {
+    const inst = this.instances.get(id);
+    return {
+      command: 'node',
+      args: this._bridgeArgs(id, inst && !inst.primary ? inst.role : null, targetCwd),
+      trust: true,
+      timeout: MCP_TOOL_TIMEOUT_MS
+    };
+  }
+
+  // Writes (or rewrites) this instance's MCP server entry ('workbench' for the primary
+  // Gemini terminal, 'workbench-<id>' for extra ones) into the user-level
+  // ~/.gemini/settings.json. Re-run by ensureGeminiMcpSettingsAlive() -- see below.
+  _writeGeminiMcpSettings(id, targetCwd) {
+    this._neutralizeStaleProjectGeminiSettings(id, targetCwd);
+    const settingsPath = this.geminiSettingsPath;
+    const serverName = this._geminiServerName(id);
+    try {
+      fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+      let settings = {};
+      if (fs.existsSync(settingsPath)) {
+        if (!this.preExistingConfigs.has(settingsPath) && !this.generatedFiles.has(settingsPath)) {
+          this.preExistingConfigs.set(settingsPath, fs.readFileSync(settingsPath, 'utf8'));
+        }
+        try {
+          settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        } catch (e) {
+          settings = {};
+        }
+      } else {
+        this.generatedFiles.add(settingsPath);
+      }
+      settings.mcpServers = settings.mcpServers || {};
+      settings.ui = settings.ui || {};
+      settings.ui.useAlternateBuffer = true;
+      settings.mcpServers[serverName] = this._geminiEntry(id, targetCwd);
+      this._geminiServerNamesWritten.add(serverName);
+      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+      logger.info('TERMINAL:MCP_CONFIG_PREPARED', `Prepared Gemini user profile MCP configuration in ${settingsPath}`, {
+        terminalId: id,
+        settingsPath,
+        serverName,
+        port: this.workbenchPort
+      });
+      return true;
+    } catch (err) {
+      logger.error('TERMINAL:MCP_CONFIG_ERROR', `Failed to write Gemini MCP settings: ${err.message}`, { error: err.message });
+      return false;
+    }
+  }
+
+  // Gemini CLI's own settings-persistence occasionally rewrites the ENTIRE
+  // ~/.gemini/settings.json from its in-memory settings object, which never learned
+  // about the MCP entries we hand-inject -- so a registration can silently vanish
+  // mid-session. While Gemini terminals are RUNNING, periodically verify each entry
+  // and rewrite it if missing or stale. Idempotent; safe to call on a timer.
+  // Returns true if at least one repair was performed.
+  ensureGeminiMcpSettingsAlive() {
+    if (!this.workbenchPort || !this.sessionToken) return false;
+    const running = [];
+    for (const [id, term] of this.terminals.entries()) {
+      const inst = this.instances.get(id);
+      if (inst && inst.integration === 'gemini' && term.status === 'RUNNING') running.push([id, term]);
+    }
+    if (running.length === 0) return false;
+
+    let settings = null;
+    try {
+      settings = JSON.parse(fs.readFileSync(this.geminiSettingsPath, 'utf8'));
+    } catch (e) {
+      settings = null;
+    }
+
+    let repaired = false;
+    for (const [id, term] of running) {
+      const entry = settings && settings.mcpServers && settings.mcpServers[this._geminiServerName(id)];
+      const expected = this._geminiEntry(id, term.cwd);
+      const intact = entry && entry.trust === true && JSON.stringify(entry.args || []) === JSON.stringify(expected.args);
+      if (intact) continue;
+      logger.warn('TERMINAL:MCP_CONFIG_SELF_HEAL', `Gemini MCP registration for '${id}' missing or stale mid-session; re-injecting`, {
+        id,
+        pid: term.pid,
+        cwd: term.cwd
+      });
+      if (this._writeGeminiMcpSettings(id, term.cwd)) repaired = true;
+      try {
+        settings = JSON.parse(fs.readFileSync(this.geminiSettingsPath, 'utf8'));
+      } catch (e) {}
+    }
+    return repaired;
+  }
+
+  startTerminal(id, { cols = 80, rows = 24, cwd = null, resumeSessionId = null } = {}, onData, onExit) {
     let term = this.terminals.get(id);
 
     if (term && term.status === 'RUNNING') {
@@ -421,12 +599,25 @@ export class TerminalManager {
 
     const inst = this._requireInstance(id);
     const targetCwd = cwd || this.projectCwd || this.cwd;
-    const config = this.getTerminalConfig(id, targetCwd);
+    // Only 'claude' and 'gemini' have a resumable CLI conversation concept; every fresh
+    // launch of either still gets a known id assigned up front (rather than letting the
+    // CLI pick one silently) so it can show up in the session list right away.
+    const isCliAgent = inst.integration === 'claude' || inst.integration === 'gemini';
+    const newSessionId = (!resumeSessionId && isCliAgent) ? crypto.randomUUID() : null;
+    const config = this.getTerminalConfig(id, targetCwd, { sessionId: newSessionId, resumeSessionId });
+    const cliSessionId = resumeSessionId || newSessionId;
 
-    // Never leak workbench credentials into terminals that are not wired for them
+    // Never leak workbench credentials into terminals that are not wired for them.
+    // Also strip any CLAUDE_CODE_* vars inherited from whatever launched this workbench
+    // (e.g. `npm start` run inside a Claude Code session); otherwise a spawned Claude
+    // terminal treats itself as a child of that outer session instead of starting its
+    // own --session-id/--resume-able conversation.
     const spawnEnv = { ...process.env };
     for (const key of ['WORKBENCH_TOKEN', 'WORKBENCH_PORT', 'WORKBENCH_AGENT_ID', 'WORKBENCH_PROJECT_CWD', 'WORKBENCH_MCP_BRIDGE']) {
       delete spawnEnv[key];
+    }
+    for (const key of Object.keys(spawnEnv)) {
+      if (key.startsWith('CLAUDE_CODE_')) delete spawnEnv[key];
     }
     Object.assign(spawnEnv, config.env || {});
 
@@ -435,10 +626,11 @@ export class TerminalManager {
       file: config.file,
       cwd: targetCwd,
       cols,
-      rows
+      rows,
+      cliSessionId,
+      resumed: !!resumeSessionId
     });
 
-    // Spawn ConPTY process with explicit target working directory
     const ptyProcess = pty.spawn(config.file, config.args, {
       name: 'xterm-256color',
       cols: Math.max(20, cols),
@@ -456,6 +648,7 @@ export class TerminalManager {
       profileId: inst.profileId,
       ptyProcess,
       pid: ptyProcess.pid,
+      cliSessionId,
       cwd: targetCwd,
       status: 'RUNNING',
       cols,
@@ -487,6 +680,9 @@ export class TerminalManager {
           listener(data);
         } catch (e) {}
       }
+
+      // 3. Feed the debounced quiet-output watch (approval-prompt detection, idle checks)
+      this._feedOutputWatch(id, data);
     });
 
     ptyProcess.onExit(({ exitCode, signal }) => {
@@ -509,6 +705,12 @@ export class TerminalManager {
           listener(exitCode, signal);
         } catch (e) {}
       }
+
+      for (const listener of this._globalExitListeners) {
+        try {
+          listener(id, exitCode, signal);
+        } catch (e) {}
+      }
     });
 
     this.terminals.set(id, terminalRecord);
@@ -521,7 +723,7 @@ export class TerminalManager {
     return terminalRecord;
   }
 
-  async restartTerminal(id, { cols = 80, rows = 24, cwd = null } = {}, onData, onExit) {
+  async restartTerminal(id, { cols = 80, rows = 24, cwd = null, resumeSessionId = null } = {}, onData, onExit) {
     const existing = this.terminals.get(id);
     const savedDataListeners = existing ? new Set(existing.dataListeners) : new Set();
     const savedExitListeners = existing ? new Set(existing.exitListeners) : new Set();
@@ -533,13 +735,14 @@ export class TerminalManager {
       id,
       oldPid: existing?.pid,
       oldCwd: existing?.cwd,
-      targetCwd: cwd || this.projectCwd || this.cwd
+      targetCwd: cwd || this.projectCwd || this.cwd,
+      resumeSessionId
     });
 
     await this.terminate(id);
 
     const targetCwd = cwd || this.projectCwd || this.cwd;
-    const newTerm = this.startTerminal(id, { cols, rows, cwd: targetCwd });
+    const newTerm = this.startTerminal(id, { cols, rows, cwd: targetCwd, resumeSessionId });
 
     // Re-attach active listeners from previous session
     for (const l of savedDataListeners) {
@@ -629,13 +832,22 @@ export class TerminalManager {
     }
   }
 
-  _otherRunningSharing(id, integration, resolvedCwd) {
+  _otherRunningGemini(id) {
     for (const [otherId, term] of this.terminals.entries()) {
       if (otherId === id || term.status !== 'RUNNING') continue;
       const inst = this.instances.get(otherId);
-      if (inst && inst.integration === integration && path.resolve(term.cwd) === resolvedCwd) {
-        return true;
-      }
+      if (inst && inst.integration === 'gemini') return true;
+    }
+    return false;
+  }
+
+  /** True when a settings object only holds keys this workbench itself added. */
+  _onlyOurUiKeys(settings) {
+    const keys = Object.keys(settings);
+    if (keys.length === 0) return true;
+    if (keys.length === 1 && keys[0] === 'ui' && settings.ui && typeof settings.ui === 'object') {
+      const uiKeys = Object.keys(settings.ui);
+      return uiKeys.length === 0 || (uiKeys.length === 1 && uiKeys[0] === 'useAlternateBuffer');
     }
     return false;
   }
@@ -648,52 +860,63 @@ export class TerminalManager {
 
     const inst = this.instances.get(id);
     const integration = inst ? inst.integration : (id === 'claude' ? 'claude' : id === 'gemini' ? 'gemini' : 'none');
-    if (integration !== 'claude' && integration !== 'gemini') {
+    if (integration === 'claude') {
+      const configFile = this._claudeConfigPath(id);
+      try {
+        if (fs.existsSync(configFile)) {
+          fs.unlinkSync(configFile);
+          logger.info('TERMINAL:CONFIG_UNLINKED', `Unlinked ephemeral workbench configuration: ${configFile}`);
+        }
+      } catch (e) {
+        logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not clean config ${configFile}: ${e.message}`);
+      }
+      this.preExistingConfigs.delete(configFile);
+      this.generatedFiles.delete(configFile);
+      return;
+    }
+    if (integration !== 'gemini') {
       return; // codex/env/none integrations write no files
     }
 
-    const resolvedCwd = path.resolve(targetCwd || this.projectCwd || this.cwd);
-    const configFile = integration === 'claude'
-      ? this._claudeConfigPath(id, resolvedCwd)
-      : path.join(resolvedCwd, '.gemini', 'settings.json');
-    const serverKey = integration === 'claude' ? 'workbench' : this._geminiServerName(id);
-    const sharedWithOthers = integration === 'gemini' && this._otherRunningSharing(id, 'gemini', resolvedCwd);
-
+    // Gemini: remove only this instance's entry from the user-level settings file
+    const settingsPath = this.geminiSettingsPath;
+    const serverKey = this._geminiServerName(id);
+    const othersRunning = this._otherRunningGemini(id);
     try {
-      if (fs.existsSync(configFile)) {
+      if (fs.existsSync(settingsPath)) {
         let current = null;
         try {
-          current = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+          current = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
         } catch (e) {
           current = null;
         }
-
         if (current === null) {
-          // Unparseable: restore the user's original copy if we have one
-          if (this.preExistingConfigs.has(configFile)) {
-            fs.writeFileSync(configFile, this.preExistingConfigs.get(configFile), 'utf8');
+          if (this.preExistingConfigs.has(settingsPath)) {
+            fs.writeFileSync(settingsPath, this.preExistingConfigs.get(settingsPath), 'utf8');
           }
         } else {
           if (current.mcpServers) {
             delete current.mcpServers[serverKey];
             if (Object.keys(current.mcpServers).length === 0) delete current.mcpServers;
           }
-          const isEmpty = Object.keys(current).length === 0;
-          if (!this.preExistingConfigs.has(configFile) && isEmpty && !sharedWithOthers) {
-            fs.unlinkSync(configFile);
-            logger.info('TERMINAL:CONFIG_UNLINKED', `Unlinked ephemeral workbench configuration: ${configFile}`);
+          if (!this.preExistingConfigs.has(settingsPath) && !othersRunning && this._onlyOurUiKeys(current)) {
+            fs.unlinkSync(settingsPath);
+            logger.info('TERMINAL:CONFIG_UNLINKED', `Unlinked ephemeral user settings: ${settingsPath}`);
           } else {
-            fs.writeFileSync(configFile, JSON.stringify(current, null, 2), 'utf8');
-            logger.info('TERMINAL:CONFIG_PRUNED', `Removed workbench MCP entry '${serverKey}' while preserving other settings: ${configFile}`);
+            fs.writeFileSync(settingsPath, JSON.stringify(current, null, 2), 'utf8');
+            logger.info('TERMINAL:CONFIG_PRUNED', `Removed workbench MCP entry '${serverKey}' from user settings: ${settingsPath}`);
           }
         }
       }
-      if (!sharedWithOthers) {
-        this.preExistingConfigs.delete(configFile);
-        this.generatedFiles.delete(configFile);
-      }
     } catch (e) {
-      logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not clean config ${configFile}: ${e.message}`);
+      logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not clean config ${settingsPath}: ${e.message}`);
+      if (this.preExistingConfigs.has(settingsPath)) {
+        try { fs.writeFileSync(settingsPath, this.preExistingConfigs.get(settingsPath), 'utf8'); } catch (err) {}
+      }
+    }
+    if (!othersRunning) {
+      this.preExistingConfigs.delete(settingsPath);
+      this.generatedFiles.delete(settingsPath);
     }
   }
 
@@ -743,7 +966,7 @@ export class TerminalManager {
   getStatus(id) {
     const term = this.terminals.get(id);
     if (!term) {
-      return { id, status: 'NOT_STARTED', pid: null, cwd: this.projectCwd || this.cwd, ...this._instanceMeta(id) };
+      return { id, status: 'NOT_STARTED', pid: null, cwd: this.projectCwd || this.cwd, cliSessionId: null, ...this._instanceMeta(id) };
     }
     return {
       id: term.id,
@@ -754,6 +977,7 @@ export class TerminalManager {
       rows: term.rows,
       startTime: term.startTime,
       exitCode: term.exitCode,
+      cliSessionId: term.cliSessionId || null,
       ...this._instanceMeta(id)
     };
   }
@@ -767,6 +991,31 @@ export class TerminalManager {
     return out;
   }
 
+  _pruneGeminiSettingsOnShutdown() {
+    const settingsPath = this.geminiSettingsPath;
+    const wasGenerated = this.generatedFiles.has(settingsPath);
+    this.preExistingConfigs.delete(settingsPath);
+    this.generatedFiles.delete(settingsPath);
+    if (this._geminiServerNamesWritten.size === 0) return;
+    try {
+      if (!fs.existsSync(settingsPath)) return;
+      const current = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      if (current.mcpServers) {
+        for (const name of this._geminiServerNamesWritten) delete current.mcpServers[name];
+        if (Object.keys(current.mcpServers).length === 0) delete current.mcpServers;
+      }
+      if (wasGenerated && this._onlyOurUiKeys(current)) {
+        fs.unlinkSync(settingsPath);
+      } else {
+        fs.writeFileSync(settingsPath, JSON.stringify(current, null, 2), 'utf8');
+      }
+      logger.info('TERMINAL:CONFIG_PRUNED', `Removed workbench MCP entries from ${settingsPath} on shutdown`);
+    } catch (e) {
+      logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not prune ${settingsPath} on shutdown: ${e.message}`);
+    }
+    this._geminiServerNamesWritten.clear();
+  }
+
   async shutdownAll() {
     logger.info('TERMINAL:SHUTDOWN_ALL', 'Terminating all active terminal processes...');
     const promises = [];
@@ -777,6 +1026,11 @@ export class TerminalManager {
     }
     await Promise.all(promises);
     this.terminals.clear();
+
+    // 0. The user-level Gemini settings file is shared with Gemini CLI itself, which may have
+    //    saved its own changes since we started. Prune only our MCP entries instead of
+    //    restoring a stale snapshot over it.
+    this._pruneGeminiSettingsOnShutdown();
 
     // 1. Restore pre-existing user configuration files
     for (const [file, original] of this.preExistingConfigs.entries()) {

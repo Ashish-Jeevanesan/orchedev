@@ -2608,3 +2608,77 @@ body.no-transition *::after {
   font-size: 11.5px;
   color: var(--text-muted);
 }
+
+/* ──────────────────────────────────────────────────────────────────────────
+   Session history (resume past Claude / Gemini CLI conversations)
+   ────────────────────────────────────────────────────────────────────────── */
+
+.sessions-filter-tabs {
+  margin-bottom: var(--space-3);
+}
+
+.sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 50vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-md);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.session-row:hover {
+  background: var(--bg-hover);
+}
+
+.session-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.btn-warning {
+  background: var(--warning-soft);
+  border-color: transparent;
+  color: var(--warning);
+}
+
+.btn-warning:hover:not(:disabled) {
+  background: var(--warning);
+  color: var(--text-on-accent);
+}
+
+/* Gemini Sleep Mode toggle: amber while ON so it is never left on unnoticed */
+#btn-gemini-sleep-mode.active {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+#btn-gemini-sleep-mode.active:hover:not(:disabled) {
+  background: var(--warning);
+  color: var(--text-on-accent);
+}

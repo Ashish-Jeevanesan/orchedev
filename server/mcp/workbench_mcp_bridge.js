@@ -368,7 +368,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       console.error(`[MCP Bridge ${AGENT_ID}] Delegating task to ${toAgent} in ${BRIDGE_CWD}...`);
-      const result = await coordinatorFetch('/api/intercom/delegate', 'POST', {
+      const created = await coordinatorFetch('/api/intercom/delegate', 'POST', {
         fromAgent: AGENT_ID,
         toAgent,
         plan: plan || instructions,
@@ -378,8 +378,41 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         requiresApproval: true,
         timeoutMs,
         executionTimeoutMs: timeoutMs,
-        wait
+        wait,
+        // Waiting callers never hold one HTTP request open for the whole task (BUG-001:
+        // undici aborts any request without response headers after 300 s). The task is
+        // created at once and the result is collected through short long-polls.
+        inline: wait
       });
+
+      let result = created;
+      if (wait && created && created.pending) {
+        const deadline = Date.now() + timeoutMs;
+        result = { status: 'still_running', correlationId: created.correlationId, state: created.state };
+        while (Date.now() < deadline) {
+          const pollMs = Math.min(50000, Math.max(1000, deadline - Date.now()));
+          const r = await coordinatorFetch('/api/intercom/delegate/wait', 'POST', {
+            correlationId: created.correlationId,
+            timeoutMs: pollMs
+          });
+          if (!r || r.status !== 'still_running') {
+            result = r;
+            break;
+          }
+          result = r;
+        }
+      }
+
+      if (result && result.status === 'still_running') {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Task ${result.correlationId} for ${toAgent} has not finished yet (state: ${result.state}). It keeps running; check it with get_delegation_status and do not re-delegate it.`
+            }
+          ]
+        };
+      }
 
       if (result.queued) {
         const where = result.requiresApproval
@@ -448,11 +481,16 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (name === 'get_delegation_status') {
       const { correlationId } = toolArgs || {};
       const task = await coordinatorFetch(`/api/intercom/tasks/${correlationId}`);
+      let text = JSON.stringify(task, null, 2);
+      if (task.geminiApprovalBlock) {
+        const b = task.geminiApprovalBlock;
+        text += `\n\n[BLOCKED ON GEMINI APPROVAL] Gemini has been waiting ${b.waitingSeconds}s for a human to answer its own permission prompt (${b.command || 'unknown command/file'}, reason: ${b.reason}). This is not something you can or should approve yourself -- tell the user Gemini needs their input in its terminal, and wait for them before assuming this task has progressed.`;
+      }
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify(task, null, 2)
+            text
           }
         ]
       };

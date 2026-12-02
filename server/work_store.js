@@ -286,6 +286,7 @@ export class WorkStore {
   }
 
   close() {
+    this.closed = true;
     try {
       this.db.close();
     } catch (e) {}

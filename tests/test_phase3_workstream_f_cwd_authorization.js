@@ -374,7 +374,9 @@ async function runCwdAuthorizationTests() {
     const workspacesConfigFile = path.join(TEST_DIR, '.workbench_workspaces.json');
     assert(fs.existsSync(workspacesConfigFile), 'Workspaces configuration file created on disk');
     const savedConfig = JSON.parse(fs.readFileSync(workspacesConfigFile, 'utf8'));
-    assert(savedConfig.roots.some(r => r.toLowerCase() === fs.realpathSync(userWorkspaceDir).toLowerCase()), 'User-authorized root recorded in persisted storage');
+    // Roots are stored per device ({ <deviceId>: [roots] }) since the multi-device change; accept the legacy { roots } shape too
+    const savedRoots = Array.isArray(savedConfig.roots) ? savedConfig.roots : Object.values(savedConfig).filter(Array.isArray).flat();
+    assert(savedRoots.some(r => r.toLowerCase() === fs.realpathSync(userWorkspaceDir).toLowerCase()), 'User-authorized root recorded in persisted storage');
 
     // 22. Persisted root restored and validated before task recovery runs
     console.log('[Test 22] Persisted root restored before _loadPersistedTasks() so queued task is preserved...');

@@ -4,70 +4,119 @@
 
 OrcheDev is a local-first, human-supervised orchestration workbench for AI coding agents. It connects visible AI CLI sessions through a shared task coordination layer, allowing developers to delegate work, approve execution, monitor progress, and independently review results.
 
+![OrcheDev workspace](docs/screenshots/workspace-light.png)
+
 ## Why OrcheDev?
 
-AI coding agents are powerful, but coordinating multiple agents safely is difficult. OrcheDev provides a controlled workflow without hiding execution behind background model sessions.
+AI coding agents are powerful, but coordinating several of them safely is hard. OrcheDev gives you a controlled workflow without hiding execution behind background model sessions.
 
-- **Visible execution:** Work happens in the existing interactive CLI sessions.
-- **Human approval:** Delegated tasks require approval before entering the worker queue.
-- **Controlled delegation:** Agents coordinate through MCP tools and a shared task lifecycle.
-- **Independent review:** The delegating agent can inspect the worker's changes and validation results.
-- **Local-first:** The workbench runs on the developer's machine.
-- **Observable lifecycle:** Task state, progress, cancellation, failures, and completion are tracked.
-- **Native permissions:** CLI permission prompts remain under the user's control.
+- **Visible execution:** work happens in real interactive CLI sessions that you can watch and type into.
+- **Any terminal:** Claude Code, Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or your own command, as many as you need.
+- **Durable work queue:** tasks one agent sends to another are stored on disk and survive restarts.
+- **Human control:** approve delegations, pause auto-run per terminal, answer native CLI permission prompts yourself.
+- **Independent review:** the delegating agent gets a report and can inspect the worker's changes.
+- **Local-first:** the server binds to loopback only, uses a per-session token, and keeps all data on your machine.
+
+## Quick start
+
+```bash
+npm install
+npm start
+```
+
+`npm start` launches the server on `127.0.0.1` and opens the workbench in a standalone Chrome or Edge app window, or in your default browser if neither is found. The primary Claude Code and Gemini CLI terminals start when you open their tabs. On macOS you can also double-click `start-workbench.command`.
 
 ## How it works
 
-1. A developer asks an interactive agent to perform a task.
-2. The agent prepares a delegation request.
-3. OrcheDev presents the request for human approval.
-4. The worker receives the approved task in its inbox.
-5. The developer claims the task in the worker's visible terminal.
-6. The worker performs the implementation using its native CLI workflow.
-7. The worker reports completion or failure through MCP.
-8. The delegating agent independently reviews the result.
+1. You ask an agent terminal (for example Claude Code) to do something. It splits off work with `delegate_task` (or `delegate_to_gemini`).
+2. The task goes into the target terminal's queue. Agent-to-agent tasks are queued straight away. Tasks you create in the UI, or all tasks if you turn approval on in **Settings**, wait for your approval first.
+3. When the worker terminal is idle, OrcheDev types a short note into it naming the oldest task. The worker claims it with `claim_task` and does the work in its own visible session.
+4. If the worker needs a decision, it calls `ask_parent`. The question is typed into the delegating terminal, which answers with `answer_worker`.
+5. The worker finishes with `report_task_completion` or `report_task_failure`. OrcheDev types a report into the delegating terminal, and the worker moves on to its next task in FIFO order.
 
-No hidden headless model workers or simulated terminal typing are required.
-
-## Architecture
-
-OrcheDev uses a local Node.js server, a desktop interface, terminal sessions, MCP bridges, and a shared task coordinator.
-
-Core architectural principles:
-
-- One authoritative interactive session per configured CLI.
-- A separate MCP stdio bridge for each CLI.
-- A shared task coordination and persistence layer.
-- Human approval before delegation enters the execution queue.
-- Explicit worker claiming in the visible terminal.
-- Native CLI permission handling.
-- Loopback-only server binding and authenticated local communication.
+![Delegation approval sheet](docs/screenshots/approval-sheet.png)
 
 ## Plug-and-play terminals
 
-Besides the primary Claude Code and Gemini CLI sessions, you can open any number of extra terminals from the **+ New** button: another Claude Code or Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or any custom command saved as a profile. Agent terminals get their own workbench MCP bridge and can send work to each other with `delegate_task` (always gated by human approval); plain shells get no workbench access. See `research/plug_and_play_terminals_report.md`.
+Next to the primary Claude Code and Gemini CLI sessions, the **+ New** button opens any number of extra terminals. You can pick a second Claude Code or Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or any custom command saved as a profile (stored in `.workbench_profiles.json`).
+
+- Agent terminals get their own workbench MCP bridge and agent id (`claude-2`, `gemini-2`, `codex-1`, …). They can send work to each other with `delegate_task`; `discover_peers` lists who is online.
+- Plain shells get no workbench access and no workbench credentials in their environment.
+- Extra terminals and their queues are restored after a restart.
+
+![New terminal dialog](docs/screenshots/new-terminal.png)
 
 ## Work queue
 
-Work one terminal sends to another goes into a durable local queue (`data/orchedev.db`, created on first start and resumed after restarts). Idle workers pick tasks up automatically in FIFO order, can ask the delegating terminal for advice mid-task, and send a report back to it when they finish. Each terminal has an Auto-run switch; approval for agent-to-agent tasks can be turned back on in Settings.
+The queue lives in a local SQLite database, `data/orchedev.db`, which is created on first start and resumed after restarts. Set `WORKBENCH_DB_PATH` to store it elsewhere, for example outside a cloud-synced folder. It holds tasks, a per-task event log, and an outbox of notifications that have not yet been delivered.
 
-## Project status
+OrcheDev only types into a terminal when it is safe to:
 
-OrcheDev is under active development. Features, configuration, and setup instructions may change as the project evolves.
+- the process is running and its MCP bridge is online
+- it is not already working on a task, and it is not blocked inside a waiting tool call
+- it has produced no output for a few seconds, and you have not typed in it recently
+- no permission prompt is visible on its screen
+
+Each terminal has an **Auto-run** switch to pause automatic pickup. A delegating agent that wants to block until the result arrives can call `delegate_task` with `wait=true`. The result is then collected in short polls, so long tasks no longer time out (BUG-001).
+
+![Work queue in action](docs/screenshots/queue.png)
+
+## Sessions, Sleep Mode and Gemini approvals
+
+- **Sessions** lists past Claude Code and Gemini CLI conversations and resumes them with the CLI's own `--resume`. It first checks that cloud-synced transcript files are actually downloaded.
+- **Gemini approval policy:** safe shell prompts from Gemini are auto-approved and logged. Anything else is escalated to you, and the delegating agent sees that the task is blocked on your input.
+- **Sleep Mode** widens that auto-approval for unattended stretches. File edits and dangerous or untrusted commands still always wait for you. It is off at every start.
+
+## Appearance
+
+The interface follows your system's light or dark setting. The task and inspector panes can be resized and collapsed (Ctrl+B / Ctrl+I), and the layout is remembered.
+
+![Dark mode](docs/screenshots/workspace-dark.png)
+
+## Architecture
+
+- `server/server.js`: loopback HTTP and WebSocket server, REST API, session token and Origin checks.
+- `server/terminal_manager.js` and `server/terminal_profiles.js`: ConPTY / PTY terminal instances, profiles, and per-instance MCP wiring.
+- `server/intercom_service.js`: the task state machine (approval → queue → claim → run → complete or fail), advice, and recovery.
+- `server/work_store.js` and `server/work_dispatcher.js`: the durable SQLite queue and the dispatcher that wakes idle workers and delivers reports.
+- `server/mcp/workbench_mcp_bridge.js`: the MCP stdio bridge each agent CLI talks to.
+- `public/`: the web UI (xterm.js terminals, task composer, inspector, activity feed).
+
+MCP configuration never touches your project folder. Claude Code gets a per-terminal config file in the OS temp folder. Gemini CLI gets one entry per terminal in `~/.gemini/settings.json`, which is restored automatically if Gemini rewrites that file. On shutdown only OrcheDev's own entries are removed.
+
+## Testing
+
+```bash
+npm run test:all     # core, UI, terminals, MCP bridge, plug-and-play, work queue, acceptance
+npm run test:queue   # durable queue, auto pickup, advice, reports, restart resume
+npm run test:pnp     # terminal profiles and multi-terminal wiring
+```
+
+Some legacy suites (`tests/run_all_tests.js`, acceptance suites 3 and 4) drive headless Gemini or Claude sessions. They need working CLI authentication, for example `GOOGLE_CLOUD_PROJECT` for some Gemini accounts.
 
 ## Safety principles
 
-OrcheDev is designed around explicit human control:
+- Native CLI permission prompts stay under your control. OrcheDev never types while a prompt is visible. Gemini auto-approval is narrowly scoped and logged, and Sleep Mode is an explicit, per-run choice.
+- Agent-to-agent queueing without approval is a setting you can turn off. Work you create in the UI is always approved by you.
+- No hidden headless agent sessions in the normal workflow. Every agent runs in a terminal you can see.
+- Requesting cancellation is never assumed to mean that execution has stopped.
+- Workbench credentials are only given to terminals wired for them, and every request is authenticated.
 
-- No blanket permission bypasses.
-- No automatic approval of delegated work.
-- No hidden headless agent sessions.
-- No simulated PTY input to make an agent appear active.
-- No automatic assumption that requesting cancellation means execution has stopped.
+See `CHANGELOG.md` for what changed in each release and `BUGS.md` for known issues.
 
 ## Requirements
 
-See the project documentation for the currently supported Windows environment, Node.js version, CLI versions, and setup process.
+- Windows 10/11 (ConPTY) or macOS
+- Node.js 22.5 or later (uses the built-in `node:sqlite` module)
+- The agent CLIs you want to use, installed and signed in: Claude Code, Gemini CLI, OpenAI Codex CLI
+
+### macOS Prerequisites
+
+When installing OrcheDev on macOS, ensure that **Xcode Command Line Tools** are installed before running `npm install`:
+```bash
+xcode-select --install
+```
+This is required because the terminal PTY dependency (`@homebridge/node-pty-prebuilt-multiarch`) compiles native bindings from source on Darwin if prebuilt binaries are unavailable for the specific architecture.
 
 ## Documentation
 

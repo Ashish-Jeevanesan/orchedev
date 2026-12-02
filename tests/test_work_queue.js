@@ -349,6 +349,28 @@ async function partTwoDispatcher(tmpRoot) {
     const failReport = await waitFor(() => parentTerm2.output.includes(`for task ${id4}: FAILED`) && parentTerm2.output.includes('Folder not found'), 15000);
     assert(failReport, 'Failure reports reach the parent too');
 
+    // BUG-001: a waiting delegate (wait=true) is collected through short polls, not one long request
+    const inline = parentMcp2.call('delegate_task', { toAgent: worker.id, instructions: 'Fifth job: wait inline', wait: true });
+    let id5 = null;
+    await waitFor(() => {
+      const t = [...server.intercomService.delegations.values()].find(d => d.instructions === 'Fifth job: wait inline');
+      id5 = t ? t.correlationId : null;
+      return !!id5;
+    }, 10000);
+    const t5 = server.intercomService.delegations.get(id5);
+    assert(t5 && t5.deliverInline === true, 'Waiting delegate creates the task immediately and marks it for inline delivery');
+    assert(/waiting inside a delegate call/.test(server.dispatcher.idleBlocker(parent.id) || ''), 'Parent polling for an inline result counts as busy');
+    await waitFor(() => workerTerm2.output.includes(`New task ${id5}`), 15000);
+    await workerMcp2.call('claim_task', { correlationId: id5 });
+    await workerMcp2.call('report_task_completion', { correlationId: id5, summary: 'Inline result 42' });
+    const inlineRes = await inline;
+    assert(inlineRes.content[0].text.includes('Inline result 42'), 'Waiting delegate returns the worker result inline');
+    await sleep(2500);
+    const ev5 = (await api('GET', `/api/intercom/tasks/${id5}/events`)).data;
+    assert(!ev5.deliveries.some(d => d.kind === 'report') && !parentTerm2.output.includes(`for task ${id5}:`), 'Inline result is not also typed into the parent terminal');
+    const missing = await api('POST', '/api/intercom/delegate/wait', { correlationId: 'CORR_missing' });
+    assert(missing.status === 404, 'Polling an unknown task returns 404');
+
   } catch (e) {
     console.error('Unexpected error:', e);
     failed++;

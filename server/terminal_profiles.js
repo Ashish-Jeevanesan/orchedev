@@ -4,6 +4,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 import { execFileSync } from 'child_process';
 import { logger } from './logger.js';
 
@@ -116,10 +117,37 @@ function lookupOnPath(command) {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore']
     });
-    return out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  } catch (e) {
-    return [];
+    const found = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (found.length) return found;
+  } catch (e) {}
+  return lookupInWellKnownDirs(command);
+}
+
+/**
+ * Apps launched from Finder/Explorer often get a minimal PATH that misses the usual
+ * global-npm and Homebrew bin folders. Probe those explicitly as a fallback.
+ */
+function lookupInWellKnownDirs(command) {
+  const home = os.homedir();
+  const dirs = process.platform === 'win32'
+    ? [
+        path.join(process.env.APPDATA || '', 'npm'),
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', command),
+        path.join(home, '.local', 'bin')
+      ]
+    : ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.npm-global', 'bin'), path.join(home, '.local', 'bin')];
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', '.ps1'] : [''];
+  const out = [];
+  for (const d of dirs) {
+    if (!d || !path.isAbsolute(d)) continue;
+    for (const ext of exts) {
+      const candidate = path.join(d, command + ext);
+      try {
+        if (fs.statSync(candidate).isFile()) out.push(candidate);
+      } catch (e) {}
+    }
   }
+  return out;
 }
 
 /**
@@ -141,6 +169,10 @@ export function parseNpmCmdShim(shimPath) {
 
 function toLaunchSpec(candidate) {
   const ext = path.extname(candidate).toLowerCase();
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+    // Script entry points (e.g. GEMINI_BUNDLE_PATH) always run under this node binary
+    return { file: process.execPath, prefixArgs: [candidate], resolvedPath: candidate };
+  }
   if (process.platform !== 'win32') {
     return { file: candidate, prefixArgs: [], resolvedPath: candidate };
   }
@@ -376,9 +408,19 @@ export class TerminalProfileStore {
   }
 }
 
+const LEGACY_COMMAND_ENV = {
+  WORKBENCH_CLAUDE_BIN: 'CLAUDE_BIN',
+  WORKBENCH_GEMINI_BIN: 'GEMINI_BUNDLE_PATH'
+};
+
 export function effectiveCommand(profile) {
   if (profile.commandEnv && process.env[profile.commandEnv]) {
     return process.env[profile.commandEnv];
+  }
+  // Legacy override variables still honoured for the built-in agent CLIs
+  const legacy = LEGACY_COMMAND_ENV[profile.commandEnv];
+  if (legacy && process.env[legacy]) {
+    return process.env[legacy];
   }
   return profile.command;
 }

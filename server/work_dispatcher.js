@@ -116,7 +116,7 @@ export class WorkDispatcher {
     if (!task.fromAgent || task.fromAgent === 'user' || !this._isAgentTerminal(task.fromAgent)) {
       return; // the human answers from the inspector
     }
-    if (this.intercom.pendingResolutions.has(task.correlationId)) {
+    if (this.intercom.isAwaitedInline(task)) {
       return; // the parent is blocked inside a waiting tool call on this task; the human answers from the inspector
     }
     this._enqueue({
@@ -202,7 +202,7 @@ export class WorkDispatcher {
     if (!peer || peer.status === 'OFFLINE' || peer.status === 'UNREACHABLE') return 'MCP bridge not online';
     if (!allowWhileWorking && this.intercom.getActiveTask(terminalId)) return 'working on a task';
     for (const t of this.intercom.delegations.values()) {
-      if (t.fromAgent === terminalId && this.intercom.pendingResolutions.has(t.correlationId)) {
+      if (t.fromAgent === terminalId && !TERMINAL_STATES.has(t.state) && this.intercom.isAwaitedInline(t)) {
         return 'waiting inside a delegate call';
       }
     }
