@@ -43,6 +43,14 @@ Core architectural principles:
 - Native CLI permission handling.
 - Loopback-only server binding and authenticated local communication.
 
+## Plug-and-play terminals
+
+Besides the primary Claude Code and Gemini CLI sessions, you can open any number of extra terminals from the **+ New** button: another Claude Code or Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or any custom command saved as a profile. Agent terminals get their own workbench MCP bridge and can send work to each other with `delegate_task` (always gated by human approval); plain shells get no workbench access. See `research/plug_and_play_terminals_report.md`.
+
+## Work queue
+
+Work one terminal sends to another goes into a durable local queue (`data/orchedev.db`, created on first start and resumed after restarts). Idle workers pick tasks up automatically in FIFO order, can ask the delegating terminal for advice mid-task, and send a report back to it when they finish. Each terminal has an Auto-run switch; approval for agent-to-agent tasks can be turned back on in Settings.
+
 ## Project status
 
 OrcheDev is under active development. Features, configuration, and setup instructions may change as the project evolves.

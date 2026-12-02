@@ -29,10 +29,12 @@ export class ActivityViewController {
         if (e.target.closest('#activity-filters') || e.target.closest('#btn-clear-activity')) {
           return;
         }
-        this.drawer.classList.toggle('expanded');
-        const icon = this.drawer.querySelector('.drawer-icon');
-        if (icon) {
-          icon.innerHTML = this.drawer.classList.contains('expanded') ? '&#x25BC;' : '&#x25B2;';
+        this.toggleDrawer();
+      });
+      this.toggleBtn.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target === this.toggleBtn) {
+          e.preventDefault();
+          this.toggleDrawer();
         }
       });
     }
@@ -76,6 +78,14 @@ export class ActivityViewController {
         }
       });
     }
+  }
+
+  toggleDrawer(force = null) {
+    if (!this.drawer) return;
+    const open = force === null ? !this.drawer.classList.contains('expanded') : !!force;
+    // The chevron rotation is driven by CSS so it follows the sheet's motion
+    this.drawer.classList.toggle('expanded', open);
+    if (this.toggleBtn) this.toggleBtn.setAttribute('aria-expanded', String(open));
   }
 
   _classifyEventCategory(evt) {
@@ -156,7 +166,6 @@ export class ActivityViewController {
 
     const entry = document.createElement('div');
     entry.className = `activity-entry activity-level-${level.toLowerCase()}`;
-    entry.dataset = entry.dataset || {};
     entry.dataset.category = category;
     entry.dataset.level = level;
 
@@ -229,20 +238,25 @@ export class ActivityViewController {
     `;
 
     const dismissBtn = el.querySelector('.toast-dismiss');
-    dismissBtn?.addEventListener('click', () => {
+    // Exit mirrors entry: back up toward where it came from
+    const dismiss = () => {
+      if (!el.parentNode || el.dataset.leaving) return;
+      el.dataset.leaving = '1';
       el.style.opacity = '0';
-      setTimeout(() => el.remove(), 200);
-    });
+      el.style.transform = 'translateY(-6px) scale(0.97)';
+      setTimeout(() => el.remove(), 260);
+    };
+    dismissBtn?.addEventListener('click', dismiss);
 
     this.toastContainer.appendChild(el);
 
-    setTimeout(() => {
-      if (el.parentNode) {
-        el.style.opacity = '0';
-        el.style.transition = 'opacity 0.3s ease';
-        setTimeout(() => el.remove(), 300);
-      }
-    }, 4500);
+    let timer = setTimeout(dismiss, 4500);
+    // Hovering keeps a toast readable; leaving restarts a short timer
+    el.addEventListener('mouseenter', () => clearTimeout(timer));
+    el.addEventListener('mouseleave', () => {
+      clearTimeout(timer);
+      timer = setTimeout(dismiss, 2000);
+    });
   }
 
   _escape(str) {

@@ -28,7 +28,16 @@ const SVG_ICONS = {
   'chevron-right': '<polyline points="9 18 15 12 9 6"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   power: '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>',
-  send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>'
+  send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+  'panel-left': '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+  'panel-right': '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>',
+  list: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+  eraser: '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>',
+  workflow: '<rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/>',
+  'pen-line': '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  hourglass: '<path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/>'
 };
 
 export function getIcon(name, size = 14, className = 'icon-svg') {
@@ -38,24 +47,30 @@ export function getIcon(name, size = 14, className = 'icon-svg') {
 
 export function initIcons() {
   const iconTargets = {
-    'icon-logo': getIcon('settings', 16),
-    'icon-sidebar-title': getIcon('send', 14),
-    'icon-inspector-title': getIcon('terminal', 14),
-    'icon-claude-tab': getIcon('bot', 14),
-    'icon-gemini-tab': getIcon('sparkles', 14),
-    'icon-dispatch-btn': getIcon('play', 12),
+    'icon-logo': getIcon('workflow', 14),
+    'btn-toggle-sidebar': getIcon('panel-left', 16),
+    'btn-toggle-inspector': getIcon('panel-right', 16),
+    'btn-settings': getIcon('settings', 16),
+    'btn-shutdown': getIcon('power', 15),
+    'icon-sidebar-title': getIcon('pen-line', 14),
+    'icon-tasks-title': getIcon('list', 14),
+    'icon-inspector-title': getIcon('search', 14),
+    'icon-tab-claude': getIcon('bot', 14),
+    'icon-tab-gemini': getIcon('sparkles', 14),
+    'icon-dispatch-btn': getIcon('send', 12),
     'icon-search-wrap': getIcon('search', 13),
     'icon-drawer-arrow': getIcon('chevron-up', 14),
-    'icon-modal-warn': getIcon('alert-triangle', 18),
-    'icon-impact-shield': getIcon('shield-check', 16),
-    'icon-appr-check': getIcon('check', 14),
-    'ws-label-folder': `${getIcon('folder', 13)} Working Folder:`,
-    'btn-copy-ws-path': `${getIcon('copy', 11)} Copy`,
-    'btn-term-start': `${getIcon('play', 11)} Start`,
-    'btn-term-restart': `${getIcon('rotate-cw', 11)} Restart`,
-    'btn-term-stop': `${getIcon('square', 11)} Terminate`,
-    'btn-term-clear': `${getIcon('trash', 11)} Clear Buffer`,
-    'tag-isolated': `${getIcon('shield-check', 11)} Isolated`
+    'icon-modal-warn': getIcon('shield-check', 18),
+    'icon-impact-shield': getIcon('shield-check', 15),
+    'icon-appr-check': getIcon('check', 13),
+    'ws-label-folder': `${getIcon('folder', 14)} Working Folder:`,
+    'btn-copy-ws-path': getIcon('copy', 13),
+    'btn-term-new': `${getIcon('plus', 14)} New`,
+    'btn-term-start': getIcon('play', 14),
+    'btn-term-restart': getIcon('rotate-cw', 14),
+    'btn-term-stop': getIcon('square', 13),
+    'btn-term-clear': getIcon('eraser', 14),
+    'tag-isolated': `${getIcon('shield-check', 12)} Isolated`
   };
 
   for (const [id, html] of Object.entries(iconTargets)) {

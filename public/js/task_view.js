@@ -4,6 +4,7 @@
 
 import { dialogService } from './dialog_service.js';
 import { getIcon } from './icons.js';
+import { openLayer, closeLayer, isLayerOpen } from './ui_motion.js';
 
 export class TaskViewController {
   constructor({ token, onToast }) {
@@ -233,7 +234,7 @@ export class TaskViewController {
 
     // 9. Modal Global Keyboard Shortcuts (Esc & Ctrl+Enter)
     window.addEventListener('keydown', (e) => {
-      if (!this.modalApproval || this.modalApproval.style.display !== 'flex') return;
+      if (!isLayerOpen(this.modalApproval)) return;
 
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -257,8 +258,8 @@ export class TaskViewController {
         }
         if (this.btnApprApprove) {
           this.btnApprApprove.innerHTML = isEdited
-            ? '<span class="btn-icon">&#x2714;</span> Approve with Edited Instructions'
-            : '<span class="btn-icon">&#x2714;</span> Approve Plan';
+            ? `<span class="btn-icon">${getIcon('check', 13)}</span> Approve Edited`
+            : `<span class="btn-icon">${getIcon('check', 13)}</span> Approve Plan`;
         }
       });
     }
@@ -326,8 +327,18 @@ export class TaskViewController {
     }
 
     if (this.apprCorrId) this.apprCorrId.textContent = task.correlationId;
-    if (this.apprSourceAgent) this.apprSourceAgent.textContent = task.fromAgent || 'Claude Code';
-    if (this.apprTargetAgent) this.apprTargetAgent.textContent = task.toAgent || 'Gemini CLI';
+    if (this.apprSourceAgent) this.apprSourceAgent.textContent = this._agentLabel(task.fromAgent) || 'Claude Code';
+    if (this.apprTargetAgent) this.apprTargetAgent.textContent = this._agentLabel(task.toAgent) || 'Gemini CLI';
+    const targetLabel = this._agentLabel(task.toAgent) || 'Gemini CLI';
+    const sourceLabel = this._agentLabel(task.fromAgent) || 'Claude Code';
+    const instrTargetEl = document.getElementById('appr-instructions-target');
+    if (instrTargetEl) instrTargetEl.textContent = targetLabel;
+    const planSourceEl = document.getElementById('appr-plan-source');
+    if (planSourceEl) planSourceEl.textContent = sourceLabel;
+    const impactEl = document.getElementById('appr-impact-text');
+    if (impactEl) {
+      impactEl.textContent = `Target: ${targetLabel} interactive session. Approving makes this task claimable in ${targetLabel}'s inbox. Native file and command permissions will still be enforced by the target CLI.`;
+    }
     if (this.apprCwd) this.apprCwd.textContent = task.cwd || this.projectCwd || '-';
     if (this.apprExpectedFiles) {
       this.apprExpectedFiles.textContent = (task.expectedFiles && task.expectedFiles.length > 0)
@@ -347,14 +358,14 @@ export class TaskViewController {
       this.badgeInstructionsEdited.style.display = 'none';
     }
     if (this.btnApprApprove) {
-      this.btnApprApprove.innerHTML = '<span class="btn-icon">&#x2714;</span> Approve Plan';
+      this.btnApprApprove.innerHTML = `<span class="btn-icon">${getIcon('check', 13)}</span> Approve Plan`;
       this.btnApprApprove.disabled = false;
     }
     if (this.btnApprReject) {
       this.btnApprReject.disabled = false;
     }
 
-    this.modalApproval.style.display = 'flex';
+    openLayer(this.modalApproval);
 
     // Auto-focus instructions input for rapid keyboard review
     requestAnimationFrame(() => {
@@ -365,7 +376,7 @@ export class TaskViewController {
   closeApprovalModal() {
     this.currentModalTask = null;
     if (this.modalApproval) {
-      this.modalApproval.style.display = 'none';
+      closeLayer(this.modalApproval);
     }
     // Restore focus
     if (this.lastFocusedElement && typeof this.lastFocusedElement.focus === 'function') {
@@ -398,7 +409,8 @@ export class TaskViewController {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to approve task');
 
-      this.onToast(`Delegation ${corrId} approved! Ready in Gemini inbox.`, 'success');
+      const approvedTarget = data.task ? this._agentLabel(data.task.toAgent) : 'the target agent';
+      this.onToast(`Delegation ${corrId} approved! Ready in ${approvedTarget} inbox.`, 'success');
       if (data.task) this.upsertTask(data.task);
 
       // Check if there are other pending approvals in the queue
@@ -509,7 +521,7 @@ export class TaskViewController {
         },
         body: JSON.stringify({
           correlationId,
-          targetAgent: 'gemini',
+          targetAgent: (this.agentSelector && this.agentSelector.value) || 'gemini',
           prompt: cleanPrompt,
           cwd: this.projectCwd,
           requiresApproval: true
@@ -536,8 +548,49 @@ export class TaskViewController {
       this.onToast(`Dispatch failed: ${err.message}`, 'error');
     } finally {
       this.dispatchBtn.disabled = false;
-      this.dispatchBtn.innerHTML = '<span class="btn-icon">&#x25B6;</span> Dispatch Task';
+      this.dispatchBtn.innerHTML = `<span class="btn-icon">${getIcon('send', 12)}</span> Dispatch Task`;
     }
+  }
+
+  /** Friendly label for an agent id (uses open terminal labels when known). */
+  _agentLabel(agentId) {
+    if (!agentId) return '';
+    const known = (this.agentTargets || []).find(a => a.id === agentId);
+    if (known) return known.label;
+    if (agentId === 'gemini') return 'Gemini CLI';
+    if (agentId === 'claude') return 'Claude Code';
+    if (agentId === 'user') return 'User';
+    return agentId;
+  }
+
+  _escapeHtml(str) {
+    return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  /**
+   * Populate the Target Agent selector from open agent terminals.
+   * agents: [{ id, label, status, mcpStatus }]
+   */
+  setAgentTargets(agents) {
+    if (!Array.isArray(agents)) return;
+    this.agentTargets = agents;
+    if (!this.agentSelector || typeof document === 'undefined') return;
+
+    const previous = this.agentSelector.value || 'gemini';
+    const signature = agents.map(a => `${a.id}|${a.label}|${a.mcpStatus}`).join(';');
+    if (signature === this._agentSignature) return;
+    this._agentSignature = signature;
+
+    this.agentSelector.innerHTML = '';
+    for (const a of agents) {
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      const mcp = a.mcpStatus && a.mcpStatus !== 'ONLINE' ? ` — MCP ${a.mcpStatus}` : '';
+      opt.textContent = `${a.label} (${a.id})${mcp}`;
+      this.agentSelector.appendChild(opt);
+    }
+    const ids = agents.map(a => a.id);
+    this.agentSelector.value = ids.includes(previous) ? previous : (ids.includes('gemini') ? 'gemini' : (ids[0] || ''));
   }
 
   upsertTask(task) {
@@ -547,7 +600,7 @@ export class TaskViewController {
     this.renderList();
     this.updateApprovalPill();
 
-    if (this.selectedTaskId === task.correlationId) {
+    if (this.selectedTaskId === task.correlationId && !this._isEditingDetail()) {
       this.renderDetail();
     }
   }
@@ -691,18 +744,17 @@ export class TaskViewController {
       const badgeClass = this._getBadgeClass(task.state);
       const elapsed = this._computeElapsed(task);
       const promptText = task.prompt || task.instructions || task.plan || 'No instructions provided';
-      const agentText = task.targetAgent || (task.fromAgent ? `${task.fromAgent} → ${task.toAgent}` : 'intercom');
 
       return `
-        <div class="task-card ${isSelected}" data-id="${task.correlationId}">
+        <div class="task-card ${isSelected}" data-id="${this._escapeHtml(task.correlationId)}" role="button" tabindex="0" aria-label="Task ${this._escapeHtml(task.correlationId)}">
           <div class="task-card-header">
-            <span class="task-corr-id">${task.correlationId}</span>
-            <span class="badge badge-xs ${badgeClass}">${task.state}</span>
+            <span class="task-route">${this._routeHtml(task)}</span>
+            ${this._cardBadge(task, badgeClass)}
           </div>
           <div class="task-card-prompt">${this._escape(promptText)}</div>
           <div class="task-card-footer">
-            <span>Agent: ${this._escape(agentText)}</span>
-            <span>${elapsed}</span>
+            <span class="task-corr-id">${this._escape(task.correlationId)}</span>
+            <span class="task-elapsed">${elapsed}</span>
           </div>
         </div>
       `;
@@ -711,6 +763,12 @@ export class TaskViewController {
     this.listContainer.querySelectorAll('.task-card').forEach(card => {
       card.addEventListener('click', () => {
         this.selectTask(card.dataset.id);
+      });
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          this.selectTask(card.dataset.id);
+        }
       });
     });
   }
@@ -736,62 +794,66 @@ export class TaskViewController {
     const latestProgress = task.lastProgress || (task.progressHistory ? task.progressHistory[task.progressHistory.length - 1] : null);
     const hasPercent = latestProgress && typeof latestProgress.percent === 'number' && !isNaN(latestProgress.percent);
 
+    const stateHistoryHtml = this._renderStateHistoryTimeline(task);
+
     this.detailContainer.innerHTML = `
-      <div class="detail-section">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 8px;">
-          <div>
-            <div style="display:flex; align-items:center; gap:8px;">
-              <span style="font-size: 14px; font-weight: 700; color: var(--color-info); font-family: var(--font-mono);">
-                ${task.correlationId}
-              </span>
-              <button class="btn btn-xs btn-outline" id="btn-copy-corr-id" title="Copy correlation ID">Copy</button>
-            </div>
-            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
-              Route: <strong>${this._escape(agentLabel)}</strong> | Duration: <strong>${elapsed}</strong> | Storage: <strong>Durable (.workbench_tasks)</strong>
-            </div>
-            <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px; font-family: var(--font-mono);">
-              Folder: <span style="color: var(--color-info);">${this._escape(task.cwd || '-')}</span>
-            </div>
+      <div class="detail-hero">
+        <div class="detail-hero-top">
+          <div class="detail-route">${this._routeHtml(task)}</div>
+          ${this._cardBadge(task, badgeClass, false)}
+        </div>
+        <div class="detail-id-row">
+          <span class="detail-id" title="${this._escapeHtml(task.correlationId)}">${this._escape(task.correlationId)}</span>
+          <button class="btn btn-xs btn-ghost" id="btn-copy-corr-id" title="Copy correlation ID">Copy</button>
+        </div>
+        ${(task.state === 'APPROVAL_REQUESTED' || (!isTerminal && task.state !== 'APPROVAL_REQUESTED')) ? `
+          <div class="detail-actions">
+            ${task.state === 'APPROVAL_REQUESTED' ? `<button class="btn btn-sm btn-primary" id="btn-detail-approve">Review &amp; Approve</button>` : ''}
+            ${!isTerminal && task.state !== 'APPROVAL_REQUESTED' ? `<button class="btn btn-sm btn-danger-soft" id="btn-cancel-task">Cancel Task</button>` : ''}
           </div>
-          <div style="display:flex; gap: 8px; align-items:center;">
-            <span class="badge ${badgeClass}">${task.state}</span>
-            ${task.state === 'APPROVAL_REQUESTED' ? `<button class="btn btn-xs btn-primary" id="btn-detail-approve">Review & Approve</button>` : ''}
-            ${!isTerminal && task.state !== 'APPROVAL_REQUESTED' ? `<button class="btn btn-xs btn-danger" id="btn-cancel-task">Cancel Task</button>` : ''}
+        ` : ''}
+        <dl class="kv-grid">
+          <dt>Duration</dt><dd>${elapsed}</dd>
+          <dt>Folder</dt><dd class="mono">${this._escape(task.cwd || '-')}</dd>
+          <dt>Storage</dt><dd>Durable (.workbench_tasks)</dd>
+        </dl>
+      </div>
+
+      ${this._renderAdviceSection(task)}
+
+      ${this._renderDeliveryNote(task)}
+
+      ${hasProgress ? `
+        <div class="task-progress-box" id="task-progress-box">
+          <div class="progress-bar-label">
+            <span class="progress-stage">${latestProgress.step ? this._escape(latestProgress.step) : 'Progress'}${latestProgress.message ? ` &mdash; ${this._escape(latestProgress.message)}` : ''}</span>
+            <span>${hasPercent ? `${latestProgress.percent}%` : 'Working'}</span>
+          </div>
+          <div class="progress-bar-wrap">
+            <div class="progress-bar-fill ${hasPercent ? '' : 'indeterminate'}" style="${hasPercent ? `width: ${latestProgress.percent}%;` : ''}"></div>
           </div>
         </div>
+      ` : ''}
 
-        ${hasProgress ? `
-          <div class="task-progress-box" id="task-progress-box">
-            <div class="progress-bar-label">
-              <span class="progress-stage">${latestProgress.step ? `[${this._escape(latestProgress.step)}]` : 'Progress'} ${latestProgress.message ? this._escape(latestProgress.message) : ''}</span>
-              <span>${hasPercent ? `${latestProgress.percent}%` : 'Executing'}</span>
-            </div>
-            <div class="progress-bar-wrap">
-              <div class="progress-bar-fill ${hasPercent ? '' : 'indeterminate'}" style="${hasPercent ? `width: ${latestProgress.percent}%;` : ''}"></div>
-            </div>
-          </div>
-        ` : ''}
+      ${task.state === 'QUEUED_FOR_CLAIM' ? `
+        <div class="callout callout-info">
+          <span class="impact-icon">${getIcon('hourglass', 15)}</span>
+          <span>Approved. Waiting for <strong>${this._escapeHtml(this._agentLabel(task.toAgent) || 'the worker')}</strong> to claim it &mdash; in that terminal, ask the agent to check its workbench inbox (e.g. <code>claim</code>).</span>
+        </div>
+      ` : ''}
 
-        ${task.state === 'QUEUED_FOR_CLAIM' ? `
-          <div class="impact-box" style="margin-top: 8px;">
-            <span class="impact-icon">&#x23F3;</span>
-            <span>Task approved! Waiting for Gemini claim. In visible Gemini terminal, type: <code>claim</code></span>
-          </div>
-        ` : ''}
-
-        ${task.state === 'RUNNING' || task.state === 'CLAIMED' ? `
-          <div class="impact-box" style="margin-top: 8px; background: rgba(59, 130, 246, 0.1); border-color: rgba(59, 130, 246, 0.3); color: #93c5fd;">
-            <span class="impact-icon">&#x2699;</span>
-            <span>Gemini CLI is executing this task in the visible terminal pane. Native file permission prompts remain active.</span>
-          </div>
-        ` : ''}
-      </div>
+      ${task.state === 'RUNNING' || task.state === 'CLAIMED' ? `
+        <div class="callout callout-accent">
+          <span class="impact-icon">${getIcon('terminal', 15)}</span>
+          <span><strong>${this._escapeHtml(this._agentLabel(task.toAgent) || 'The worker agent')}</strong> is working on this in its visible terminal. Native file permission prompts stay active.</span>
+        </div>
+      ` : ''}
 
       ${task.lateCompletion ? `
         <div class="late-completion-banner" id="task-late-completion-box">
-          <div class="late-completion-title">&#x26A0; Late Completion Recorded</div>
+          <div class="late-completion-title">Late completion recorded</div>
           <div class="late-completion-meta">
-            Completed at ${new Date(task.lateCompletion.completedAt).toLocaleTimeString()} after task expired/cancelled (${((task.lateCompletion.executionDurationMs || 0) / 1000).toFixed(1)}s duration).
+            Finished at ${new Date(task.lateCompletion.completedAt).toLocaleTimeString()} after the task expired or was cancelled (${((task.lateCompletion.executionDurationMs || 0) / 1000).toFixed(1)}s).
           </div>
           <div class="late-completion-output">${this._escape(task.lateCompletion.result || '(No output)')}</div>
         </div>
@@ -799,61 +861,59 @@ export class TaskViewController {
 
       ${task.plan ? `
         <div class="detail-section">
-          <div class="detail-title">Proposed Plan</div>
-          <div class="code-block" style="max-height: 100px;">${this._escape(task.plan)}</div>
+          <div class="detail-title">Plan</div>
+          <div class="code-block is-compact">${this._escape(task.plan)}</div>
         </div>
       ` : ''}
 
       <div class="detail-section">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px;">
-          <div class="detail-title" style="margin-bottom:0;">Instructions</div>
-          <button class="btn btn-xs btn-outline" id="btn-copy-instructions" title="Copy instructions">Copy</button>
+        <div class="section-head">
+          <div class="detail-title">Instructions</div>
+          <button class="btn btn-xs btn-ghost" id="btn-copy-instructions" title="Copy instructions">Copy</button>
         </div>
-        <div class="code-block" style="max-height: 80px;">${this._escape(promptContent)}</div>
+        <div class="code-block is-compact">${this._escape(promptContent)}</div>
       </div>
 
       ${task.modifiedFiles && task.modifiedFiles.length > 0 ? `
         <div class="detail-section">
           <div class="detail-title">Modified Files</div>
-          <div class="code-block" style="color: #4ade80;">${this._escape(task.modifiedFiles.join('\n'))}</div>
+          <div class="code-block tone-success">${this._escape(task.modifiedFiles.join('\n'))}</div>
         </div>
       ` : ''}
 
       ${task.testResults ? `
         <div class="detail-section">
-          <div class="detail-title">Verification & Test Results</div>
+          <div class="detail-title">Verification &amp; Tests</div>
           <div class="code-block">${this._escape(typeof task.testResults === 'object' ? JSON.stringify(task.testResults, null, 2) : String(task.testResults))}</div>
         </div>
       ` : ''}
 
       <div class="detail-section">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px;">
-          <div class="detail-title" style="margin-bottom:0;">Agent Response / Implementation Output</div>
-          <button class="btn btn-xs btn-outline" id="btn-copy-output" title="Copy output">Copy</button>
+        <div class="section-head">
+          <div class="detail-title">Agent Output</div>
+          <button class="btn btn-xs btn-ghost" id="btn-copy-output" title="Copy output">Copy</button>
         </div>
         <div class="code-block" id="detail-output-stream">${this._escape(outputContent)}</div>
       </div>
 
       ${task.error ? `
-        <div class="detail-section" style="border-color: rgba(239, 68, 68, 0.4);">
-          <div class="detail-title" style="color: var(--color-danger);">Error Diagnostic</div>
-          <div class="code-block" style="color: #fca5a5;">${this._escape(task.error)}</div>
+        <div class="detail-section">
+          <div class="detail-title">Error</div>
+          <div class="code-block tone-danger">${this._escape(task.error)}</div>
         </div>
       ` : ''}
 
       <div class="detail-section">
-        <div class="detail-title">State Transition History & Duration Timeline</div>
-        <div style="font-size: 11px; font-family: var(--font-mono); color: var(--text-muted); line-height: 1.6;">
-          ${this._renderStateHistoryTimeline(task)}
-        </div>
+        <div class="detail-title">Timeline</div>
+        ${stateHistoryHtml}
       </div>
 
       ${task.progressHistory && task.progressHistory.length > 0 ? `
         <div class="detail-section">
-          <div class="detail-title">Execution Progress Log</div>
-          <div style="font-size: 11px; font-family: var(--font-mono); color: var(--color-info); line-height: 1.5;">
-            ${task.progressHistory.map(p => `&bull; ${new Date(p.timestamp).toLocaleTimeString()}: <strong>${this._escape(p.step || 'Progress')}</strong> ${p.percent !== undefined ? `(${p.percent}%)` : ''} ${p.message ? `&mdash; ${this._escape(p.message)}` : ''}`).join('<br>')}
-          </div>
+          <div class="detail-title">Progress Log</div>
+          <ul class="progress-log">
+            ${task.progressHistory.map(p => `<li><time>${new Date(p.timestamp).toLocaleTimeString()}</time><strong>${this._escape(p.step || 'Progress')}</strong>${p.percent !== undefined ? ` (${p.percent}%)` : ''}${p.message ? ` &mdash; ${this._escape(p.message)}` : ''}</li>`).join('')}
+          </ul>
         </div>
       ` : ''}
     `;
@@ -887,6 +947,25 @@ export class TaskViewController {
       });
     }
 
+    const adviceInput = document.getElementById('advice-answer-input');
+    if (adviceInput) {
+      this.adviceDrafts = this.adviceDrafts || {};
+      adviceInput.value = this.adviceDrafts[task.correlationId] || '';
+      adviceInput.addEventListener('input', () => {
+        this.adviceDrafts[task.correlationId] = adviceInput.value;
+      });
+      adviceInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          document.getElementById('btn-advice-answer')?.click();
+        }
+      });
+    }
+    const adviceBtn = document.getElementById('btn-advice-answer');
+    if (adviceBtn) {
+      adviceBtn.addEventListener('click', () => this.answerAdvice(task.correlationId));
+    }
+
     const cancelBtn = document.getElementById('btn-cancel-task');
     if (cancelBtn) {
       cancelBtn.addEventListener('click', async () => {
@@ -902,6 +981,108 @@ export class TaskViewController {
         }
       });
     }
+  }
+
+  async answerAdvice(correlationId) {
+    const input = document.getElementById('advice-answer-input');
+    const answer = input ? input.value.trim() : '';
+    if (!answer) {
+      if (input) {
+        input.classList.add('validation-error');
+        setTimeout(() => input.classList.remove('validation-error'), 600);
+        input.focus();
+      }
+      return;
+    }
+    try {
+      const res = await fetch('/api/intercom/advice/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+        body: JSON.stringify({ correlationId, answer })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to send answer');
+      if (this.adviceDrafts) delete this.adviceDrafts[correlationId];
+      if (data.task) this.upsertTask(data.task);
+      this.onToast(`Answer sent to ${this._agentLabel(data.task?.toAgent)}`, 'success');
+    } catch (err) {
+      this.onToast(`Could not send answer: ${err.message}`, 'error');
+    }
+  }
+
+  _cardBadge(task, badgeClass, compact = true) {
+    const size = compact ? 'badge-xs' : '';
+    if ((task.state === 'RUNNING' || task.state === 'CLAIMED') && task.adviceStatus === 'PENDING') {
+      return `<span class="badge ${size} badge-warning" title="The worker is waiting for an answer">Needs advice</span>`;
+    }
+    if (task.state === 'QUEUED_FOR_CLAIM') {
+      const pos = this.queuePositions ? this.queuePositions[task.correlationId] : null;
+      return `<span class="badge ${size} ${badgeClass}">${pos ? `Queued #${pos}` : 'Queued'}</span>`;
+    }
+    return `<span class="badge ${size} ${badgeClass}">${this._stateLabel(task.state)}</span>`;
+  }
+
+  /** Queue snapshot from /api/queue or dispatch_status events. */
+  setQueueStatus(status) {
+    const positions = {};
+    for (const w of Object.values((status && status.workers) || {})) {
+      (w.waiting || []).forEach((id, idx) => { positions[id] = idx + 1; });
+    }
+    const changed = JSON.stringify(positions) !== JSON.stringify(this.queuePositions || {});
+    this.queuePositions = positions;
+    if (changed && typeof document !== 'undefined' && this.listContainer) {
+      this.renderList();
+      if (this.selectedTaskId && !this._isEditingDetail()) this.renderDetail();
+    }
+  }
+
+  _isEditingDetail() {
+    if (typeof document === 'undefined' || !this.detailContainer) return false;
+    const el = document.activeElement;
+    return !!(el && this.detailContainer.contains(el) && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT'));
+  }
+
+  _renderAdviceSection(task) {
+    const requests = task.adviceRequests || [];
+    if (requests.length === 0) return '';
+    const items = requests.map((r) => {
+      const pending = !r.answeredAt;
+      return `
+        <div class="advice-item ${pending ? 'is-pending' : ''}">
+          <div class="advice-meta">${this._escapeHtml(this._agentLabel(r.askedBy))} asked at ${new Date(r.askedAt).toLocaleTimeString()}</div>
+          <div class="advice-q">${this._escape(r.question)}</div>
+          ${pending ? '' : `<div class="advice-a">${this._escape(r.answer)}</div><div class="advice-meta">Answered by ${this._escapeHtml(this._agentLabel(r.answeredBy === 'human-ui' ? 'user' : r.answeredBy))} at ${new Date(r.answeredAt).toLocaleTimeString()}</div>`}
+        </div>`;
+    }).join('');
+    const open = requests.some(r => !r.answeredAt) && (task.state === 'RUNNING' || task.state === 'CLAIMED');
+    const parentIsAgent = task.fromAgent && task.fromAgent !== 'user';
+    return `
+      <div class="detail-section">
+        <div class="detail-title">Questions from the worker</div>
+        <div class="advice-list">${items}</div>
+        ${open ? `
+          <div class="advice-form">
+            <div class="help-text">${parentIsAgent ? `${this._escapeHtml(this._agentLabel(task.fromAgent))} has been asked in its terminal. You can also answer here.` : 'Answer here to unblock the worker.'}</div>
+            <textarea id="advice-answer-input" class="textarea-input" placeholder="Type your answer for ${this._escapeHtml(this._agentLabel(task.toAgent))}"></textarea>
+            <button class="btn btn-sm btn-primary" id="btn-advice-answer">Send Answer</button>
+          </div>
+        ` : ''}
+      </div>`;
+  }
+
+  _renderDeliveryNote(task) {
+    const notes = [];
+    if (task.state === 'QUEUED_FOR_CLAIM' && task.lastWakeAt) {
+      notes.push(`${this._escapeHtml(this._agentLabel(task.toAgent))} was asked to pick this up at ${new Date(task.lastWakeAt).toLocaleTimeString()}${task.wakeCount > 1 ? ` (attempt ${task.wakeCount})` : ''}.`);
+    }
+    if (task.resumeCount) {
+      notes.push(`Resumed after ${task.resumeCount} restart${task.resumeCount > 1 ? 's' : ''}.`);
+    }
+    if (task.parentNotifiedAt) {
+      notes.push(`Report typed into ${this._escapeHtml(this._agentLabel(task.fromAgent))} at ${new Date(task.parentNotifiedAt).toLocaleTimeString()}.`);
+    }
+    if (notes.length === 0) return '';
+    return `<div class="delivery-note">${notes.join(' ')}</div>`;
   }
 
   async cancelTask(correlationId) {
@@ -930,14 +1111,21 @@ export class TaskViewController {
   }
 
   _renderStateHistoryTimeline(task) {
+    const toneFor = (state) => {
+      if (state === 'COMPLETED') return 'is-success';
+      if (['FAILED', 'TIMED_OUT', 'REJECTED', 'EXPIRED'].includes(state)) return 'is-danger';
+      return '';
+    };
+
     if (!task.stateHistory || task.stateHistory.length === 0) {
-      return `&bull; ${new Date(task.createdAt || Date.now()).toLocaleTimeString()} &rarr; <strong>${this._escape(task.state)}</strong>`;
+      const t = new Date(task.createdAt || Date.now()).toLocaleTimeString();
+      return `<ol class="timeline"><li class="timeline-item ${toneFor(task.state)}"><span class="timeline-dot"></span><div class="timeline-body"><span class="timeline-state">${this._escape(task.state)}</span><span class="timeline-meta">${t}</span></div></li></ol>`;
     }
 
     const isTerminal = ['COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED', 'REJECTED', 'EXPIRED'].includes(task.state);
     const now = Date.now();
 
-    return task.stateHistory.map((h, idx) => {
+    const items = task.stateHistory.map((h, idx) => {
       const entryTime = typeof h.timestamp === 'number' && !isNaN(h.timestamp) ? h.timestamp : task.createdAt || now;
       const nextEntry = task.stateHistory[idx + 1];
       let durationMs = 0;
@@ -956,12 +1144,44 @@ export class TaskViewController {
       if (isLive) durStr = `${durStr} active`;
 
       const timeStr = new Date(entryTime).toLocaleTimeString();
-      const stateName = this._escape(h.to || h.state || 'UNKNOWN');
-      const reasonStr = h.reason ? `(${this._escape(h.reason)})` : '';
+      const rawState = h.to || h.state || 'UNKNOWN';
+      const stateName = this._escape(rawState);
+      const reasonStr = h.reason ? ` &middot; ${this._escape(h.reason)}` : '';
       const actorStr = this._escape(h.actor || 'system');
+      const cls = isLive ? 'is-live' : toneFor(rawState);
 
-      return `&bull; <span style="color:var(--text-dim);">${timeStr}</span> &rarr; <strong>${stateName}</strong> <span class="badge badge-xs badge-outline" style="margin: 0 4px;">${durStr}</span> ${reasonStr} <span style="color:var(--text-dim);">&mdash; ${actorStr}</span>`;
-    }).join('<br>');
+      return `<li class="timeline-item ${cls}"><span class="timeline-dot"></span><div class="timeline-body"><div class="timeline-row"><span class="timeline-state">${stateName}</span><span class="badge badge-xs ${isLive ? 'badge-primary' : 'badge-outline'}">${durStr}</span></div><span class="timeline-meta">${timeStr} &middot; ${actorStr}${reasonStr}</span></div></li>`;
+    });
+    return `<ol class="timeline">${items.join('')}</ol>`;
+  }
+
+  /** Human readable state label (keeps the canonical state for screen readers via title). */
+  _stateLabel(state) {
+    const map = {
+      APPROVAL_REQUESTED: 'Needs approval',
+      QUEUED_FOR_CLAIM: 'Queued',
+      CLAIMED: 'Claimed',
+      RUNNING: 'Running',
+      COMPLETED: 'Completed',
+      FAILED: 'Failed',
+      TIMED_OUT: 'Timed out',
+      CANCELLED: 'Cancelled',
+      REJECTED: 'Rejected',
+      EXPIRED: 'Expired',
+      APPROVED: 'Approved',
+      SENT: 'Sent'
+    };
+    return map[state] || this._escape(String(state || 'Unknown'));
+  }
+
+  _routeHtml(task) {
+    if (task.targetAgent && !task.fromAgent) {
+      return `<span>${this._escapeHtml(this._agentLabel(task.targetAgent))}</span>`;
+    }
+    if (task.fromAgent) {
+      return `<span>${this._escapeHtml(this._agentLabel(task.fromAgent))}</span><span class="route-sep">&rarr;</span><span>${this._escapeHtml(this._agentLabel(task.toAgent))}</span>`;
+    }
+    return '<span>Intercom</span>';
   }
 
   _computeElapsed(task) {
@@ -993,7 +1213,7 @@ export class TaskViewController {
         this.renderList();
         if (this.selectedTaskId) {
           const selected = this.tasks.get(this.selectedTaskId);
-          if (selected && ['RUNNING', 'CLAIMED', 'SENT'].includes(selected.state)) {
+          if (selected && ['RUNNING', 'CLAIMED', 'SENT'].includes(selected.state) && !this._isEditingDetail()) {
             this.renderDetail();
           }
         }

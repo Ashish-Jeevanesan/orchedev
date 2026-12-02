@@ -42,7 +42,9 @@ async function main() {
 
   const server = new WorkbenchServer({
     cwd: CWD,
-    port: process.env.PORT ? Number(process.env.PORT) : 0
+    port: process.env.PORT ? Number(process.env.PORT) : 0,
+    // Durable local work queue: created on first start, resumed on later starts
+    dbPath: process.env.WORKBENCH_DB_PATH || path.join(CWD, 'data', 'orchedev.db')
   });
 
   const { port, sessionToken } = await server.start();

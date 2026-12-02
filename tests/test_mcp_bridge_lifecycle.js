@@ -112,7 +112,7 @@ async function runTests() {
     try { fs.unlinkSync(testTasksFile); } catch (e) {}
   }
 
-  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0 });
+  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, agentApproval: 'required' /* this suite exercises the human approval gate for agent tasks */ });
   const { port, sessionToken } = await server.start();
   console.log(`[Setup] Workbench server running on 127.0.0.1:${port}`);
 

@@ -327,8 +327,9 @@ async function runWorkstreamHE2ETests() {
     assert(recoveredQueued.state === DelegationState.QUEUED_FOR_CLAIM, 'Queued task in user workspace remains QUEUED_FOR_CLAIM (not falsely expired)');
 
     const recoveredRunning = instB2.intercom.getDelegation(runningTask.correlationId);
-    assert(recoveredRunning.state === DelegationState.FAILED, 'Interrupted running task recovered as FAILED');
-    assert(recoveredRunning.error.includes('Server or coordinator restarted'), 'Failure reason records coordinator restart');
+    // Durable work queue: interrupted work is resumed (re-queued at its original FIFO position), not failed
+    assert(recoveredRunning.state === DelegationState.QUEUED_FOR_CLAIM, 'Interrupted running task re-queued after restart');
+    assert(recoveredRunning.resumeCount === 1 && recoveredRunning.stateHistory.some(h => /Resumed after restart/.test(h.reason || '')), 'Resume recorded in task history');
 
     // Step 3: Delete external project and restart again
     fs.rmSync(externalProjectDir, { recursive: true, force: true });

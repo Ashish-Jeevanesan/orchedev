@@ -7,7 +7,9 @@ import { WebSocket } from 'ws';
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
 function connectTerminalWs(port, id, token) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/terminal?id=${id}`, [`token.${token}`]);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/terminal?id=${id}`, [`token.${token}`], {
+    headers: { Origin: `http://127.0.0.1:${port}` }
+  });
   let buffer = '';
 
   ws.on('open', () => {

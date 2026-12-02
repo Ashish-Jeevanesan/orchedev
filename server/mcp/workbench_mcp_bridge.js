@@ -22,6 +22,22 @@ const TOKEN = getArg('--token', 'WORKBENCH_TOKEN', '');
 const BRIDGE_CWD = getArg('--cwd', 'WORKBENCH_PROJECT_CWD', process.cwd());
 const SESSION_ID = `mcp_${AGENT_ID}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
+// Role decides which tools this agent sees:
+//   delegator -> can delegate tasks to other agents and track them
+//   worker    -> can receive, claim and report on delegated tasks
+//   both      -> all of the above (default for additional plug-and-play terminals)
+// Primary sessions keep their historical roles (claude = delegator, gemini = worker).
+const VALID_ROLES = ['delegator', 'worker', 'both'];
+function defaultRoleFor(agentId) {
+  if (agentId === 'claude') return 'delegator';
+  if (agentId === 'gemini') return 'worker';
+  return 'both';
+}
+const REQUESTED_ROLE = (getArg('--role', 'WORKBENCH_AGENT_ROLE', '') || '').toLowerCase();
+const ROLE = VALID_ROLES.includes(REQUESTED_ROLE) ? REQUESTED_ROLE : defaultRoleFor(AGENT_ID);
+const CAN_DELEGATE = ROLE === 'delegator' || ROLE === 'both';
+const CAN_WORK = ROLE === 'worker' || ROLE === 'both';
+
 if (!PORT || !TOKEN) {
   console.error(`[MCP Bridge ${AGENT_ID}] Error: WORKBENCH_PORT and WORKBENCH_TOKEN are required.`);
   process.exit(1);
@@ -85,8 +101,44 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
     }
   ];
 
-  if (AGENT_ID === 'claude') {
+  if (CAN_DELEGATE) {
     tools.push(
+      {
+        name: 'delegate_task',
+        description: 'Queue a task for another agent terminal in the Workbench (use discover_peers to see agent IDs, e.g. "gemini", "claude-2", "codex-1"). Tasks go into the target\'s durable FIFO queue and are picked up automatically when it is free. By default this returns immediately; when the work is done OrcheDev types a report (summary, files changed, tests) into this terminal, and if the worker needs a decision you will be asked here (answer with answer_worker). Set wait=true to block until the result instead.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            toAgent: {
+              type: 'string',
+              description: 'Agent ID of the target terminal (from discover_peers).'
+            },
+            plan: {
+              type: 'string',
+              description: 'The architectural plan or specification for the task.'
+            },
+            instructions: {
+              type: 'string',
+              description: 'Clear, actionable instructions for the target agent to execute.'
+            },
+            expectedFiles: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional list of files expected to be created or modified.'
+            },
+            timeoutSeconds: {
+              type: 'number',
+              description: 'Optional execution timeout in seconds once the worker starts (default: 900).'
+            },
+            wait: {
+              type: 'boolean',
+              description: 'If true, block until the worker finishes and return its result here (default: false = queue and get a report later).'
+            }
+          },
+          required: ['toAgent', 'instructions'],
+          additionalProperties: false
+        }
+      },
       {
         name: 'delegate_to_gemini',
         description: 'Delegate an implementation or refactoring task to the interactive Gemini CLI agent. Holds until Gemini completes.',
@@ -116,6 +168,19 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
         }
       },
       {
+        name: 'answer_worker',
+        description: 'Answer a question a worker asked about a task you delegated (sent to you as an "[OrcheDev] ... needs your advice" message).',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            correlationId: { type: 'string', description: 'The correlation ID of the delegated task.' },
+            answer: { type: 'string', description: 'Your decision or guidance for the worker.' }
+          },
+          required: ['correlationId', 'answer'],
+          additionalProperties: false
+        }
+      },
+      {
         name: 'get_delegation_status',
         description: 'Check the real-time status of a delegated task by its correlation ID.',
         inputSchema: {
@@ -133,11 +198,11 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
     );
   }
 
-  if (AGENT_ID === 'gemini') {
+  if (CAN_WORK) {
     tools.push(
       {
         name: 'get_inbox',
-        description: 'Fetch approved delegated tasks waiting in the Workbench inbox for Gemini to execute.',
+        description: `List the tasks waiting in this agent's (${AGENT_ID}) durable work queue, oldest first. Only the first one can be claimed (FIFO), and only when no other task is in progress.`,
         inputSchema: {
           type: 'object',
           properties: {},
@@ -154,6 +219,31 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
               type: 'string',
               description: 'The correlation ID of the task to claim.'
             }
+          },
+          required: ['correlationId'],
+          additionalProperties: false
+        }
+      },
+      {
+        name: 'ask_parent',
+        description: 'Ask the agent (or user) who delegated your current task for a decision or clarification. Your question is delivered to them; this call waits up to ~8 minutes for the answer. If it returns without an answer, keep waiting with wait_for_advice.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            correlationId: { type: 'string', description: 'The correlation ID of the task you are working on.' },
+            question: { type: 'string', description: 'What you need decided, with the options you see.' }
+          },
+          required: ['correlationId', 'question'],
+          additionalProperties: false
+        }
+      },
+      {
+        name: 'wait_for_advice',
+        description: 'Keep waiting (up to ~8 minutes) for the answer to your last ask_parent question.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            correlationId: { type: 'string', description: 'The correlation ID of the task you are working on.' }
           },
           required: ['correlationId'],
           additionalProperties: false
@@ -184,7 +274,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'report_task_completion',
-        description: 'Report the successful completion of a delegated task back to Claude and the Workbench.',
+        description: 'Finish the task you claimed and send your report back to the delegating agent. The summary is the report: say what you did, why, and anything they should review. OrcheDev then gives you the next queued task.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -255,25 +345,57 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
 
-    if (name === 'delegate_to_gemini') {
+    if (name === 'delegate_task' || name === 'delegate_to_gemini') {
+      if (!CAN_DELEGATE) {
+        throw new Error(`Agent '${AGENT_ID}' (role: ${ROLE}) is not permitted to delegate tasks`);
+      }
       const { plan, instructions, expectedFiles, timeoutSeconds } = toolArgs || {};
+      const toAgent = name === 'delegate_to_gemini'
+        ? 'gemini'
+        : String((toolArgs && toolArgs.toAgent) || '').trim().toLowerCase();
       const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : 900000;
+      // delegate_to_gemini keeps its historical blocking behaviour; delegate_task queues by default
+      const wait = name === 'delegate_to_gemini' ? true : (toolArgs && toolArgs.wait === true);
 
+      if (!toAgent || !/^[a-z0-9_-]{1,40}$/.test(toAgent)) {
+        throw new Error('toAgent parameter is required and must be a valid agent ID (see discover_peers)');
+      }
+      if (toAgent === AGENT_ID) {
+        throw new Error('An agent cannot delegate a task to itself');
+      }
       if (!instructions || typeof instructions !== 'string' || instructions.trim() === '') {
         throw new Error('instructions parameter is required and cannot be empty');
       }
 
-      console.error(`[MCP Bridge ${AGENT_ID}] Delegating task to Gemini in ${BRIDGE_CWD}...`);
+      console.error(`[MCP Bridge ${AGENT_ID}] Delegating task to ${toAgent} in ${BRIDGE_CWD}...`);
       const result = await coordinatorFetch('/api/intercom/delegate', 'POST', {
-        fromAgent: 'claude',
-        toAgent: 'gemini',
+        fromAgent: AGENT_ID,
+        toAgent,
         plan: plan || instructions,
         instructions: instructions.trim(),
         expectedFiles: expectedFiles || [],
         cwd: BRIDGE_CWD,
         requiresApproval: true,
-        timeoutMs
+        timeoutMs,
+        executionTimeoutMs: timeoutMs,
+        wait
       });
+
+      if (result.queued) {
+        const where = result.requiresApproval
+          ? 'It is waiting for the user to approve it in OrcheDev, then it joins the queue.'
+          : result.activeTask
+            ? `${toAgent} is busy with ${result.activeTask}; this task is #${result.position} in its queue.`
+            : `It is #${result.position} in ${toAgent}'s queue and will be picked up as soon as ${toAgent} is idle.`;
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Task queued for ${toAgent}.\nCorrelation ID: ${result.correlationId}\n${where}\nYou don't need to wait: when ${toAgent} finishes, OrcheDev will type a report into this terminal. If ${toAgent} needs a decision you'll be asked here — reply with answer_worker. You can also check progress with get_delegation_status.`
+            }
+          ]
+        };
+      }
 
       if (result.rejected) {
         return {
@@ -300,14 +422,26 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       const testResultsText = result.testResults
         ? (typeof result.testResults === 'object' ? JSON.stringify(result.testResults, null, 2) : String(result.testResults))
         : 'None reported';
+      const targetName = toAgent === 'gemini' ? 'Gemini' : toAgent;
 
       return {
         content: [
           {
             type: 'text',
-            text: `Gemini implementation completed successfully!\nCorrelation ID: ${result.correlationId}\nDuration: ${Math.round(result.durationMs / 1000)}s\nSummary:\n${result.summary}\n\nFiles Modified:\n${(result.modifiedFiles || []).join(', ') || 'None reported'}\n\nTest Results:\n${testResultsText}\n\nPlease review these changes, run appropriate tests in your terminal, and report your review findings to the user.`
+            text: `${targetName} implementation completed successfully!\nCorrelation ID: ${result.correlationId}\nDuration: ${Math.round((result.durationMs || 0) / 1000)}s\nSummary:\n${result.summary}\n\nFiles Modified:\n${(result.modifiedFiles || []).join(', ') || 'None reported'}\n\nTest Results:\n${testResultsText}\n\nPlease review these changes, run appropriate tests in your terminal, and report your review findings to the user.`
           }
         ]
+      };
+    }
+
+    if (name === 'answer_worker') {
+      if (!CAN_DELEGATE) {
+        throw new Error(`Agent '${AGENT_ID}' (role: ${ROLE}) does not delegate tasks`);
+      }
+      const { correlationId, answer } = toolArgs || {};
+      const res = await coordinatorFetch('/api/intercom/advice/answer', 'POST', { agentId: AGENT_ID, correlationId, answer });
+      return {
+        content: [{ type: 'text', text: `Answer delivered to ${res.task?.toAgent || 'the worker'} for task ${correlationId}.` }]
       };
     }
 
@@ -321,6 +455,37 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: JSON.stringify(task, null, 2)
           }
         ]
+      };
+    }
+
+    const WORKER_TOOLS = ['get_inbox', 'claim_task', 'report_progress', 'report_task_completion', 'report_task_failure', 'ask_parent', 'wait_for_advice'];
+    if (WORKER_TOOLS.includes(name) && !CAN_WORK) {
+      throw new Error(`Agent '${AGENT_ID}' (role: ${ROLE}) does not receive delegated tasks`);
+    }
+
+    if (name === 'ask_parent' || name === 'wait_for_advice') {
+      const { correlationId, question } = toolArgs || {};
+      if (name === 'ask_parent') {
+        await coordinatorFetch('/api/intercom/advice/request', 'POST', {
+          agentId: AGENT_ID,
+          sessionId: SESSION_ID,
+          correlationId,
+          question
+        });
+      }
+      // Wait in one-minute long-polls for up to ~8 minutes (stays inside CLI tool timeouts)
+      const deadline = Date.now() + 8 * 60 * 1000;
+      while (Date.now() < deadline) {
+        const r = await coordinatorFetch('/api/intercom/advice/wait', 'POST', { correlationId, timeoutMs: 60000 });
+        if (r.status === 'answered') {
+          return {
+            content: [{ type: 'text', text: `Answer from ${r.answeredBy} for task ${correlationId}:\n${r.answer}\n\nContinue the task with this guidance.` }]
+          };
+        }
+        if (r.status !== 'pending') break;
+      }
+      return {
+        content: [{ type: 'text', text: `No answer yet for task ${correlationId}. Call wait_for_advice to keep waiting (the question stays open; an answer that arrives meanwhile will also be typed into this terminal).` }]
       };
     }
 
@@ -348,7 +513,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         content: [
           {
             type: 'text',
-            text: `Task '${correlationId}' claimed successfully!\n\nInstructions:\n${task.instructions}\n\nPlan:\n${task.plan}\n\nExpected Files: ${(task.expectedFiles || []).join(', ') || 'None specified'}`
+            text: `Task '${correlationId}' claimed successfully!\n\nInstructions:\n${task.instructions}\n\nPlan:\n${task.plan}\n\nExpected Files: ${(task.expectedFiles || []).join(', ') || 'None specified'}\n\nFrom: ${task.fromAgent}. If you need a decision, call ask_parent. When done, call report_task_completion with a report of what you did (or report_task_failure).`
           }
         ]
       };
@@ -389,7 +554,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         content: [
           {
             type: 'text',
-            text: `Task '${correlationId}' marked COMPLETED and reported back to Claude!`
+            text: `Task '${correlationId}' marked COMPLETED and reported back to the delegating agent!`
           }
         ]
       };
@@ -443,9 +608,10 @@ async function registerWithCoordinator() {
     pid: process.pid,
     cliVersion: process.version,
     cwd: BRIDGE_CWD,
-    capabilities: AGENT_ID === 'claude'
-      ? ['planning', 'delegation', 'verification']
-      : ['implementation', 'refactoring', 'testing']
+    capabilities: [
+      ...(CAN_DELEGATE ? ['planning', 'delegation', 'verification'] : []),
+      ...(CAN_WORK ? ['implementation', 'refactoring', 'testing'] : [])
+    ]
   });
   console.error(`[MCP Bridge ${AGENT_ID}] Successfully registered with Workbench Coordinator (session: ${SESSION_ID}).`);
   currentBackoffMs = 2000; // Reset backoff on success

@@ -1,0 +1,451 @@
+// D:\Ashish_P\AI-Tools\custom-OCT\tests\test_plug_and_play_terminals.js
+// Plug-and-play terminals: profiles, dynamic instances, per-instance MCP wiring,
+// generic multi-agent delegation, and regression checks for the Dec 2026 bug fixes.
+
+import { WorkbenchServer } from '../server/server.js';
+import { WebSocket } from 'ws';
+import { spawn } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import {
+  TerminalProfileStore,
+  BUILTIN_PROFILES,
+  resolveCommand,
+  parseNpmCmdShim,
+  splitArgs,
+  validateProfileInput,
+  clearResolveCache
+} from '../server/terminal_profiles.js';
+import { TerminalManager, MAX_TERMINAL_INSTANCES } from '../server/terminal_manager.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const BRIDGE_SCRIPT = path.join(PROJECT_ROOT, 'server', 'mcp', 'workbench_mcp_bridge.js');
+const TASKS_FILE = path.join(PROJECT_ROOT, '.workbench_tasks.json');
+
+let passed = 0;
+let failed = 0;
+function assert(condition, desc) {
+  if (condition) {
+    console.log(`  [PASS] ${desc}`);
+    passed++;
+  } else {
+    console.error(`  [FAIL] ${desc}`);
+    failed++;
+  }
+}
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+class McpClient {
+  constructor(args, env = {}) {
+    this.args = args;
+    this.env = env;
+    this.msgId = 1;
+    this.pending = new Map();
+    this.buffer = '';
+  }
+
+  async start() {
+    this.child = spawn(process.execPath, [BRIDGE_SCRIPT, ...this.args], {
+      cwd: PROJECT_ROOT,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...this.env }
+    });
+    this.child.stderr.on('data', () => {});
+    this.child.stdout.on('data', (chunk) => {
+      this.buffer += chunk.toString();
+      let idx;
+      while ((idx = this.buffer.indexOf('\n')) !== -1) {
+        const line = this.buffer.slice(0, idx).trim();
+        this.buffer = this.buffer.slice(idx + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id !== undefined && this.pending.has(msg.id)) {
+            const { resolve, reject } = this.pending.get(msg.id);
+            this.pending.delete(msg.id);
+            if (msg.error) reject(new Error(msg.error.message));
+            else resolve(msg.result);
+          }
+        } catch (e) {}
+      }
+    });
+    await sleep(500);
+    await this.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'pnp-test', version: '1.0.0' }
+    });
+  }
+
+  request(method, params = {}) {
+    const id = this.msgId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+
+  async toolNames() {
+    const res = await this.request('tools/list');
+    return res.tools.map(t => t.name);
+  }
+
+  call(name, args = {}) {
+    return this.request('tools/call', { name, arguments: args });
+  }
+
+  async stop() {
+    try { this.child.stdin.end(); } catch (e) {}
+    await sleep(300);
+    try { this.child.kill(); } catch (e) {}
+  }
+}
+
+function connectTerminal(port, token, id) {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/terminal?id=${id}`, [`token.${token}`], {
+      headers: { Origin: `http://127.0.0.1:${port}` }
+    });
+    const state = { ws, output: '', errors: [], closeCode: null };
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'output') state.output += msg.data;
+        if (msg.type === 'error') state.errors.push(msg);
+      } catch (e) {}
+    });
+    ws.on('close', (code) => { state.closeCode = code; });
+    ws.on('open', () => resolve(state));
+    ws.on('error', () => resolve(state));
+  });
+}
+
+async function waitFor(fn, timeoutMs = 15000, stepMs = 200) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await fn()) return true;
+    await sleep(stepMs);
+  }
+  return false;
+}
+
+async function run() {
+  console.log('===============================================================');
+  console.log('  Plug-and-Play Terminals & Multi-Agent Delegation Suite');
+  console.log('===============================================================\n');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orchedev_pnp_'));
+  const profileStorePath = path.join(tmpRoot, 'profiles.json');
+  const tempWorkspace = path.join(tmpRoot, 'workspace');
+  fs.mkdirSync(tempWorkspace, { recursive: true });
+  const tasksBackup = fs.existsSync(TASKS_FILE) ? fs.readFileSync(TASKS_FILE) : null;
+
+  let server = null;
+  const clients = [];
+
+  try {
+    // ──────────────────────────────────────────────────────────────────────
+    console.log('[Part 1] Profile store & command resolution');
+    // ──────────────────────────────────────────────────────────────────────
+    const store = new TerminalProfileStore({ storePath: profileStorePath });
+    const ids = store.list({ withAvailability: false }).map(p => p.id);
+    for (const id of ['claude', 'gemini', 'codex', 'powershell', 'cmd']) {
+      assert(ids.includes(id), `Built-in profile '${id}' present`);
+    }
+    assert(BUILTIN_PROFILES.length === 5, 'Exactly five built-in presets');
+
+    let err = null;
+    try { validateProfileInput({ name: '', command: 'x' }); } catch (e) { err = e; }
+    assert(err && err.code === 'ERR_INVALID_PROFILE', 'Empty profile name rejected');
+    err = null;
+    try { validateProfileInput({ name: 'X', command: 'node', integration: 'magic' }); } catch (e) { err = e; }
+    assert(err && /Integration/.test(err.message), 'Unknown integration rejected');
+    err = null;
+    try { validateProfileInput({ name: 'X', command: 'node\u0007' }); } catch (e) { err = e; }
+    assert(err !== null, 'Control characters in command rejected');
+    err = null;
+    try { store.remove('claude'); } catch (e) { err = e; }
+    assert(err && /Built-in/.test(err.message), 'Built-in profile cannot be removed');
+
+    assert(JSON.stringify(splitArgs('--model sonnet "two words" \'x y\'')) === JSON.stringify(['--model', 'sonnet', 'two words', 'x y']),
+      'splitArgs honours quotes');
+
+    const custom = store.add({ name: 'Node REPL', command: 'node', args: '-i', integration: 'none' });
+    assert(custom.id === 'node-repl' && custom.args[0] === '-i', 'Custom profile saved with slug id and parsed args');
+    const dup = store.add({ name: 'Node REPL', command: 'node' });
+    assert(dup.id === 'node-repl-2', 'Auto id collision is suffixed');
+    const reloaded = new TerminalProfileStore({ storePath: profileStorePath });
+    assert(reloaded.get('node-repl') && reloaded.get('node-repl-2'), 'Custom profiles persist across restarts');
+    assert(reloaded.remove('node-repl-2') === true && !new TerminalProfileStore({ storePath: profileStorePath }).get('node-repl-2'),
+      'Custom profile removal persists');
+
+    clearResolveCache();
+    const nodeSpec = resolveCommand('node');
+    assert(nodeSpec && fs.existsSync(nodeSpec.file), 'resolveCommand finds node on PATH');
+    assert(resolveCommand('definitely-not-a-real-cmd-xyz') === null, 'Missing command resolves to null');
+
+    const shimDir = path.join(tmpRoot, 'shim');
+    fs.mkdirSync(path.join(shimDir, 'node_modules', 'fake', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(shimDir, 'node_modules', 'fake', 'bin', 'cli.js'), 'console.log(1)');
+    fs.writeFileSync(path.join(shimDir, 'fake.cmd'), '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\fake\\bin\\cli.js" %*\r\n');
+    const shimTarget = parseNpmCmdShim(path.join(shimDir, 'fake.cmd'));
+    assert(shimTarget && shimTarget.endsWith(path.join('fake', 'bin', 'cli.js')), 'npm .cmd shim unwrapped to its JS entry');
+    const shimSpec = resolveCommand(path.join(shimDir, 'fake.cmd'));
+    assert(shimSpec && shimSpec.file === process.execPath && shimSpec.prefixArgs[0] === shimTarget, 'Shim launched via node directly');
+
+    // ──────────────────────────────────────────────────────────────────────
+    console.log('\n[Part 2] Per-instance launch configuration');
+    // ──────────────────────────────────────────────────────────────────────
+    const tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath });
+    tm.setWorkbenchConnection({ port: 65000, sessionToken: 'a'.repeat(48) });
+
+    const g1 = tm.getTerminalConfig('gemini', tempWorkspace);
+    assert(g1.env.GEMINI_CLI_TRUST_WORKSPACE === 'true', 'Primary Gemini gets session-scoped trust env var (MCP OFFLINE fix)');
+    assert(g1.args.includes('--skip-trust') && g1.args.includes('workbench'), 'Primary Gemini keeps --skip-trust and workbench server');
+
+    const claude2 = tm.createInstance({ profileId: 'claude' });
+    assert(claude2.id === 'claude-2', 'Second Claude instance gets id claude-2');
+    const c2 = tm.getTerminalConfig('claude-2', tempWorkspace);
+    const c2File = path.join(tempWorkspace, '.workbench', 'claude_mcp_config_claude-2.json');
+    assert(c2.args.includes(c2File) && fs.existsSync(c2File), 'claude-2 gets its own MCP config file');
+    const c2Args = JSON.parse(fs.readFileSync(c2File, 'utf8')).mcpServers.workbench.args;
+    assert(c2Args.includes('claude-2') && c2Args.includes('--role') && c2Args.includes('both'), 'claude-2 bridge uses its own agent id with role both');
+
+    tm.getTerminalConfig('claude', tempWorkspace);
+    const primaryClaudeFile = path.join(tempWorkspace, '.workbench', 'claude_mcp_config.json');
+    const primaryArgs = JSON.parse(fs.readFileSync(primaryClaudeFile, 'utf8')).mcpServers.workbench.args;
+    assert(!primaryArgs.includes('--role') && primaryArgs.includes('claude'), 'Primary Claude config unchanged (no role override)');
+
+    const gem2 = tm.createInstance({ profileId: 'gemini', label: 'Gemini helper' });
+    const g2 = tm.getTerminalConfig(gem2.id, tempWorkspace);
+    const settings = JSON.parse(fs.readFileSync(path.join(tempWorkspace, '.gemini', 'settings.json'), 'utf8'));
+    assert(gem2.id === 'gemini-2' && gem2.label === 'Gemini helper', 'gemini-2 created with custom label');
+    assert(settings.mcpServers.workbench && settings.mcpServers['workbench-gemini-2'], 'gemini and gemini-2 entries coexist in workspace settings');
+    assert(g2.args.includes('workbench-gemini-2') && !g2.args.includes('workbench'), 'gemini-2 only allows its own MCP server');
+
+    tm._cleanupTerminalConfig('gemini-2', null, tempWorkspace);
+    const afterCleanup = JSON.parse(fs.readFileSync(path.join(tempWorkspace, '.gemini', 'settings.json'), 'utf8'));
+    assert(afterCleanup.mcpServers.workbench && !afterCleanup.mcpServers['workbench-gemini-2'], 'Closing gemini-2 prunes only its own entry');
+
+    if (resolveCommand('codex')) {
+      const codex = tm.createInstance({ profileId: 'codex' });
+      const cx = tm.getTerminalConfig(codex.id, tempWorkspace);
+      const argsOverride = cx.args.find(a => a.startsWith('mcp_servers.workbench.args='));
+      assert(codex.id === 'codex-1' && argsOverride && argsOverride.includes("'codex-1'"), 'Codex instance wired with -c mcp_servers overrides');
+    } else {
+      console.log('  [SKIP] Codex CLI not installed');
+    }
+
+    const ps = tm.createInstance({ profileId: 'powershell' });
+    const psCfg = tm.getTerminalConfig(ps.id, tempWorkspace);
+    assert(Object.keys(psCfg.env).length === 0 && !psCfg.args.some(a => String(a).includes('aaaa')), 'Plain shell gets no workbench credentials');
+
+    let limitErr = null;
+    try {
+      while (true) tm.createInstance({ profileId: 'cmd' });
+    } catch (e) {
+      limitErr = e;
+    }
+    assert(limitErr && limitErr.code === 'ERR_TERMINAL_LIMIT' && tm.listInstances().length === MAX_TERMINAL_INSTANCES,
+      `Terminal instance limit enforced (${MAX_TERMINAL_INSTANCES})`);
+    let unknownErr = null;
+    try { tm.createInstance({ profileId: 'nope' }); } catch (e) { unknownErr = e; }
+    assert(unknownErr && unknownErr.status === 404, 'Unknown profile rejected with 404');
+    await tm.shutdownAll();
+    assert(!fs.existsSync(c2File), 'Generated per-instance config files removed on shutdown');
+
+    // ──────────────────────────────────────────────────────────────────────
+    console.log('\n[Part 3] REST API, live terminals and env isolation');
+    // ──────────────────────────────────────────────────────────────────────
+    server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, profileStorePath, agentApproval: 'required', dispatch: false });
+    const { port, sessionToken } = await server.start();
+    const H = { 'Content-Type': 'application/json', 'X-Session-Token': sessionToken };
+    const api = async (method, url, body) => {
+      const res = await fetch(`http://127.0.0.1:${port}${url}`, { method, headers: H, body: body ? JSON.stringify(body) : undefined });
+      let data = null;
+      try { data = await res.json(); } catch (e) {}
+      return { status: res.status, data };
+    };
+
+    const profilesRes = await api('GET', '/api/terminal-profiles');
+    assert(profilesRes.status === 200 && profilesRes.data.profiles.some(p => p.id === 'node-repl'), 'GET /api/terminal-profiles lists presets and custom profiles');
+    assert(profilesRes.data.profiles.find(p => p.id === 'powershell').available === true, 'PowerShell preset reported as available');
+
+    const badProfile = await api('POST', '/api/terminal-profiles', { name: 'x', command: '' });
+    assert(badProfile.status === 400, 'Invalid custom profile rejected with 400');
+
+    const envProfile = await api('POST', '/api/terminal-profiles', {
+      name: 'Env Probe',
+      command: 'node',
+      args: ['-e', "console.log('AGENT=' + process.env.WORKBENCH_AGENT_ID + ' TOKENLEN=' + String(process.env.WORKBENCH_TOKEN || '').length); setInterval(() => {}, 1000)"],
+      integration: 'env'
+    });
+    assert(envProfile.status === 201 && envProfile.data.profile.id === 'env-probe', 'POST /api/terminal-profiles creates custom profile');
+
+    const plainProfile = await api('POST', '/api/terminal-profiles', {
+      name: 'Plain Probe',
+      command: 'node',
+      args: ['-e', "console.log('TOKENLEN=' + String(process.env.WORKBENCH_TOKEN || '').length); setInterval(() => {}, 1000)"],
+      integration: 'none'
+    });
+    assert(plainProfile.status === 201, 'Plain custom profile created');
+
+    const createPs = await api('POST', '/api/terminals', { profileId: 'powershell' });
+    assert(createPs.status === 201 && createPs.data.id === 'powershell-1' && createPs.data.removable === true, 'POST /api/terminals opens powershell-1');
+
+    const psTerm = await connectTerminal(port, sessionToken, 'powershell-1');
+    await waitFor(() => psTerm.output.length > 0, 15000);
+    psTerm.ws.send(JSON.stringify({ type: 'input', data: 'echo PNP_$((6*7))_OK\r' }));
+    const echoed = await waitFor(() => psTerm.output.includes('PNP_42_OK'), 15000);
+    assert(echoed, 'Live PowerShell terminal executes input and streams output');
+
+    const tokenProbe = await api('POST', '/api/terminals', { profileId: 'env-probe' });
+    const envTerm = await connectTerminal(port, sessionToken, tokenProbe.data.id);
+    await waitFor(() => envTerm.output.includes('TOKENLEN='), 10000);
+    assert(envTerm.output.includes(`AGENT=${tokenProbe.data.id}`) && envTerm.output.includes('TOKENLEN=48'),
+      "'env' integration receives WORKBENCH_AGENT_ID and token");
+
+    const plainProbe = await api('POST', '/api/terminals', { profileId: 'plain-probe' });
+    const plainTerm = await connectTerminal(port, sessionToken, plainProbe.data.id);
+    await waitFor(() => plainTerm.output.includes('TOKENLEN='), 10000);
+    assert(plainTerm.output.includes('TOKENLEN=0'), "'none' integration never receives the session token");
+
+    const statuses = (await api('GET', '/api/terminals')).data;
+    assert(statuses.claude && statuses.gemini && statuses['powershell-1'].status === 'RUNNING', 'GET /api/terminals includes primary and dynamic terminals');
+
+    const unknownWs = await connectTerminal(port, sessionToken, 'ghost-9');
+    await waitFor(() => unknownWs.closeCode !== null, 5000);
+    assert(unknownWs.closeCode === 4004 && unknownWs.errors.length === 1, 'Unknown terminal id over WebSocket closes cleanly (4004) without crashing');
+    const health = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert(health.status === 200, 'Server still healthy after bad terminal connection');
+
+    const delPrimary = await api('DELETE', '/api/terminals/claude');
+    assert(delPrimary.status === 400, 'Primary terminal cannot be removed');
+    const unknownAction = await api('POST', '/api/terminals/ghost-9/start');
+    assert(unknownAction.status === 404, 'Lifecycle action on unknown terminal returns 404');
+
+    psTerm.ws.close();
+    const delPs = await api('DELETE', '/api/terminals/powershell-1');
+    assert(delPs.status === 200 && !(await api('GET', '/api/terminals')).data['powershell-1'], 'DELETE /api/terminals/:id terminates and removes terminal');
+    const createPs2 = await api('POST', '/api/terminals', { profileId: 'powershell' });
+    assert(createPs2.data.id === 'powershell-2', 'Terminal ids are never reused within a session');
+    await api('DELETE', `/api/terminals/${createPs2.data.id}`);
+    envTerm.ws.close();
+    plainTerm.ws.close();
+    await api('DELETE', `/api/terminals/${tokenProbe.data.id}`);
+    await api('DELETE', `/api/terminals/${plainProbe.data.id}`);
+
+    // ──────────────────────────────────────────────────────────────────────
+    console.log('\n[Part 4] Task routing & headless gate');
+    // ──────────────────────────────────────────────────────────────────────
+    const headless = await api('POST', '/api/tasks', { targetAgent: 'gemini', prompt: 'x', requiresApproval: false });
+    assert(headless.status === 403 && headless.data.error === 'ERR_HEADLESS_DISABLED', 'Headless direct execution disabled by default (403)');
+
+    const claude2Res = await api('POST', '/api/terminals', { profileId: 'claude', label: 'Claude reviewer' });
+    assert(claude2Res.data.id === 'claude-2' && claude2Res.data.isAgent === true, 'Second Claude terminal registered as an agent');
+
+    const toShell = await api('POST', '/api/terminals', { profileId: 'cmd' });
+    const shellTask = await api('POST', '/api/tasks', { targetAgent: toShell.data.id, prompt: 'hello' });
+    assert(shellTask.status === 400 && shellTask.data.error === 'ERR_UNKNOWN_TARGET_AGENT', 'Tasks cannot target plain shells');
+    await api('DELETE', `/api/terminals/${toShell.data.id}`);
+
+    const userTask = await api('POST', '/api/tasks', { targetAgent: 'claude-2', prompt: 'Review the diff', correlationId: `CORR_PNP_USER_${Date.now()}` });
+    assert(userTask.status === 201 && userTask.data.task.toAgent === 'claude-2' && userTask.data.task.state === 'APPROVAL_REQUESTED',
+      'Composer task routed to selected agent (claude-2) with approval gate');
+    await api('POST', `/api/intercom/approvals/${userTask.data.task.correlationId}/reject`, { reason: 'test cleanup' });
+
+    const legacyAlias = await api('POST', '/api/tasks', { targetAgent: 'claude_gemini_workflow', prompt: 'legacy', correlationId: `CORR_PNP_ALIAS_${Date.now()}` });
+    assert(legacyAlias.status === 201 && legacyAlias.data.task.toAgent === 'gemini', 'Legacy workflow alias routes to visible Gemini session');
+    await api('POST', `/api/intercom/approvals/${legacyAlias.data.task.correlationId}/reject`, { reason: 'test cleanup' });
+
+    // ──────────────────────────────────────────────────────────────────────
+    console.log('\n[Part 5] Generic MCP roles & claude -> claude-2 delegation');
+    // ──────────────────────────────────────────────────────────────────────
+    const common = ['--port', String(port), '--token', sessionToken, '--cwd', PROJECT_ROOT];
+    const primaryClaude = new McpClient(['--agent', 'claude', ...common]);
+    const secondClaude = new McpClient(['--agent', 'claude-2', ...common]);
+    const primaryGemini = new McpClient(['--agent', 'gemini', ...common]);
+    clients.push(primaryClaude, secondClaude, primaryGemini);
+    await primaryClaude.start();
+    await secondClaude.start();
+    await primaryGemini.start();
+
+    const pcTools = await primaryClaude.toolNames();
+    const scTools = await secondClaude.toolNames();
+    const pgTools = await primaryGemini.toolNames();
+    assert(pcTools.includes('delegate_task') && pcTools.includes('delegate_to_gemini') && !pcTools.includes('get_inbox'), 'Primary Claude: delegator tools (incl. generic delegate_task)');
+    assert(scTools.includes('delegate_task') && scTools.includes('get_inbox') && scTools.includes('claim_task'), 'claude-2: both delegator and worker tools');
+    assert(pgTools.includes('get_inbox') && !pgTools.includes('delegate_task'), 'Primary Gemini keeps worker-only tools');
+
+    const selfRes = await secondClaude.call('delegate_task', { toAgent: 'claude-2', instructions: 'loop' });
+    assert(selfRes.isError && /itself/.test(selfRes.content[0].text), 'Self-delegation rejected');
+
+    const peers = (await api('GET', '/api/intercom/peers')).data;
+    const c2Peer = peers.find(p => p.agentId === 'claude-2');
+    assert(c2Peer && c2Peer.label === 'Claude reviewer', 'discover_peers exposes terminal labels');
+
+    const delegation = primaryClaude.call('delegate_task', {
+      toAgent: 'claude-2',
+      plan: 'Second opinion',
+      instructions: 'Review utils/date-utils.js',
+      wait: true
+    });
+
+    let pendingId = null;
+    await waitFor(async () => {
+      const pending = (await api('GET', '/api/intercom/approvals/pending')).data;
+      const t = pending.find(p => p.toAgent === 'claude-2' && p.fromAgent === 'claude');
+      if (t) pendingId = t.correlationId;
+      return !!t;
+    }, 10000);
+    assert(!!pendingId, 'delegate_task to claude-2 waits for human approval');
+
+    const inboxBefore = await secondClaude.call('get_inbox');
+    assert(JSON.parse(inboxBefore.content[0].text).tasks.length === 0, 'Unapproved task withheld from claude-2 inbox');
+
+    await api('POST', `/api/intercom/approvals/${pendingId}/approve`, { approver: 'pnp-test' });
+    const inbox = JSON.parse((await secondClaude.call('get_inbox')).content[0].text).tasks;
+    assert(inbox.some(t => t.correlationId === pendingId), 'Approved task appears in claude-2 inbox');
+
+    const claimRes = await secondClaude.call('claim_task', { correlationId: pendingId });
+    assert(claimRes.content[0].text.includes('claimed successfully'), 'claude-2 claims the task');
+    await secondClaude.call('report_task_completion', { correlationId: pendingId, summary: 'Looks good', modifiedFiles: [] });
+
+    const delegationResult = await delegation;
+    assert(delegationResult.content[0].text.includes('claude-2 implementation completed successfully!'), 'Primary Claude receives claude-2 result');
+
+    // Terminating a terminal releases its MCP peer immediately (no 15s session conflict)
+    await api('POST', '/api/terminals/claude-2/terminate');
+    const peersAfter = (await api('GET', '/api/intercom/peers')).data;
+    assert(peersAfter.find(p => p.agentId === 'claude-2').status === 'OFFLINE', 'Terminating a terminal marks its MCP peer OFFLINE');
+    const replacement = new McpClient(['--agent', 'claude-2', ...common]);
+    clients.push(replacement);
+    await replacement.start();
+    await sleep(300);
+    const peersReplaced = (await api('GET', '/api/intercom/peers')).data;
+    assert(peersReplaced.find(p => p.agentId === 'claude-2').status === 'ONLINE', 'Replacement session registers immediately');
+
+    await api('DELETE', '/api/terminals/claude-2');
+  } catch (e) {
+    console.error('Unexpected error:', e);
+    failed++;
+  } finally {
+    for (const c of clients) await c.stop();
+    if (server) await server.shutdown();
+    if (tasksBackup) fs.writeFileSync(TASKS_FILE, tasksBackup);
+    else if (fs.existsSync(TASKS_FILE)) fs.unlinkSync(TASKS_FILE);
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (e) {}
+  }
+
+  console.log('\n===============================================================');
+  console.log(`  PLUG-AND-PLAY TERMINALS SUITE: ${passed} PASSED, ${failed} FAILED`);
+  console.log('===============================================================');
+  process.exit(failed === 0 ? 0 : 1);
+}
+
+run();

@@ -36,7 +36,7 @@ export class E2ETestHarness {
 
   async startIsolatedServer({ fixtureDir = null, port = 0, timeouts = {} } = {}) {
     const cwd = fixtureDir || this.createFixtureDir('server');
-    const server = new WorkbenchServer({ cwd, port });
+    const server = new WorkbenchServer({ cwd, port, agentApproval: 'required' /* this suite exercises the human approval gate for agent tasks */ });
     const { port: allocatedPort, sessionToken } = await server.start();
 
     // Apply custom test timeouts if provided

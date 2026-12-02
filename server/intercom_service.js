@@ -5,6 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { EventEmitter } from 'events';
 import { logger } from './logger.js';
 import { WorkspaceAuthorizationService } from './workspace_authorization.js';
 
@@ -135,7 +136,11 @@ export class IntercomService {
     claimTimeoutMs = 900000,
     executionTimeoutMs = 900000,
     workspaceAuth = null,
-    allowedRoots = []
+    allowedRoots = [],
+    store = null,
+    queueMode = false,
+    resumeInterrupted = false,
+    approvalPolicy = null
   } = {}) {
     this.cwd = path.resolve(cwd);
     this.broadcastEvent = eventBroadcaster; // (type, payload) => void
@@ -171,11 +176,33 @@ export class IntercomService {
     this.isPersisting = false;
     this.persistWaiters = [];
 
+    // Durable work queue options
+    this.store = store;                           // WorkStore (SQLite) — authoritative when present
+    this.queueMode = !!queueMode;                 // FIFO, one task per worker, queued tasks never expire
+    this.resumeInterrupted = !!resumeInterrupted; // re-queue in-flight tasks after a restart instead of failing them
+    this.approvalPolicy = typeof approvalPolicy === 'function' ? approvalPolicy : null;
+    this.events = new EventEmitter();             // in-process hooks for the work dispatcher
+    this.events.setMaxListeners(50);
+    this.adviceWaiters = new Map();               // correlationId -> Set<{ resolve, timer }>
+    this.nextQueueSeq = 1;
+
     // Clean up any orphaned temporary files left by abnormal crashes
     this._cleanOrphanedTempFiles();
 
-    // Load persisted tasks from disk with crash recovery and expiry catch-up
-    this._loadPersistedTasks();
+    // Load persisted tasks (work store first, legacy JSON otherwise) with crash recovery and expiry catch-up
+    if (this.store && this.store.taskCount() > 0) {
+      this._ingestTasks(this.store.loadTasks(), `work store ${this.store.dbPath}`);
+    } else {
+      this._loadPersistedTasks();
+      if (this.store && this.delegations.size > 0) {
+        // One-time migration of the legacy JSON task file into the work store
+        this._saveToStore();
+        logger.info('STORE:MIGRATED', `Imported ${this.delegations.size} tasks from ${this.storageFile} into the work store`);
+      }
+    }
+    for (const t of this.delegations.values()) {
+      if (Number.isFinite(t.queueSeq) && t.queueSeq >= this.nextQueueSeq) this.nextQueueSeq = t.queueSeq + 1;
+    }
 
     // Heartbeat & lifecycle timeout check interval (2500ms evaluation cadence)
     this.heartbeatTimer = setInterval(() => {
@@ -247,97 +274,140 @@ export class IntercomService {
       }
 
       if (Array.isArray(tasks)) {
-        const now = Date.now();
-        let recoveryChanges = false;
-
-        for (const task of tasks) {
-          task.stateHistory = task.stateHistory || [];
-
-          // 1. Crash recovery: In-flight execution tasks safely transition to FAILED
-          if (task.state === DelegationState.CLAIMED || task.state === DelegationState.RUNNING) {
-            const previousState = task.state;
-            task.state = DelegationState.FAILED;
-            task.error = `Server or coordinator restarted while task was in state ${previousState}`;
-            task.completedAt = now;
-            task.stateHistory.push({
-              from: previousState,
-              to: DelegationState.FAILED,
-              timestamp: now,
-              reason: 'Crash recovery: in-flight task marked FAILED on startup',
-              actor: 'coordinator_recovery'
-            });
-            recoveryChanges = true;
-          }
-          // 2. Expiry catch-up: Check if unapproved tasks expired while offline
-          else if (task.state === DelegationState.APPROVAL_REQUESTED) {
-            const budget = task.approvalTimeoutMs || this.timeouts.approvalTimeoutMs;
-            if (now - (task.approvalRequestedAt || task.createdAt) > budget) {
-              const previousState = task.state;
-              task.state = DelegationState.EXPIRED;
-              task.error = `Delegation approval timed out after ${budget}ms while offline`;
-              task.completedAt = now;
-              task.stateHistory.push({
-                from: previousState,
-                to: DelegationState.EXPIRED,
-                timestamp: now,
-                reason: 'Boot recovery: approval budget expired while offline',
-                actor: 'coordinator_recovery'
-              });
-              recoveryChanges = true;
-            }
-          }
-          // 3. Expiry catch-up: Check if unclaimed queued tasks expired while offline
-          else if (task.state === DelegationState.QUEUED_FOR_CLAIM || task.state === 'QUEUED') {
-            const budget = task.claimTimeoutMs || this.timeouts.claimTimeoutMs;
-            if (now - (task.approvedAt || task.createdAt) > budget) {
-              const previousState = task.state;
-              task.state = DelegationState.EXPIRED;
-              task.error = `Task claim timed out after ${budget}ms while offline`;
-              task.completedAt = now;
-              task.stateHistory.push({
-                from: previousState,
-                to: DelegationState.EXPIRED,
-                timestamp: now,
-                reason: 'Boot recovery: claim budget expired while offline',
-                actor: 'coordinator_recovery'
-              });
-              recoveryChanges = true;
-            } else {
-              // Revalidate CWD against authorized roots on boot recovery
-              try {
-                this.workspaceAuth.authorizeCwd(task.cwd, this.cwd);
-              } catch (authErr) {
-                const previousState = task.state;
-                task.state = DelegationState.EXPIRED;
-                task.error = `ERR_CWD_NOT_AUTHORIZED: Persisted task working directory is outside authorized roots: ${task.cwd}`;
-                task.completedAt = now;
-                task.stateHistory.push({
-                  from: previousState,
-                  to: DelegationState.EXPIRED,
-                  timestamp: now,
-                  reason: 'Boot recovery: CWD outside authorized roots',
-                  actor: 'coordinator_recovery'
-                });
-                recoveryChanges = true;
-              }
-            }
-          }
-
-          this.delegations.set(task.correlationId, task);
-        }
-
-        logger.info('INTERCOM:TASKS_LOADED', `Loaded ${this.delegations.size} persisted tasks from ${this.storageFile}`);
-        if (recoveryChanges) {
-          this._persist();
-        }
+        this._ingestTasks(tasks, this.storageFile);
       }
     } catch (err) {
       logger.error('INTERCOM:STORAGE_READ_ERROR', `Failed to load persisted tasks: ${err.message}`, { error: err.message });
     }
   }
 
+  _claimBudget(task) {
+    if (task.claimTimeoutMs === 0) return null; // queued work never expires
+    return task.claimTimeoutMs || this.timeouts.claimTimeoutMs;
+  }
+
+  /** Load tasks (from JSON or the work store) applying crash / expiry recovery. */
+  _ingestTasks(tasks, source) {
+    const now = Date.now();
+    let recoveryChanges = false;
+
+    for (const task of tasks) {
+      if (!task || !task.correlationId) continue;
+      task.stateHistory = task.stateHistory || [];
+
+      // 1. In-flight work at restart: resume (re-queue at its original FIFO position) or fail
+      if (task.state === DelegationState.CLAIMED || task.state === DelegationState.RUNNING) {
+        const previousState = task.state;
+        if (this.resumeInterrupted) {
+          task.state = DelegationState.QUEUED_FOR_CLAIM;
+          task.resumeCount = (task.resumeCount || 0) + 1;
+          task.queuedAt = now;
+          task.claimTime = null;
+          task.startedAt = null;
+          task.executionDeadline = null;
+          task.claimedBySession = null;
+          task.toSessionId = null;
+          task.lastWakeAt = null;
+          task.wakeCount = 0;
+          if (task.adviceStatus === 'PENDING') task.adviceStatus = null;
+          task.stateHistory.push({
+            from: previousState,
+            to: DelegationState.QUEUED_FOR_CLAIM,
+            timestamp: now,
+            reason: 'Resumed after restart: interrupted task re-queued at its original position',
+            actor: 'coordinator_recovery'
+          });
+        } else {
+          task.state = DelegationState.FAILED;
+          task.error = `Server or coordinator restarted while task was in state ${previousState}`;
+          task.completedAt = now;
+          task.stateHistory.push({
+            from: previousState,
+            to: DelegationState.FAILED,
+            timestamp: now,
+            reason: 'Crash recovery: in-flight task marked FAILED on startup',
+            actor: 'coordinator_recovery'
+          });
+        }
+        recoveryChanges = true;
+      }
+      // 2. Expiry catch-up: unapproved tasks that expired while offline
+      else if (task.state === DelegationState.APPROVAL_REQUESTED) {
+        const budget = task.approvalTimeoutMs || this.timeouts.approvalTimeoutMs;
+        if (now - (task.approvalRequestedAt || task.createdAt) > budget) {
+          const previousState = task.state;
+          task.state = DelegationState.EXPIRED;
+          task.error = `Delegation approval timed out after ${budget}ms while offline`;
+          task.completedAt = now;
+          task.stateHistory.push({
+            from: previousState,
+            to: DelegationState.EXPIRED,
+            timestamp: now,
+            reason: 'Boot recovery: approval budget expired while offline',
+            actor: 'coordinator_recovery'
+          });
+          recoveryChanges = true;
+        }
+      }
+      // 3. Expiry catch-up: unclaimed queued tasks
+      else if (task.state === DelegationState.QUEUED_FOR_CLAIM || task.state === 'QUEUED') {
+        const budget = this._claimBudget(task);
+        if (budget !== null && now - (task.approvedAt || task.createdAt) > budget) {
+          const previousState = task.state;
+          task.state = DelegationState.EXPIRED;
+          task.error = `Task claim timed out after ${budget}ms while offline`;
+          task.completedAt = now;
+          task.stateHistory.push({
+            from: previousState,
+            to: DelegationState.EXPIRED,
+            timestamp: now,
+            reason: 'Boot recovery: claim budget expired while offline',
+            actor: 'coordinator_recovery'
+          });
+          recoveryChanges = true;
+        } else {
+          // Revalidate CWD against authorized roots on boot recovery
+          try {
+            this.workspaceAuth.authorizeCwd(task.cwd, this.cwd);
+          } catch (authErr) {
+            const previousState = task.state;
+            task.state = DelegationState.EXPIRED;
+            task.error = `ERR_CWD_NOT_AUTHORIZED: Persisted task working directory is outside authorized roots: ${task.cwd}`;
+            task.completedAt = now;
+            task.stateHistory.push({
+              from: previousState,
+              to: DelegationState.EXPIRED,
+              timestamp: now,
+              reason: 'Boot recovery: CWD outside authorized roots',
+              actor: 'coordinator_recovery'
+            });
+            recoveryChanges = true;
+          }
+        }
+      }
+
+      this.delegations.set(task.correlationId, task);
+    }
+
+    logger.info('INTERCOM:TASKS_LOADED', `Loaded ${this.delegations.size} persisted tasks from ${source}`);
+    if (recoveryChanges) {
+      this._persist();
+    }
+  }
+
+  _saveToStore() {
+    if (!this.store) return;
+    try {
+      this.store.saveTasks(this.delegations.values());
+    } catch (err) {
+      logger.error('STORE:WRITE_ERROR', `Failed to save tasks to the work store: ${err.message}`, { error: err.message });
+    }
+  }
+
   // Serialized asynchronous persistence queue
   _persist() {
+    // The work store is written synchronously so every state change is on disk before we continue
+    this._saveToStore();
     return new Promise((resolve, reject) => {
       this.persistWaiters.push({ resolve, reject });
       if (!this.isPersisting) {
@@ -416,6 +486,11 @@ export class IntercomService {
   // ──────────────────────────────────────────────────────────────────────────
 
   _emitEvent({ eventType, level = 'INFO', correlationId = null, agentId = 'system', summary, details = {} }) {
+    if (this.store && correlationId) {
+      try {
+        this.store.addEvent({ correlationId, type: eventType, actor: agentId, summary });
+      } catch (e) {}
+    }
     const event = {
       eventId: `EVT_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       eventType,
@@ -484,8 +559,23 @@ export class IntercomService {
       reason,
       actor
     });
+    if (newState === DelegationState.QUEUED_FOR_CLAIM) {
+      task.queuedAt = Date.now();
+    }
 
     this._persist();
+
+    // Dispatcher hook. hasWaiters tells it whether the parent is blocked waiting on this task inline.
+    try {
+      this.events.emit('task:transition', {
+        task,
+        from: previousState,
+        to: newState,
+        hasWaiters: this.pendingResolutions.has(task.correlationId)
+      });
+    } catch (e) {
+      logger.warn('INTERCOM:HOOK_ERROR', `Transition hook failed: ${e.message}`);
+    }
 
     logger.info('INTERCOM:STATE_TRANSITION', `Task ${task.correlationId} transitioned: ${previousState} -> ${newState} (${reason})`, {
       correlationId: task.correlationId,
@@ -810,6 +900,18 @@ export class IntercomService {
     if (!fromAgent || !toAgent || !instructions) {
       throw new TaskStateError('fromAgent, toAgent, and instructions are required', 'ERR_INVALID_PARAMETERS');
     }
+    if (String(fromAgent).toLowerCase() === String(toAgent).toLowerCase()) {
+      throw new TaskStateError(`Agent '${fromAgent}' cannot delegate a task to itself`, 'ERR_SELF_DELEGATION');
+    }
+
+    // Agent-to-agent work can bypass the approval gate when the policy says so
+    if (fromAgent !== 'user' && this.approvalPolicy && this.approvalPolicy() === 'auto') {
+      requiresApproval = false;
+    }
+    // In queue mode, queued work waits its turn and never expires
+    if (this.queueMode) {
+      claimTimeoutMs = 0;
+    }
 
     const corrId = correlationId || `CORR_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     if (this.delegations.has(corrId)) {
@@ -844,7 +946,12 @@ export class IntercomService {
       approvalDeadline: requiresApproval ? (now + (approvalTimeoutMs || this.timeouts.approvalTimeoutMs)) : null,
       approvedAt: requiresApproval ? null : now,
       approvedBy: requiresApproval ? null : 'auto',
-      claimDeadline: requiresApproval ? null : (now + (claimTimeoutMs || this.timeouts.claimTimeoutMs)),
+      claimDeadline: requiresApproval || claimTimeoutMs === 0 ? null : (now + (claimTimeoutMs || this.timeouts.claimTimeoutMs)),
+      queueSeq: this.nextQueueSeq++,
+      queuedAt: requiresApproval ? null : now,
+      adviceRequests: [],
+      adviceStatus: null,
+      pausedMs: 0,
       rejectedAt: null,
       rejectedBy: null,
       rejectionReason: null,
@@ -863,7 +970,7 @@ export class IntercomService {
       modifiedFiles: [],
       testResults: null,
       approvalTimeoutMs: approvalTimeoutMs || this.timeouts.approvalTimeoutMs,
-      claimTimeoutMs: claimTimeoutMs || this.timeouts.claimTimeoutMs,
+      claimTimeoutMs: claimTimeoutMs === 0 ? 0 : (claimTimeoutMs || this.timeouts.claimTimeoutMs),
       executionTimeoutMs: executionTimeoutMs || this.timeouts.executionTimeoutMs,
       stateHistory: [
         {
@@ -901,6 +1008,12 @@ export class IntercomService {
       summary,
       details: { task }
     });
+
+    if (!requiresApproval) {
+      try {
+        this.events.emit('task:transition', { task, from: null, to: initialState, hasWaiters: false });
+      } catch (e) {}
+    }
 
     if (this.broadcastEvent) {
       this.broadcastEvent('intercom_event', {
@@ -944,7 +1057,8 @@ export class IntercomService {
 
     task.approvedAt = Date.now();
     task.approvedBy = approver;
-    task.claimDeadline = task.approvedAt + (task.claimTimeoutMs || this.timeouts.claimTimeoutMs);
+    const claimBudget = this._claimBudget(task);
+    task.claimDeadline = claimBudget === null ? null : task.approvedAt + claimBudget;
 
     // Transition from APPROVAL_REQUESTED -> APPROVED -> QUEUED_FOR_CLAIM
     this._transitionTask(task, DelegationState.APPROVED, 'Approved by human user', approver);
@@ -1166,6 +1280,27 @@ export class IntercomService {
         'ERR_DUPLICATE_CLAIM',
         { correlationId, state: task.state }
       );
+    }
+
+    if (this.queueMode) {
+      // One task at a time per worker
+      const active = this.getActiveTask(agentId);
+      if (active) {
+        throw new TaskStateError(
+          `Worker '${agentId}' is already working on task '${active.correlationId}'. Finish it (report_task_completion / report_task_failure) before claiming another.`,
+          'ERR_WORKER_BUSY',
+          { agentId, activeTask: active.correlationId }
+        );
+      }
+      // Strict FIFO: only the oldest queued task for this worker can be claimed
+      const head = this.getInbox(agentId, agentCwd)[0];
+      if (head && head.correlationId !== correlationId) {
+        throw new TaskStateError(
+          `Task '${correlationId}' is not next in line. Claim '${head.correlationId}' first (FIFO order).`,
+          'ERR_NOT_NEXT_IN_QUEUE',
+          { agentId, next: head.correlationId }
+        );
+      }
     }
 
     task.claimTime = Date.now();
@@ -1434,9 +1569,9 @@ export class IntercomService {
       }
       // 2. Claim timeout
       else if (task.state === DelegationState.QUEUED_FOR_CLAIM || task.state === 'QUEUED') {
-        const budget = task.claimTimeoutMs || this.timeouts.claimTimeoutMs;
+        const budget = this._claimBudget(task);
         const elapsed = now - (task.approvedAt || task.createdAt);
-        if (elapsed > budget) {
+        if (budget !== null && elapsed > budget) {
           task.completedAt = now;
           task.timeoutInfo = {
             code: 'ERR_CLAIM_TIMEOUT',
@@ -1453,8 +1588,10 @@ export class IntercomService {
       }
       // 3. Execution timeout
       else if (task.state === DelegationState.CLAIMED || task.state === DelegationState.RUNNING) {
+        // Time spent waiting for the parent's advice does not count against the worker
+        if (task.adviceStatus === 'PENDING') continue;
         const budget = task.executionTimeoutMs || this.timeouts.executionTimeoutMs;
-        const elapsed = now - (task.startedAt || task.claimTime || task.createdAt);
+        const elapsed = now - (task.startedAt || task.claimTime || task.createdAt) - (task.pausedMs || 0);
         if (elapsed > budget) {
           task.completedAt = now;
           task.timeoutInfo = {
@@ -1608,7 +1745,162 @@ export class IntercomService {
         }
       }
     }
+    // FIFO: original queue order, then creation time
+    claimable.sort((a, b) => (a.queueSeq ?? Infinity) - (b.queueSeq ?? Infinity) || (a.createdAt || 0) - (b.createdAt || 0));
     return claimable;
+  }
+
+  /** The task a worker is currently executing (CLAIMED or RUNNING), if any. */
+  getActiveTask(agentId) {
+    for (const task of this.delegations.values()) {
+      if (task.toAgent === agentId && (task.state === DelegationState.CLAIMED || task.state === DelegationState.RUNNING)) {
+        return task;
+      }
+    }
+    return null;
+  }
+
+  /** Queue snapshot for one worker: active task plus FIFO-ordered waiting tasks. */
+  getQueue(agentId) {
+    return {
+      agentId,
+      active: this.getActiveTask(agentId),
+      waiting: this.getInbox(agentId)
+    };
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Advice: a worker asks its parent (another terminal or the human) a question mid-task
+  // ──────────────────────────────────────────────────────────────────────────
+
+  requestAdvice({ agentId, sessionId, correlationId, question }) {
+    const peer = this.activePeers.get(agentId);
+    if (!peer || (sessionId && peer.sessionId !== sessionId)) {
+      throw new TaskSecurityError(`Security violation: Stale or unauthenticated session ID for agent '${agentId}'`, 'ERR_SECURITY_VIOLATION');
+    }
+    const task = this.delegations.get(correlationId);
+    if (!task) {
+      throw new TaskStateError(`Delegation task '${correlationId}' not found`, 'ERR_TASK_NOT_FOUND', { correlationId });
+    }
+    if (task.toAgent !== agentId) {
+      throw new TaskSecurityError(`Security violation: Task '${correlationId}' is assigned to '${task.toAgent}', not '${agentId}'`, 'ERR_SECURITY_VIOLATION');
+    }
+    if (task.state !== DelegationState.RUNNING && task.state !== DelegationState.CLAIMED) {
+      throw new TaskStateError(`Advice can only be requested while the task is running (state: ${task.state})`, 'ERR_INVALID_TRANSITION');
+    }
+    const text = typeof question === 'string' ? question.trim() : '';
+    if (!text) {
+      throw new TaskStateError('question is required', 'ERR_INVALID_PARAMETERS');
+    }
+
+    const now = Date.now();
+    task.adviceRequests = task.adviceRequests || [];
+    const request = {
+      id: `ADV_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      question: text.slice(0, 8000),
+      askedBy: agentId,
+      askedAt: now,
+      answer: null,
+      answeredBy: null,
+      answeredAt: null
+    };
+    task.adviceRequests.push(request);
+    task.adviceStatus = 'PENDING';
+    task.pausedSince = now;
+    this._persist();
+
+    this._emitEvent({
+      eventType: 'ADVICE_REQUESTED',
+      level: 'WARN',
+      correlationId,
+      agentId,
+      summary: `${agentId} asked ${task.fromAgent} for advice on ${correlationId}: ${request.question.slice(0, 120)}`,
+      details: { task, request }
+    });
+    if (this.broadcastEvent) this.broadcastEvent('intercom_event', { eventType: 'ADVICE_REQUESTED', task });
+    try {
+      this.events.emit('advice:requested', { task, request });
+    } catch (e) {}
+    return request;
+  }
+
+  answerAdvice({ correlationId, answer, answeredBy = 'human-ui' }) {
+    const task = this.delegations.get(correlationId);
+    if (!task) {
+      throw new TaskStateError(`Delegation task '${correlationId}' not found`, 'ERR_TASK_NOT_FOUND', { correlationId });
+    }
+    const pending = (task.adviceRequests || []).filter(r => !r.answeredAt).pop();
+    if (!pending) {
+      throw new TaskStateError(`Task '${correlationId}' has no open advice request`, 'ERR_NO_ADVICE_REQUEST');
+    }
+    const text = typeof answer === 'string' ? answer.trim() : '';
+    if (!text) {
+      throw new TaskStateError('answer is required', 'ERR_INVALID_PARAMETERS');
+    }
+
+    const now = Date.now();
+    pending.answer = text.slice(0, 8000);
+    pending.answeredBy = answeredBy;
+    pending.answeredAt = now;
+    task.adviceStatus = 'ANSWERED';
+    if (task.pausedSince) {
+      task.pausedMs = (task.pausedMs || 0) + (now - task.pausedSince);
+      task.pausedSince = null;
+    }
+    this._persist();
+
+    const waiters = this.adviceWaiters.get(correlationId);
+    const workerWaiting = !!(waiters && waiters.size > 0);
+    if (waiters) {
+      this.adviceWaiters.delete(correlationId);
+      for (const w of waiters) {
+        clearTimeout(w.timer);
+        w.resolve({ status: 'answered', correlationId, answer: pending.answer, answeredBy, adviceId: pending.id });
+      }
+    }
+
+    this._emitEvent({
+      eventType: 'ADVICE_ANSWERED',
+      level: 'INFO',
+      correlationId,
+      agentId: answeredBy,
+      summary: `${answeredBy} answered ${task.toAgent}'s question on ${correlationId}`,
+      details: { task, request: pending }
+    });
+    if (this.broadcastEvent) this.broadcastEvent('intercom_event', { eventType: 'ADVICE_ANSWERED', task });
+    try {
+      this.events.emit('advice:answered', { task, request: pending, workerWaiting });
+    } catch (e) {}
+    return pending;
+  }
+
+  /** Long-poll for the answer to the latest advice request on a task. */
+  waitForAdvice(correlationId, timeoutMs = 60000) {
+    const task = this.delegations.get(correlationId);
+    if (!task) {
+      return Promise.reject(new TaskStateError(`Delegation task '${correlationId}' not found`, 'ERR_TASK_NOT_FOUND', { correlationId }));
+    }
+    const requests = task.adviceRequests || [];
+    const latest = requests[requests.length - 1];
+    if (!latest) {
+      return Promise.resolve({ status: 'none', correlationId });
+    }
+    if (latest.answeredAt) {
+      return Promise.resolve({ status: 'answered', correlationId, answer: latest.answer, answeredBy: latest.answeredBy, adviceId: latest.id });
+    }
+    return new Promise((resolve) => {
+      const record = { resolve, timer: null };
+      record.timer = setTimeout(() => {
+        const set = this.adviceWaiters.get(correlationId);
+        if (set) {
+          set.delete(record);
+          if (set.size === 0) this.adviceWaiters.delete(correlationId);
+        }
+        resolve({ status: 'pending', correlationId, adviceId: latest.id });
+      }, Math.max(1000, Math.min(timeoutMs, 10 * 60 * 1000)));
+      if (!this.adviceWaiters.has(correlationId)) this.adviceWaiters.set(correlationId, new Set());
+      this.adviceWaiters.get(correlationId).add(record);
+    });
   }
 
   getDelegation(correlationId) {
@@ -1621,6 +1913,13 @@ export class IntercomService {
 
   async shutdown() {
     clearInterval(this.heartbeatTimer);
+    for (const set of this.adviceWaiters.values()) {
+      for (const w of set) {
+        clearTimeout(w.timer);
+        w.resolve({ status: 'shutdown' });
+      }
+    }
+    this.adviceWaiters.clear();
     for (const [corrId, waiters] of this.pendingResolutions.entries()) {
       if (waiters instanceof Set) {
         for (const pending of waiters) {

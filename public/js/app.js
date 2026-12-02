@@ -7,6 +7,7 @@ import { TaskViewController } from './task_view.js';
 import { ActivityViewController } from './activity_view.js';
 import { dialogService } from './dialog_service.js';
 import { getIcon, initIcons } from './icons.js';
+import { LayoutController } from './ui_motion.js';
 
 function extractAndClearToken() {
   const hash = window.location.hash;
@@ -73,8 +74,21 @@ class WorkbenchApp {
 
     this.terminalView = new TerminalViewController({
       token: this.token,
-      onStatusChange: (statuses) => this.terminalView.updateProcessStatuses(statuses)
+      onStatusChange: (statuses) => this.terminalView.updateProcessStatuses(statuses),
+      onToast: (msg, type) => this.activityView.toast(msg, type),
+      onAgentsChanged: (agents) => this.taskView.setAgentTargets(agents)
     });
+
+    // Resizable / collapsible side panes (spring-driven, interruptible)
+    this.layout = new LayoutController();
+    this.layout.init();
+
+    // Selecting a task brings the inspector into view
+    const originalSelect = this.taskView.selectTask.bind(this.taskView);
+    this.taskView.selectTask = (id) => {
+      originalSelect(id);
+      if (this.layout && !this.layout.isOpen('inspector')) this.layout.show('inspector');
+    };
 
     this.terminalView.init();
     await this.taskView.loadInitialTasks();
@@ -131,6 +145,14 @@ class WorkbenchApp {
           if (this.terminalView && typeof this.terminalView.updatePeerStatuses === 'function') {
             this.terminalView.updatePeerStatuses(msg.payload);
           }
+        } else if (msg.type === 'dispatch_status') {
+          this._applyQueueStatus(msg.payload);
+        } else if (msg.type === 'settings_changed') {
+          this.settings = msg.payload;
+        } else if (msg.type === 'terminal_profiles') {
+          if (msg.payload && Array.isArray(msg.payload.profiles)) {
+            this.terminalView.setProfiles(msg.payload.profiles);
+          }
         } else if (msg.type === 'workspace_changed') {
           const newCwd = msg.payload.projectCwd;
           this.setWorkingFolderDisplay(newCwd);
@@ -147,6 +169,63 @@ class WorkbenchApp {
       }
       setTimeout(() => this._connectEventsWs(), 2000);
     };
+  }
+
+  _applyQueueStatus(status) {
+    if (!status) return;
+    this.terminalView?.updateQueue(status);
+    this.taskView?.setQueueStatus(status);
+  }
+
+  async refreshQueue() {
+    try {
+      const res = await fetch('/api/queue', { headers: { 'X-Session-Token': this.token } });
+      const data = await res.json();
+      if (data.settings) this.settings = data.settings;
+      this._applyQueueStatus(data);
+    } catch (e) {}
+  }
+
+  async openSettings() {
+    await this.refreshQueue();
+    const s = this.settings || { agentApproval: 'auto' };
+    const values = await dialogService.form({
+      title: 'Workbench Settings',
+      icon: 'settings',
+      confirmText: 'Save',
+      message: s.persistent
+        ? `Tasks, events and notifications are stored on this computer in ${s.dbPath}.`
+        : 'This instance keeps its work queue in memory only (no database path was configured).',
+      fields: [
+        {
+          name: 'agentApproval',
+          label: 'Tasks one terminal sends to another',
+          type: 'select',
+          value: s.agentApproval,
+          options: [
+            { value: 'auto', label: 'Queue automatically (no approval)' },
+            { value: 'required', label: 'Ask me to approve each one first' }
+          ],
+          help: s.agentApprovalLocked
+            ? 'This setting is fixed by how the workbench was started.'
+            : 'Tasks you create in the New Task box always show the approval sheet.'
+        }
+      ]
+    });
+    if (!values) return;
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+        body: JSON.stringify({ agentApproval: values.agentApproval })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save settings');
+      this.settings = data;
+      this.activityView.toast('Settings saved', 'success');
+    } catch (err) {
+      this.activityView.toast(`Settings not saved: ${err.message}`, 'error');
+    }
   }
 
   setWorkingFolderDisplay(cwd, allowedRoots = null) {
@@ -194,6 +273,8 @@ class WorkbenchApp {
       if (data.terminals) {
         this.terminalView.updateProcessStatuses(data.terminals);
       }
+      if (data.settings) this.settings = data.settings;
+      await this.refreshQueue();
 
       // Query active peers for initial MCP bridge health indicators
       try {
@@ -219,10 +300,10 @@ class WorkbenchApp {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(this.projectCwd).then(() => {
             copyPathBtn.classList.add('btn-copied');
-            copyPathBtn.textContent = 'Copied!';
+            copyPathBtn.innerHTML = getIcon('check', 13);
             setTimeout(() => {
               copyPathBtn.classList.remove('btn-copied');
-              copyPathBtn.textContent = 'Copy';
+              copyPathBtn.innerHTML = getIcon('copy', 13);
             }, 1500);
           }).catch(err => {
             this.activityView.toast(`Copy failed: ${err.message}`, 'error');
@@ -318,7 +399,10 @@ class WorkbenchApp {
       });
     }
 
-    // 5. Shutdown Button
+    // 5. Settings
+    document.getElementById('btn-settings')?.addEventListener('click', () => this.openSettings());
+
+    // 6. Shutdown Button
     const shutdownBtn = document.getElementById('btn-shutdown');
     if (shutdownBtn) {
       shutdownBtn.addEventListener('click', async () => {

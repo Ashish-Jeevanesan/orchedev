@@ -1,62 +1,120 @@
 // D:\Ashish_P\AI-Tools\custom-OCT\public\js\terminal_view.js
 // Persistent ConPTY Terminal View using Dedicated DOM Containers & xterm.js
+// Plug-and-play: primary Claude/Gemini tabs plus any number of extra terminals opened from profiles.
 
 import { dialogService } from './dialog_service.js';
+import { getIcon } from './icons.js';
+
+const PRIMARY_IDS = ['claude', 'gemini'];
+
+const PROFILE_ICONS = {
+  claude: 'bot',
+  gemini: 'sparkles',
+  codex: 'code'
+};
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export class TerminalViewController {
-  constructor({ token, onStatusChange }) {
+  constructor({ token, onStatusChange, onToast = null, onAgentsChanged = null }) {
     this.token = token;
     this.onStatusChange = onStatusChange;
-    this.activeTab = 'claude'; // 'claude' | 'gemini'
+    this.onToast = onToast;
+    this.onAgentsChanged = onAgentsChanged;
+    this.activeTab = 'claude';
+    this.peerStatuses = {};
+    this.statuses = {};
+    this.profiles = [];
+    this.queueStatus = { workers: {}, pendingDeliveries: [] };
 
-    this.sessions = {
-      claude: {
-        containerId: 'term-container-claude',
-        term: null,
-        fitAddon: null,
-        ws: null,
-        isRunning: false,
-        pid: null,
-        reconnectTimer: null
-      },
-      gemini: {
-        containerId: 'term-container-gemini',
-        term: null,
-        fitAddon: null,
-        ws: null,
-        isRunning: false,
-        pid: null,
-        reconnectTimer: null
-      }
-    };
+    this.sessions = {};
+    for (const id of PRIMARY_IDS) {
+      this.sessions[id] = this._newSession(id, `term-container-${id}`, { primary: true });
+    }
 
     this.pidEl = document.getElementById('term-pid');
     this.sizeEl = document.getElementById('term-size');
     this.cwdEl = document.getElementById('term-cwd');
+    this.queueInfoEl = document.getElementById('queue-info-text');
+    this.queueInfoWrap = document.getElementById('queue-info');
+    this.autoRunWrap = document.getElementById('auto-run-wrap');
+    this.autoRunToggle = document.getElementById('auto-run-toggle');
+    this.tabsEl = document.getElementById('terminal-tabs');
+    this.wrapperEl = document.getElementById('terminal-wrapper');
 
     this._bindControls();
   }
 
+  _newSession(id, containerId, meta = {}) {
+    return {
+      id,
+      containerId,
+      term: null,
+      fitAddon: null,
+      ws: null,
+      isRunning: false,
+      pid: null,
+      cwd: null,
+      reconnectTimer: null,
+      closing: false,
+      label: meta.label || id,
+      profileId: meta.profileId || id,
+      integration: meta.integration || null,
+      primary: !!meta.primary
+    };
+  }
+
   init() {
-    this._initTerminal('claude');
-    this._initTerminal('gemini');
+    for (const id of PRIMARY_IDS) {
+      this._initTerminal(id);
+    }
     this.switchTab('claude');
+    this.loadProfiles();
+  }
+
+  _toast(msg, type = 'info') {
+    if (typeof this.onToast === 'function') this.onToast(msg, type);
   }
 
   _initTerminal(id) {
     const sess = this.sessions[id];
     const container = document.getElementById(sess.containerId);
-    if (!container) return;
+    if (!container || sess.term) return;
 
     const term = new window.Terminal({
       cursorBlink: true,
       fontSize: 13,
-      fontFamily: 'Consolas, "Cascadia Code", "JetBrains Mono", monospace',
+      lineHeight: 1.12,
+      fontFamily: '"Cascadia Code", "Cascadia Mono", Consolas, "JetBrains Mono", monospace',
       theme: {
-        background: '#000000',
-        foreground: '#e2e8f0',
-        cursor: '#3b82f6',
-        selectionBackground: 'rgba(59, 130, 246, 0.3)'
+        background: '#0d0f14',
+        foreground: '#e5e5ea',
+        cursor: '#0a84ff',
+        cursorAccent: '#0d0f14',
+        selectionBackground: 'rgba(10, 132, 255, 0.32)',
+        black: '#1c1c1e',
+        red: '#ff453a',
+        green: '#30d158',
+        yellow: '#ffd60a',
+        blue: '#0a84ff',
+        magenta: '#bf5af2',
+        cyan: '#64d2ff',
+        white: '#e5e5ea',
+        brightBlack: '#636366',
+        brightRed: '#ff6961',
+        brightGreen: '#4cd964',
+        brightYellow: '#ffe066',
+        brightBlue: '#409cff',
+        brightMagenta: '#da8fff',
+        brightCyan: '#8ae0ff',
+        brightWhite: '#ffffff'
       }
     });
 
@@ -88,7 +146,295 @@ export class TerminalViewController {
     this.connect(id);
   }
 
+  // ──────────────────────────────────────────────────────────────────────────
+  // Dynamic terminal tabs
+  // ──────────────────────────────────────────────────────────────────────────
+
+  _ensureDynamicSession(status) {
+    const id = status.id;
+    if (this.sessions[id]) {
+      const sess = this.sessions[id];
+      sess.label = status.label || sess.label;
+      sess.integration = status.integration || sess.integration;
+      return sess;
+    }
+
+    const containerId = `term-container-${id}`;
+    const sess = this._newSession(id, containerId, {
+      label: status.label,
+      profileId: status.profileId,
+      integration: status.integration,
+      primary: false
+    });
+    this.sessions[id] = sess;
+
+    // Terminal container
+    if (this.wrapperEl && !document.getElementById(containerId)) {
+      const container = document.createElement('div');
+      container.id = containerId;
+      container.className = 'term-instance-container';
+      container.style.display = 'none';
+      this.wrapperEl.appendChild(container);
+    }
+
+    // Tab button
+    if (this.tabsEl && !document.getElementById(`tab-${id}`)) {
+      const btn = document.createElement('button');
+      btn.className = 'tab-btn tab-btn-dynamic';
+      btn.id = `tab-${id}`;
+      btn.dataset.term = id;
+      btn.title = `${status.label} (${id})`;
+      const iconName = PROFILE_ICONS[status.integration] || PROFILE_ICONS[status.profileId] || 'terminal';
+      const isAgent = status.integration && status.integration !== 'none';
+      btn.innerHTML = `
+        <span class="tab-icon">${getIcon(iconName, 14)}</span>
+        <span class="tab-label">${escapeHtml(status.label)}</span>
+        <span class="status-dot-sm" id="tab-dot-${escapeHtml(id)}" title="PTY: NOT_STARTED"></span>
+        ${isAgent ? `<span class="badge badge-sm badge-outline mcp-mini" id="mcp-badge-${escapeHtml(id)}" title="MCP Bridge Session Status">MCP</span>` : ''}
+        ${isAgent ? `<span class="badge badge-xs badge-primary queue-badge" id="queue-badge-${escapeHtml(id)}" title="Tasks waiting in this terminal's queue" hidden>0</span>` : ''}
+        <span class="tab-close" role="button" tabindex="0" title="Close terminal" aria-label="Close ${escapeHtml(status.label)}">&times;</span>
+      `;
+      btn.addEventListener('click', (e) => {
+        if (e.target.closest('.tab-close')) return;
+        this.switchTab(id);
+      });
+      const closeEl = btn.querySelector('.tab-close');
+      const doClose = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeTerminal(id);
+      };
+      closeEl.addEventListener('click', doClose);
+      closeEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') doClose(e);
+      });
+      this.tabsEl.appendChild(btn);
+    }
+
+    this._initTerminal(id);
+    return sess;
+  }
+
+  _destroySession(id) {
+    const sess = this.sessions[id];
+    if (!sess || sess.primary) return;
+    sess.closing = true;
+    if (sess.reconnectTimer) clearTimeout(sess.reconnectTimer);
+    if (sess.ws) {
+      try { sess.ws.close(); } catch (e) {}
+      sess.ws = null;
+    }
+    if (sess.term) {
+      try { sess.term.dispose(); } catch (e) {}
+    }
+    document.getElementById(sess.containerId)?.remove();
+    document.getElementById(`tab-${id}`)?.remove();
+    delete this.sessions[id];
+    delete this.statuses[id];
+
+    if (this.activeTab === id) {
+      this.switchTab('claude');
+    }
+  }
+
+  async closeTerminal(id) {
+    const sess = this.sessions[id];
+    if (!sess || sess.primary) return;
+    const confirmed = await dialogService.confirm({
+      title: `Close ${sess.label}`,
+      message: `Terminate the "${sess.label}" terminal process tree and remove its tab? Any task it is executing will be marked as failed.`,
+      confirmText: 'Close Terminal',
+      destructive: true,
+      icon: 'x-circle'
+    });
+    if (!confirmed) return;
+
+    try {
+      const res = await fetch(`/api/terminals/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'X-Session-Token': this.token }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 404) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      this._destroySession(id);
+      this._emitAgentsChanged();
+      this._toast(`Closed terminal ${sess.label}`, 'info');
+    } catch (err) {
+      this._toast(`Could not close terminal: ${err.message}`, 'error');
+    }
+  }
+
+  async loadProfiles() {
+    try {
+      const res = await fetch('/api/terminal-profiles', {
+        headers: { 'X-Session-Token': this.token }
+      });
+      const data = await res.json();
+      if (Array.isArray(data.profiles)) this.profiles = data.profiles;
+    } catch (e) {
+      console.error('Failed to load terminal profiles:', e);
+    }
+    return this.profiles;
+  }
+
+  setProfiles(profiles) {
+    if (Array.isArray(profiles)) this.profiles = profiles;
+  }
+
+  async openNewTerminalDialog() {
+    await this.loadProfiles();
+    const CUSTOM = '__custom__';
+    const options = this.profiles.map(p => ({
+      value: p.id,
+      label: `${p.name}${p.custom ? ' (custom)' : ''}${p.available === false ? ' — not installed' : ''}`,
+      disabled: p.available === false
+    }));
+    options.push({ value: CUSTOM, label: '+ Add custom terminal profile…' });
+    const firstAvailable = this.profiles.find(p => p.available !== false);
+
+    const values = await dialogService.form({
+      title: 'Open New Terminal',
+      icon: 'terminal',
+      confirmText: 'Open Terminal',
+      fields: [
+        {
+          name: 'profileId',
+          label: 'Terminal type',
+          type: 'select',
+          options,
+          value: firstAvailable ? firstAvailable.id : CUSTOM
+        },
+        {
+          name: 'label',
+          label: 'Tab label (optional)',
+          placeholder: 'e.g. Claude reviewer'
+        }
+      ],
+      onChange: (vals, root) => {
+        const p = this.profiles.find(x => x.id === vals.profileId);
+        const help = root.querySelector('.dialog-profile-help');
+        const text = vals.profileId === CUSTOM
+          ? 'Define any command-line program (and how it connects to the workbench) as a reusable profile.'
+          : p ? `${p.description || p.command}${p.integration && p.integration !== 'none' ? ' • Can send and receive approved tasks.' : ''}` : '';
+        if (help) {
+          help.textContent = text;
+        } else {
+          const div = document.createElement('div');
+          div.className = 'help-text dialog-profile-help';
+          div.textContent = text;
+          root.querySelector('.dialog-field')?.appendChild(div);
+        }
+      }
+    });
+    if (!values) return;
+
+    if (values.profileId === CUSTOM) {
+      const created = await this.openCustomProfileDialog();
+      if (created) {
+        await this.createTerminal(created.id, values.label);
+      }
+      return;
+    }
+    await this.createTerminal(values.profileId, values.label);
+  }
+
+  async openCustomProfileDialog() {
+    const values = await dialogService.form({
+      title: 'Add Custom Terminal Profile',
+      icon: 'plus',
+      confirmText: 'Save Profile',
+      message: 'Profiles are saved locally and appear in the New Terminal menu every time the workbench starts.',
+      fields: [
+        { name: 'name', label: 'Name', placeholder: 'e.g. Aider, Python REPL, WSL', required: true },
+        { name: 'command', label: 'Command or full path', placeholder: 'e.g. aider, python, wsl.exe', required: true },
+        { name: 'args', label: 'Arguments (optional)', placeholder: 'e.g. --model sonnet "quoted value"' },
+        {
+          name: 'integration',
+          label: 'Workbench integration',
+          type: 'select',
+          value: 'none',
+          options: [
+            { value: 'none', label: 'None — plain terminal' },
+            { value: 'claude', label: 'Claude Code compatible (--mcp-config)' },
+            { value: 'gemini', label: 'Gemini CLI compatible (.gemini/settings.json)' },
+            { value: 'codex', label: 'Codex CLI compatible (-c mcp_servers.*)' },
+            { value: 'env', label: 'Environment variables (WORKBENCH_* for self-configuring tools)' }
+          ],
+          help: 'Agents with an integration can send and receive human-approved tasks.'
+        }
+      ]
+    });
+    if (!values) return null;
+
+    try {
+      const res = await fetch('/api/terminal-profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+        body: JSON.stringify({
+          name: values.name,
+          command: values.command,
+          args: values.args || '',
+          integration: values.integration
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save profile');
+      await this.loadProfiles();
+      this._toast(`Saved terminal profile "${data.profile.name}"`, 'success');
+      return data.profile;
+    } catch (err) {
+      this._toast(`Profile not saved: ${err.message}`, 'error');
+      return null;
+    }
+  }
+
+  async createTerminal(profileId, label = '') {
+    try {
+      const res = await fetch('/api/terminals', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+        body: JSON.stringify({ profileId, label: label || undefined })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      this.statuses[data.id] = data;
+      this._ensureDynamicSession(data);
+      this.switchTab(data.id);
+      this._emitAgentsChanged();
+      this._toast(`Opened terminal ${data.label}`, 'success');
+      return data;
+    } catch (err) {
+      this._toast(`Could not open terminal: ${err.message}`, 'error');
+      return null;
+    }
+  }
+
+  /** Agent terminals (with a workbench integration) that can receive tasks. */
+  getAgentTargets() {
+    return Object.values(this.statuses)
+      .filter(s => s && s.integration && s.integration !== 'none')
+      .map(s => ({
+        id: s.id,
+        label: s.label || s.id,
+        status: s.status,
+        mcpStatus: this.peerStatuses[s.id] ? this.peerStatuses[s.id].status : 'OFFLINE'
+      }));
+  }
+
+  _emitAgentsChanged() {
+    if (typeof this.onAgentsChanged === 'function') {
+      this.onAgentsChanged(this.getAgentTargets());
+    }
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Tab switching & connections
+  // ──────────────────────────────────────────────────────────────────────────
+
   switchTab(id) {
+    if (!this.sessions[id]) id = 'claude';
     this.activeTab = id;
 
     // 1. Update UI tab buttons
@@ -100,19 +446,21 @@ export class TerminalViewController {
     for (const [termId, sess] of Object.entries(this.sessions)) {
       const container = document.getElementById(sess.containerId);
       if (container) {
-        if (termId === id) {
-          container.style.display = 'block';
-        } else {
-          container.style.display = 'none';
-        }
+        container.style.display = termId === id ? 'block' : 'none';
       }
     }
 
     const activeSess = this.sessions[id];
+    if (!activeSess || !activeSess.term) return;
 
-    // 3. Update status indicators
+    // 3. Update status indicators for the newly active terminal
     this.pidEl.textContent = activeSess.pid || '-';
     this.sizeEl.textContent = `${activeSess.term.cols}x${activeSess.term.rows}`;
+    if (this.cwdEl) this.cwdEl.textContent = activeSess.cwd || '-';
+    this._renderActiveMcpMeta();
+    this._renderQueueMeta();
+
+    document.getElementById(`tab-${id}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 
     // 4. Safe resize calculation: call fitAddon ONLY after layout renders with non-zero dimensions
     requestAnimationFrame(() => {
@@ -132,8 +480,76 @@ export class TerminalViewController {
     }
   }
 
+  /** Queue snapshot from the server: { workers: { id: { autoPickup, active, waiting[] } }, pendingDeliveries[] } */
+  updateQueue(status) {
+    if (!status || typeof status !== 'object') return;
+    this.queueStatus = status;
+    for (const [id, w] of Object.entries(status.workers || {})) {
+      const badge = document.getElementById(`queue-badge-${id}`);
+      if (badge) {
+        const waiting = (w.waiting || []).length;
+        badge.textContent = String(waiting);
+        badge.hidden = waiting === 0;
+        badge.title = `${waiting} task(s) waiting${w.active ? ` · working on ${w.active}` : ''}`;
+      }
+    }
+    this._renderQueueMeta();
+  }
+
+  _renderQueueMeta() {
+    const id = this.activeTab;
+    const status = this.statuses[id];
+    const isAgent = !!(status && status.integration && status.integration !== 'none');
+    if (this.autoRunWrap) this.autoRunWrap.hidden = !isAgent;
+    if (this.queueInfoWrap) this.queueInfoWrap.hidden = !isAgent;
+    if (!isAgent) return;
+    if (this.autoRunToggle) this.autoRunToggle.checked = status.autoPickup !== false;
+    const w = (this.queueStatus.workers || {})[id];
+    if (this.queueInfoEl) {
+      if (!w) {
+        this.queueInfoEl.textContent = '-';
+      } else {
+        const waiting = (w.waiting || []).length;
+        this.queueInfoEl.textContent = w.active
+          ? `working · ${waiting} waiting`
+          : `${waiting ? `${waiting} waiting` : 'empty'}${w.autoPickup === false ? ' · paused' : ''}`;
+        this.queueInfoEl.title = w.active ? `Working on ${w.active}` : (w.blocker ? `Not picking up: ${w.blocker}` : 'Idle');
+      }
+    }
+  }
+
+  async setAutoRun(id, enabled) {
+    try {
+      const res = await fetch(`/api/terminals/${encodeURIComponent(id)}/autopickup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+        body: JSON.stringify({ enabled })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (this.statuses[id]) this.statuses[id].autoPickup = data.autoPickup;
+      this._toast(`Auto-run ${data.autoPickup ? 'on' : 'off'} for ${this.sessions[id]?.label || id}`, 'info');
+    } catch (err) {
+      this._toast(`Could not change auto-run: ${err.message}`, 'error');
+    }
+    this._renderQueueMeta();
+  }
+
+  _renderActiveMcpMeta() {
+    const metaMcp = document.getElementById('term-mcp-status');
+    if (!metaMcp) return;
+    const sess = this.sessions[this.activeTab];
+    if (sess && sess.integration === 'none') {
+      metaMcp.textContent = 'N/A';
+      return;
+    }
+    const peer = this.peerStatuses[this.activeTab];
+    metaMcp.textContent = peer ? peer.status : 'OFFLINE';
+  }
+
   connect(id) {
     const sess = this.sessions[id];
+    if (!sess || sess.closing) return;
     if (sess.ws && (sess.ws.readyState === WebSocket.OPEN || sess.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -144,7 +560,7 @@ export class TerminalViewController {
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/terminal?id=${id}`;
+    const wsUrl = `${protocol}//${window.location.host}/ws/terminal?id=${encodeURIComponent(id)}`;
 
     // Pass token via subprotocol
     const ws = new WebSocket(wsUrl, [`token.${this.token}`]);
@@ -176,6 +592,9 @@ export class TerminalViewController {
         } else if (msg.type === 'exit') {
           sess.term.writeln(`\r\n\x1b[33m[Process exited with code ${msg.exitCode}]\x1b[0m\r\n`);
           sess.isRunning = false;
+        } else if (msg.type === 'error') {
+          sess.term.writeln(`\r\n\x1b[31m[Terminal error] ${msg.message}\x1b[0m\r\n`);
+          sess.isRunning = false;
         }
       } catch (e) {
         sess.term.write(event.data);
@@ -184,18 +603,29 @@ export class TerminalViewController {
 
     ws.onclose = () => {
       sess.isRunning = false;
-      if (this.activeTab === id) {
+      if (this.activeTab === id && this.pidEl) {
         this.pidEl.textContent = '-';
       }
     };
   }
 
   updateProcessStatuses(statuses) {
-    for (const id of ['claude', 'gemini']) {
-      const status = statuses[id];
-      if (!status) continue;
+    if (!statuses || typeof statuses !== 'object') return;
 
-      const sess = this.sessions[id];
+    // Remove tabs for terminals that no longer exist on the server (closed elsewhere)
+    for (const id of Object.keys(this.sessions)) {
+      if (!this.sessions[id].primary && !statuses[id]) {
+        this._destroySession(id);
+      }
+    }
+
+    for (const [id, status] of Object.entries(statuses)) {
+      if (!status) continue;
+      this.statuses[id] = status;
+
+      const sess = PRIMARY_IDS.includes(id) ? this.sessions[id] : this._ensureDynamicSession(status);
+      if (!sess) continue;
+      if (status.integration) sess.integration = status.integration;
       sess.isRunning = (status.status === 'RUNNING');
       sess.pid = status.pid;
       sess.cwd = status.cwd;
@@ -205,57 +635,63 @@ export class TerminalViewController {
         if (this.cwdEl) this.cwdEl.textContent = status.cwd || '-';
       }
 
-      // Update badge
+      // Primary tab badge
       const tabBadge = document.getElementById(`tab-badge-${id}`);
       if (tabBadge) {
         tabBadge.textContent = `PTY: ${status.status}`;
         tabBadge.className = `badge badge-sm ${status.status === 'RUNNING' ? 'badge-success' : 'badge-outline'}`;
       }
 
-      // Update header pill
+      // Dynamic tab status dot
+      const dot = document.getElementById(`tab-dot-${id}`);
+      if (dot) {
+        dot.className = `status-dot-sm ${String(status.status || '').toLowerCase()}`;
+        dot.title = `PTY: ${status.status}${status.pid ? ` (PID ${status.pid})` : ''}`;
+      }
+
+      // Header pill (primary sessions only)
       const pill = document.getElementById(`pill-${id}`);
       const val = document.getElementById(`val-${id}`);
       if (pill && val) {
         val.textContent = status.status;
-        pill.className = `pill ${status.status.toLowerCase()}`;
+        pill.className = `pill ${String(status.status || '').toLowerCase()}`;
       }
     }
+
+    this._renderQueueMeta();
+    this._emitAgentsChanged();
   }
 
   updatePeerStatuses(peers) {
     if (!Array.isArray(peers)) return;
-    this.peerStatuses = this.peerStatuses || {};
 
     for (const peer of peers) {
       this.peerStatuses[peer.agentId] = peer;
     }
 
-    for (const id of ['claude', 'gemini']) {
+    for (const id of Object.keys(this.sessions)) {
       const peer = this.peerStatuses[id];
       const mcpBadge = document.getElementById(`mcp-badge-${id}`);
       const mcpStatus = peer ? peer.status : 'OFFLINE';
 
       if (mcpBadge) {
-        mcpBadge.textContent = `MCP: ${mcpStatus}`;
+        const compact = mcpBadge.classList.contains('mcp-mini');
+        mcpBadge.textContent = compact ? 'MCP' : `MCP: ${mcpStatus}`;
         let badgeClass = 'badge-outline';
         if (mcpStatus === 'ONLINE') badgeClass = 'badge-success';
         else if (mcpStatus === 'BUSY') badgeClass = 'badge-primary';
         else if (mcpStatus === 'UNREACHABLE') badgeClass = 'badge-warning';
-        else if (mcpStatus === 'OFFLINE') badgeClass = 'badge-outline';
-        mcpBadge.className = `badge badge-sm ${badgeClass}`;
+        mcpBadge.className = `badge badge-sm ${badgeClass}${compact ? ' mcp-mini' : ''}`;
+        mcpBadge.title = `MCP: ${mcpStatus}`;
         if (peer && peer.lastHeartbeat) {
           const ago = Math.round((Date.now() - peer.lastHeartbeat) / 1000);
-          mcpBadge.title = `MCP Session: ${peer.sessionId}\nGen: ${peer.generation || 1}\nLast Heartbeat: ${ago}s ago`;
-        }
-      }
-
-      if (this.activeTab === id) {
-        const metaMcp = document.getElementById('term-mcp-status');
-        if (metaMcp) {
-          metaMcp.textContent = mcpStatus;
+          mcpBadge.title = `MCP: ${mcpStatus}\nSession: ${peer.sessionId}\nGen: ${peer.generation || 1}\nLast Heartbeat: ${ago}s ago`;
         }
       }
     }
+
+    this._renderActiveMcpMeta();
+    this._emitAgentsChanged();
   }
 
   clearActiveBuffer() {
@@ -267,9 +703,17 @@ export class TerminalViewController {
     }
   }
 
+  _activeLabel() {
+    const sess = this.sessions[this.activeTab];
+    return sess && !sess.primary ? sess.label : this.activeTab.toUpperCase();
+  }
+
   _bindControls() {
-    document.getElementById('tab-claude').addEventListener('click', () => this.switchTab('claude'));
-    document.getElementById('tab-gemini').addEventListener('click', () => this.switchTab('gemini'));
+    document.getElementById('tab-claude')?.addEventListener('click', () => this.switchTab('claude'));
+    document.getElementById('tab-gemini')?.addEventListener('click', () => this.switchTab('gemini'));
+
+    document.getElementById('btn-term-new')?.addEventListener('click', () => this.openNewTerminalDialog());
+    this.autoRunToggle?.addEventListener('change', () => this.setAutoRun(this.activeTab, this.autoRunToggle.checked));
 
     const clearBtn = document.getElementById('btn-term-clear');
     if (clearBtn) {
@@ -281,28 +725,32 @@ export class TerminalViewController {
     });
 
     document.getElementById('btn-term-restart').addEventListener('click', async () => {
+      const id = this.activeTab;
+      const label = this._activeLabel();
       const confirmed = await dialogService.confirm({
-        title: `Restart ${this.activeTab.toUpperCase()} Terminal`,
-        message: `Terminate the running ${this.activeTab.toUpperCase()} terminal process tree and spawn a fresh interactive session?`,
+        title: `Restart ${label} Terminal`,
+        message: `Terminate the running ${label} terminal process tree and spawn a fresh interactive session?`,
         confirmText: 'Restart Terminal',
         destructive: true,
         icon: 'rotate-cw'
       });
       if (confirmed) {
-        this._callTermAction(this.activeTab, 'restart');
+        this._callTermAction(id, 'restart');
       }
     });
 
     document.getElementById('btn-term-stop').addEventListener('click', async () => {
+      const id = this.activeTab;
+      const label = this._activeLabel();
       const confirmed = await dialogService.confirm({
-        title: `Terminate ${this.activeTab.toUpperCase()} Terminal`,
-        message: `Forcefully terminate the active ${this.activeTab.toUpperCase()} terminal process tree?`,
+        title: `Terminate ${label} Terminal`,
+        message: `Forcefully terminate the active ${label} terminal process tree?`,
         confirmText: 'Terminate Process',
         destructive: true,
         icon: 'square'
       });
       if (confirmed) {
-        this._callTermAction(this.activeTab, 'terminate');
+        this._callTermAction(id, 'terminate');
       }
     });
 
@@ -335,7 +783,7 @@ export class TerminalViewController {
           sess.term.reset();
         }
         if (sess && sess.ws) {
-          try { sess.ws.close(); } catch(e){}
+          try { sess.ws.close(); } catch (e) {}
           sess.ws = null;
         }
       } else if (action === 'terminate') {
@@ -343,16 +791,19 @@ export class TerminalViewController {
           sess.term.writeln(`\r\n\x1b[33m[Terminal terminated by user]\x1b[0m\r\n`);
         }
         if (sess && sess.ws) {
-          try { sess.ws.close(); } catch(e){}
+          try { sess.ws.close(); } catch (e) {}
           sess.ws = null;
         }
       }
 
-      const res = await fetch(`/api/terminals/${id}/${action}`, {
+      const res = await fetch(`/api/terminals/${encodeURIComponent(id)}/${action}`, {
         method: 'POST',
         headers: { 'X-Session-Token': this.token }
       });
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
 
       if (data && sess) {
         sess.cwd = data.cwd;
@@ -363,9 +814,13 @@ export class TerminalViewController {
         }
       }
 
-      this.connect(id);
+      // Do not auto-respawn a terminal the user just terminated; Start reconnects it.
+      if (action !== 'terminate') {
+        this.connect(id);
+      }
     } catch (e) {
       console.error(`Terminal action ${action} failed:`, e);
+      this._toast(`Terminal ${action} failed: ${e.message}`, 'error');
     }
   }
 }

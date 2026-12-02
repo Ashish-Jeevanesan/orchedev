@@ -120,7 +120,7 @@ async function runPhase2Tests() {
     try { fs.unlinkSync(testTasksFile); } catch (e) {}
   }
 
-  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0 });
+  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, agentApproval: 'required' /* this suite exercises the human approval gate for agent tasks */, queueMode: false /* legacy parallel-task lifecycle */ });
   const { port, sessionToken } = await server.start();
   server.terminalManager.setProjectCwd(TEMP_WORKSPACE);
   console.log(`[Setup] Workbench server running on 127.0.0.1:${port}`);

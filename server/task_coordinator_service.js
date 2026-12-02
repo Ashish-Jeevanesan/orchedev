@@ -27,8 +27,14 @@ export class TaskCoordinatorService {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
-      await this.core.initialize();
-      this.isInitialized = true;
+      try {
+        await this.core.initialize();
+        this.isInitialized = true;
+      } catch (err) {
+        // Allow a later retry instead of caching a permanently rejected promise
+        this.initPromise = null;
+        throw err;
+      }
     })();
 
     return this.initPromise;
@@ -67,16 +73,18 @@ export class TaskCoordinatorService {
   }
 
   async dispatchTask(task, timeoutMs = 35000) {
-    if (!this.isInitialized) {
-      await this.initialize();
-    }
-
+    // Reject the removed legacy workflow BEFORE initializing the core, so that a
+    // rejected request never spawns a background (headless) Gemini client.
     if (task.targetAgent === 'claude_gemini_workflow') {
       throw new Error(
         'The legacy headless claude_gemini_workflow has been removed. ' +
         'Please use Claude\'s visible interactive terminal to delegate tasks via delegate_to_gemini, ' +
         'or dispatch a user task directly to Gemini through the unified approval pipeline.'
       );
+    }
+
+    if (!this.isInitialized) {
+      await this.initialize();
     }
 
     // Attach chunk listener to task

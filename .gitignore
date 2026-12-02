@@ -6,6 +6,11 @@ node_modules/
 .workbench_tasks.json
 .workbench_tasks.json.corrupt_*
 .workbench_workspaces.json
+.workbench_profiles.json
+
+# Local work queue database (tasks, events, notifications)
+data/
+.workbench_profiles.json.*
 .workbench_session.json
 .gemini/
 

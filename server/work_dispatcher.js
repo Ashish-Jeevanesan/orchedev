@@ -1,0 +1,326 @@
+// D:\Ashish_P\AI-Tools\custom-OCT\server\work_dispatcher.js
+// Work dispatcher: keeps idle worker terminals busy with their FIFO queue and delivers
+// reports / advice requests back to parent terminals.
+//
+// Terminals are interactive CLIs that only act on typed input, so the dispatcher types a short,
+// clearly-labelled "[OrcheDev]" message into a terminal — but only when that terminal is idle:
+//   - its process is running and its MCP bridge is ONLINE
+//   - it produced no output recently (not mid-answer) and the user hasn't typed recently
+//   - no permission / confirmation prompt is visible on screen
+//   - (wake-ups only) the worker isn't already executing a task — it gets the next one after it finishes
+// Every message is first written to the durable outbox (deliveries table) so nothing is lost on restart.
+
+import { logger } from './logger.js';
+import { DelegationState, TERMINAL_STATES } from './intercom_service.js';
+
+const PROMPT_GUARD = /(do you want to|allow (once|always|for this)|yes, and don't ask|\(y\/n\)|\[y\/n\]|apply this change|waiting for (your )?(approval|confirmation)|allow execution|trust this folder|press enter to continue|select an option|approve\?|confirm\?)/i;
+
+export const DEFAULT_DISPATCH = Object.freeze({
+  tickMs: 1500,
+  outputQuietMs: 3500,
+  userQuietMs: 8000,
+  injectGapMs: 6000,
+  wakeRetryMs: 120000,
+  maxWakeAttempts: 3,
+  maxDeliveryAttempts: 50
+});
+
+function truncate(text, max) {
+  const s = String(text || '').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function fmtDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '-';
+  if (ms < 1000) return `${ms}ms`;
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+export class WorkDispatcher {
+  constructor({ intercom, terminalManager, store, broadcast = null, options = {} }) {
+    this.intercom = intercom;
+    this.terminals = terminalManager;
+    this.store = store;
+    this.broadcast = broadcast;
+    this.opts = { ...DEFAULT_DISPATCH, ...options };
+    this.timer = null;
+    this.busy = new Set(); // terminal ids with an injection in flight
+    this.enabled = true;
+
+    this._onTransition = (evt) => this._handleTransition(evt);
+    this._onAdviceRequested = (evt) => this._handleAdviceRequested(evt);
+    this._onAdviceAnswered = (evt) => this._handleAdviceAnswered(evt);
+  }
+
+  start() {
+    this.intercom.events.on('task:transition', this._onTransition);
+    this.intercom.events.on('advice:requested', this._onAdviceRequested);
+    this.intercom.events.on('advice:answered', this._onAdviceAnswered);
+    this.timer = setInterval(() => this.tick().catch(err => {
+      logger.error('DISPATCH:TICK_ERROR', `Dispatcher tick failed: ${err.message}`);
+    }), this.opts.tickMs);
+    this.timer.unref?.();
+    const pending = this.store.pendingDeliveries().length;
+    logger.info('DISPATCH:STARTED', `Work dispatcher started (${pending} undelivered notification(s) resumed from the work store)`);
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.intercom.events.off('task:transition', this._onTransition);
+    this.intercom.events.off('advice:requested', this._onAdviceRequested);
+    this.intercom.events.off('advice:answered', this._onAdviceAnswered);
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Event hooks → durable outbox
+  // ──────────────────────────────────────────────────────────────────────────
+
+  _isAgentTerminal(id) {
+    const inst = this.terminals.getInstance(id);
+    return !!(inst && inst.integration && inst.integration !== 'none');
+  }
+
+  _label(id) {
+    const inst = this.terminals.getInstance(id);
+    return inst ? inst.label : id;
+  }
+
+  _enqueue({ terminalId, correlationId, kind, message }) {
+    const id = this.store.enqueueDelivery({ terminalId, correlationId, kind, message });
+    this.store.addEvent({ correlationId, type: 'NOTIFICATION_QUEUED', actor: 'dispatcher', summary: `${kind} queued for ${terminalId}` });
+    if (this.broadcast) this.broadcast('dispatch_status', this.getStatus());
+    return id;
+  }
+
+  _handleTransition({ task, to, hasWaiters }) {
+    if (this.broadcast) this.broadcast('dispatch_status', this.getStatus());
+    if (!TERMINAL_STATES.has(to)) return;
+    if (to === DelegationState.REJECTED) return; // the parent already got the rejection inline (it was waiting)
+    // A parent blocked inside a waiting tool call receives the result inline; don't double-notify.
+    if (hasWaiters) return;
+    if (!task.fromAgent || task.fromAgent === 'user' || !this._isAgentTerminal(task.fromAgent)) return;
+    if (task.parentNotifiedAt) return;
+
+    this._enqueue({
+      terminalId: task.fromAgent,
+      correlationId: task.correlationId,
+      kind: 'report',
+      message: this.buildReportMessage(task)
+    });
+  }
+
+  _handleAdviceRequested({ task, request }) {
+    if (!task.fromAgent || task.fromAgent === 'user' || !this._isAgentTerminal(task.fromAgent)) {
+      return; // the human answers from the inspector
+    }
+    if (this.intercom.pendingResolutions.has(task.correlationId)) {
+      return; // the parent is blocked inside a waiting tool call on this task; the human answers from the inspector
+    }
+    this._enqueue({
+      terminalId: task.fromAgent,
+      correlationId: task.correlationId,
+      kind: 'advice_request',
+      message: this.buildAdviceRequestMessage(task, request)
+    });
+  }
+
+  _handleAdviceAnswered({ task, request, workerWaiting }) {
+    // If the worker is blocked in ask_parent / wait_for_advice it gets the answer inline.
+    if (workerWaiting) return;
+    if (!this._isAgentTerminal(task.toAgent)) return;
+    this._enqueue({
+      terminalId: task.toAgent,
+      correlationId: task.correlationId,
+      kind: 'advice_answer',
+      message: this.buildAdviceAnswerMessage(task, request)
+    });
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Messages
+  // ──────────────────────────────────────────────────────────────────────────
+
+  buildWakeMessage(task, remaining) {
+    const more = remaining > 0 ? ` (${remaining} more waiting after this one)` : '';
+    return [
+      `[OrcheDev] New task ${task.correlationId} from ${this._label(task.fromAgent)} is next in your work queue${more}.`,
+      `Call the workbench tool claim_task with correlationId "${task.correlationId}", then do the work it describes in ${task.cwd}.`,
+      `If you need a decision, call ask_parent. When finished, call report_task_completion with a short report of what you did, the files you changed and any test results (or report_task_failure if you cannot finish).`
+    ].join(' ');
+  }
+
+  buildReportMessage(task) {
+    const worker = this._label(task.toAgent);
+    const dur = fmtDuration((task.completedAt || Date.now()) - (task.startedAt || task.createdAt));
+    const lines = [`[OrcheDev] Report from ${worker} (${task.toAgent}) for task ${task.correlationId}: ${task.state} after ${dur}.`];
+    lines.push(`Task: ${truncate(task.instructions, 300)}`);
+    if (task.state === DelegationState.COMPLETED) {
+      lines.push(`Summary: ${truncate(task.result, 3000)}`);
+      lines.push(`Files changed: ${(task.modifiedFiles || []).join(', ') || 'none reported'}`);
+      if (task.testResults) {
+        const tests = typeof task.testResults === 'object' ? JSON.stringify(task.testResults) : String(task.testResults);
+        lines.push(`Tests: ${truncate(tests, 1200)}`);
+      }
+      lines.push('Please review this result and continue.');
+    } else {
+      lines.push(`Reason: ${truncate(task.error || task.cancellationReason || 'not reported', 1500)}`);
+      lines.push('Decide whether to retry, change the plan, or tell the user.');
+    }
+    return lines.join('\n');
+  }
+
+  buildAdviceRequestMessage(task, request) {
+    return [
+      `[OrcheDev] ${this._label(task.toAgent)} (${task.toAgent}) needs your advice on task ${task.correlationId} ("${truncate(task.instructions, 160)}"):`,
+      truncate(request.question, 3000),
+      `Reply by calling the workbench tool answer_worker with correlationId "${task.correlationId}" and your answer.`
+    ].join('\n');
+  }
+
+  buildAdviceAnswerMessage(task, request) {
+    return [
+      `[OrcheDev] Answer from ${this._label(task.fromAgent)} to your question on task ${task.correlationId}:`,
+      truncate(request.answer, 3000),
+      'Continue the task with this guidance.'
+    ].join('\n');
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Idle detection
+  // ──────────────────────────────────────────────────────────────────────────
+
+  /** Returns null when the terminal is idle, otherwise a short reason. */
+  idleBlocker(terminalId, { allowWhileWorking = false } = {}) {
+    const inst = this.terminals.getInstance(terminalId);
+    if (!inst) return 'no such terminal';
+    const act = this.terminals.getActivity(terminalId);
+    if (!act || act.status !== 'RUNNING') return 'terminal not running';
+    const peer = this.intercom.activePeers.get(terminalId);
+    if (!peer || peer.status === 'OFFLINE' || peer.status === 'UNREACHABLE') return 'MCP bridge not online';
+    if (!allowWhileWorking && this.intercom.getActiveTask(terminalId)) return 'working on a task';
+    for (const t of this.intercom.delegations.values()) {
+      if (t.fromAgent === terminalId && this.intercom.pendingResolutions.has(t.correlationId)) {
+        return 'waiting inside a delegate call';
+      }
+    }
+    const now = Date.now();
+    if (now - act.lastOutputAt < this.opts.outputQuietMs) return 'terminal is busy (recent output)';
+    if (now - act.lastUserInputAt < this.opts.userQuietMs) return 'user is typing';
+    if (now - act.lastInjectAt < this.opts.injectGapMs) return 'recently notified';
+    if (this.busy.has(terminalId)) return 'injection in progress';
+    const screen = this.terminals.getScreenTail(terminalId, 1500);
+    if (PROMPT_GUARD.test(screen)) return 'a prompt is waiting for the user';
+    return null;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Main loop
+  // ──────────────────────────────────────────────────────────────────────────
+
+  async tick() {
+    if (!this.enabled) return;
+    await this._deliverOutbox();
+    await this._wakeIdleWorkers();
+  }
+
+  async _deliverOutbox() {
+    const pending = this.store.pendingDeliveries();
+    const handled = new Set();
+    for (const d of pending) {
+      if (handled.has(d.terminalId)) continue; // one message per terminal per tick, in order
+      handled.add(d.terminalId);
+
+      if (!this.terminals.hasInstance(d.terminalId)) {
+        // Parent terminal was closed; keep the record but stop trying
+        this.store.markDropped(d.id, 'dropped_no_terminal');
+        this.store.addEvent({ correlationId: d.correlationId, type: 'NOTIFICATION_DROPPED', actor: 'dispatcher', summary: `${d.kind} for ${d.terminalId} dropped: terminal closed` });
+        continue;
+      }
+      const inst = this.terminals.getInstance(d.terminalId);
+      if (inst.autoPickup === false) continue;
+      // Advice answers go to a worker that is mid-task by design; reports wait until the parent is free.
+      const blocker = this.idleBlocker(d.terminalId, { allowWhileWorking: d.kind === 'advice_answer' || d.kind === 'advice_request' });
+      if (blocker) continue;
+
+      await this._inject(d.terminalId, d.message);
+      this.store.markDelivered(d.id);
+      const task = d.correlationId ? this.intercom.getDelegation(d.correlationId) : null;
+      if (task && d.kind === 'report') {
+        task.parentNotifiedAt = Date.now();
+        this.intercom._persist();
+      }
+      const type = d.kind === 'report' ? 'PARENT_NOTIFIED' : d.kind === 'advice_request' ? 'ADVICE_DELIVERED' : 'ADVICE_ANSWER_DELIVERED';
+      this.intercom._emitEvent({
+        eventType: type,
+        correlationId: d.correlationId,
+        agentId: 'dispatcher',
+        summary: `${d.kind.replace('_', ' ')} for ${d.correlationId || '-'} typed into ${d.terminalId}`,
+        details: { task }
+      });
+      if (task && this.broadcast) this.broadcast('task_state_changed', { task });
+    }
+  }
+
+  async _wakeIdleWorkers() {
+    const now = Date.now();
+    for (const inst of this.terminals.listAgentInstances()) {
+      if (inst.autoPickup === false) continue;
+      const queue = this.intercom.getInbox(inst.id);
+      if (queue.length === 0) continue;
+      if (this.idleBlocker(inst.id)) continue;
+
+      const peer = this.intercom.activePeers.get(inst.id);
+      // Only tasks whose folder matches the worker's session folder can be claimed by it
+      const claimable = this.intercom.getInbox(inst.id, peer?.cwd || null);
+      const head = claimable[0];
+      if (!head) continue;
+      if (head.lastWakeAt && now - head.lastWakeAt < this.opts.wakeRetryMs) continue;
+      if ((head.wakeCount || 0) >= this.opts.maxWakeAttempts) continue;
+
+      head.lastWakeAt = now;
+      head.wakeCount = (head.wakeCount || 0) + 1;
+      this.intercom._persist();
+      await this._inject(inst.id, this.buildWakeMessage(head, claimable.length - 1));
+      this.intercom._emitEvent({
+        eventType: 'WORKER_WOKEN',
+        correlationId: head.correlationId,
+        agentId: 'dispatcher',
+        summary: `Asked ${inst.id} to pick up ${head.correlationId} (attempt ${head.wakeCount})`,
+        details: { task: head }
+      });
+      if (this.broadcast) this.broadcast('task_state_changed', { task: head });
+    }
+  }
+
+  async _inject(terminalId, message) {
+    this.busy.add(terminalId);
+    try {
+      await this.terminals.injectInput(terminalId, message);
+      logger.info('DISPATCH:TYPED', `Typed ${message.length} chars into ${terminalId}`, { terminalId });
+    } finally {
+      this.busy.delete(terminalId);
+    }
+  }
+
+  getStatus() {
+    const workers = {};
+    for (const inst of this.terminals.listAgentInstances()) {
+      const q = this.intercom.getQueue(inst.id);
+      workers[inst.id] = {
+        autoPickup: inst.autoPickup !== false,
+        active: q.active ? q.active.correlationId : null,
+        waiting: q.waiting.map(t => t.correlationId),
+        idle: this.idleBlocker(inst.id) === null,
+        blocker: this.idleBlocker(inst.id)
+      };
+    }
+    let pending = [];
+    try {
+      pending = this.store.pendingDeliveries().map(d => ({ id: d.id, terminalId: d.terminalId, kind: d.kind, correlationId: d.correlationId }));
+    } catch (e) {}
+    return { workers, pendingDeliveries: pending };
+  }
+}

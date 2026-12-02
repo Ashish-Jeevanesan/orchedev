@@ -3,138 +3,157 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Agent Workbench — Claude + Gemini</title>
+  <meta name="color-scheme" content="light dark">
+  <title>OrcheDev — Agent Workbench</title>
   <link rel="stylesheet" href="/vendor/xterm/xterm.css">
   <link rel="stylesheet" href="/css/workbench.css">
 </head>
 <body>
-  <!-- Top Navigation & Global Status Header -->
-  <header class="app-header">
+  <!-- ─────────────────────────── Toolbar (translucent material) ─────────────────────────── -->
+  <header class="app-header" role="banner">
     <div class="header-left">
+      <button class="icon-btn" id="btn-toggle-sidebar" title="Show or hide the task sidebar (Ctrl+B)" aria-label="Toggle task sidebar" aria-pressed="true"></button>
       <div class="app-logo">
         <span class="logo-icon" id="icon-logo"></span>
-        <span class="logo-title">AGENT WORKBENCH</span>
-        <span class="logo-badge">LOCAL</span>
+        <span class="logo-title">OrcheDev</span>
+        <span class="logo-badge">Local</span>
       </div>
-      <div class="system-pills">
-        <div class="pill" id="pill-claude" title="Claude Code Interactive Terminal">
-          <span class="pill-dot"></span>
-          <span class="pill-label">Claude CLI:</span>
-          <span class="pill-val" id="val-claude">STOPPED</span>
-        </div>
-        <div class="pill" id="pill-gemini" title="Gemini CLI Interactive Terminal">
-          <span class="pill-dot"></span>
-          <span class="pill-label">Gemini CLI:</span>
-          <span class="pill-val" id="val-gemini">STOPPED</span>
-        </div>
-        <div class="pill" id="pill-persistence">
-          <span class="pill-label">Storage:</span>
-          <span class="pill-val highlight-green">DURABLE</span>
-        </div>
-        <div class="pill pill-warning" id="pill-approvals" style="display:none; cursor:pointer;" title="Click to review pending delegations">
-          <span class="pill-dot blink"></span>
-          <span class="pill-label">Approvals:</span>
-          <span class="pill-val" id="val-approvals">0 PENDING</span>
-        </div>
-      </div>
-      <div class="workspace-bar">
-        <span class="ws-label" id="ws-label-folder" title="Active Project Workspace">Working Folder:</span>
-        <span class="ws-path" id="ws-path-display" title="Click to manually enter path">D:\Ashish_P\AI-Tools\custom-OCT</span>
-        <button class="btn btn-xs btn-outline" id="btn-copy-ws-path" title="Copy current workspace path to clipboard">Copy</button>
-        <select id="ws-quick-switch" class="select-input select-xs" title="Switch between authorized workspace roots" style="display:none;"></select>
-        <button class="btn btn-xs btn-outline" id="btn-browse-folder" title="Browse for project folder via Windows native dialog">Browse...</button>
+
+      <div class="workspace-bar" role="group" aria-label="Working folder">
+        <span class="ws-label" id="ws-label-folder" title="Active project workspace">Working Folder:</span>
+        <span class="ws-path" id="ws-path-display" title="Click to enter a path">D:\Ashish_P\AI-Tools\custom-OCT</span>
+        <select id="ws-quick-switch" class="select-input select-xs" title="Switch between authorized workspace roots" aria-label="Switch workspace" style="display:none;"></select>
+        <button class="btn btn-xs btn-ghost" id="btn-copy-ws-path" title="Copy current workspace path to clipboard">Copy</button>
+        <button class="btn btn-xs btn-ghost" id="btn-browse-folder" title="Browse for a project folder">Browse...</button>
       </div>
     </div>
+
+    <div class="header-center system-pills" role="status" aria-live="polite">
+      <div class="pill" id="pill-claude" title="Claude Code interactive terminal">
+        <span class="pill-dot"></span>
+        <span class="pill-label">Claude</span>
+        <span class="pill-val" id="val-claude">STOPPED</span>
+      </div>
+      <div class="pill" id="pill-gemini" title="Gemini CLI interactive terminal">
+        <span class="pill-dot"></span>
+        <span class="pill-label">Gemini</span>
+        <span class="pill-val" id="val-gemini">STOPPED</span>
+      </div>
+      <div class="pill pill-quiet" id="pill-persistence" title="Task history is persisted on disk">
+        <span class="pill-label">Storage</span>
+        <span class="pill-val highlight-green">DURABLE</span>
+      </div>
+      <button class="pill pill-warning" id="pill-approvals" style="display:none;" title="Review pending delegations">
+        <span class="pill-dot blink"></span>
+        <span class="pill-label">Approvals</span>
+        <span class="pill-val" id="val-approvals">0 PENDING</span>
+      </button>
+    </div>
+
     <div class="header-right">
-      <div class="connection-status connected" id="ws-status" title="Real-time WebSocket event connection">
+      <div class="connection-status connected" id="ws-status" title="Real-time event connection">
         <span class="status-dot"></span>
         <span class="status-text">Connected</span>
       </div>
-      <button class="btn btn-sm btn-danger" id="btn-shutdown" title="Terminate all processes and close workbench">Shutdown</button>
+      <button class="icon-btn" id="btn-settings" title="Workbench settings" aria-label="Settings"></button>
+      <button class="icon-btn" id="btn-toggle-inspector" title="Show or hide the task inspector (Ctrl+I)" aria-label="Toggle task inspector" aria-pressed="true"></button>
+      <button class="icon-btn icon-btn-danger" id="btn-shutdown" title="Terminate all processes and close the workbench" aria-label="Shutdown workbench">Shutdown</button>
     </div>
   </header>
 
-  <!-- Main Body Layout: Left Sidebar (Composer & Task List), Center (Terminal), Right (Task Detail) -->
-  <main class="workbench-layout">
-    <!-- Left Sidebar: Task Prompt Composer & Task Navigation -->
-    <aside class="pane sidebar-pane">
-      <div class="pane-header">
-        <div class="pane-title">
+  <!-- ─────────────────────────── Main layout ─────────────────────────── -->
+  <main class="workbench-layout" id="workbench-layout">
+    <!-- Sidebar: composer + task navigation -->
+    <aside class="pane sidebar-pane" id="sidebar-pane" aria-label="Tasks">
+      <section class="task-composer" aria-label="New task">
+        <div class="section-heading">
           <span class="pane-icon" id="icon-sidebar-title"></span>
-          <span>Task Composer</span>
+          <h2>New Task</h2>
         </div>
-      </div>
-
-      <!-- Task Composer Section -->
-      <div class="task-composer">
         <div class="composer-controls">
           <div class="control-group">
-            <label for="agent-selector">Target Agent:</label>
+            <label for="agent-selector">Send to</label>
             <select id="agent-selector" class="select-input">
               <option value="gemini" selected>Gemini CLI (Interactive Session)</option>
+              <option value="claude">Claude Code CLI (Interactive Session)</option>
             </select>
           </div>
+        </div>
+        <textarea id="task-prompt-input" class="textarea-input" placeholder="Describe the task for the selected agent. You'll approve it before it runs." aria-label="Task instructions"></textarea>
+        <div class="composer-footer">
+          <span class="composer-hint" title="Ctrl+Enter sends · Up arrow recalls history"><kbd>Ctrl</kbd><kbd>&crarr;</kbd> to send</span>
           <button class="btn btn-primary" id="btn-dispatch-task" title="Dispatch task (Ctrl+Enter)">
             <span class="btn-icon" id="icon-dispatch-btn"></span> Dispatch Task
           </button>
         </div>
-        <textarea id="task-prompt-input" class="textarea-input" placeholder="Enter task instruction or prompt for Gemini CLI (requires human approval)..."></textarea>
-        <div class="composer-footer">
-          <span class="composer-hint">Tip: <kbd>Ctrl+Enter</kbd> submit &bull; <kbd>&uarr;</kbd> history</span>
-          <span class="composer-validation" id="composer-validation-msg" style="display:none;"></span>
-        </div>
-      </div>
+        <span class="composer-validation" id="composer-validation-msg" role="alert" style="display:none;"></span>
+      </section>
 
-      <!-- Task Navigation List -->
-      <div class="task-list-panel">
+      <section class="task-list-panel" aria-label="Task list">
         <div class="task-list-toolbar">
+          <div class="section-heading">
+            <span class="pane-icon" id="icon-tasks-title"></span>
+            <h2>Tasks</h2>
+          </div>
           <div class="task-search-bar">
             <span class="search-icon-wrap" id="icon-search-wrap"></span>
-            <input type="text" id="task-search-input" class="search-input" placeholder="Search tasks by ID or keyword..." />
+            <input type="search" id="task-search-input" class="search-input" placeholder="Search by ID or keyword" aria-label="Search tasks" />
           </div>
-          <div class="filter-tabs" id="task-filter-tabs">
-            <button class="filter-btn active" data-filter="all" id="btn-filter-all">All <span class="filter-count" id="count-all">0</span></button>
-            <button class="filter-btn" data-filter="active" id="btn-filter-active">Active <span class="filter-count" id="count-active">0</span></button>
-            <button class="filter-btn" data-filter="approvals" id="btn-filter-approvals">Approvals <span class="filter-count" id="count-approvals">0</span></button>
-            <button class="filter-btn" data-filter="completed" id="btn-filter-completed">Done <span class="filter-count" id="count-completed">0</span></button>
-            <button class="filter-btn" data-filter="failed" id="btn-filter-failed">Failed <span class="filter-count" id="count-failed">0</span></button>
+          <div class="filter-tabs segmented" id="task-filter-tabs" role="tablist" aria-label="Filter tasks">
+            <button class="filter-btn active" data-filter="all" id="btn-filter-all" role="tab">All <span class="filter-count" id="count-all">0</span></button>
+            <button class="filter-btn" data-filter="active" id="btn-filter-active" role="tab">Active <span class="filter-count" id="count-active">0</span></button>
+            <button class="filter-btn" data-filter="approvals" id="btn-filter-approvals" role="tab">Review <span class="filter-count" id="count-approvals">0</span></button>
+            <button class="filter-btn" data-filter="completed" id="btn-filter-completed" role="tab">Done <span class="filter-count" id="count-completed">0</span></button>
+            <button class="filter-btn" data-filter="failed" id="btn-filter-failed" role="tab">Failed <span class="filter-count" id="count-failed">0</span></button>
           </div>
         </div>
         <div class="task-list" id="task-list-container">
           <div class="empty-state">No delegated tasks match current filter.</div>
         </div>
-      </div>
+      </section>
     </aside>
 
-    <!-- Center Pane: Interactive ConPTY Terminal Workspace -->
-    <section class="pane terminal-pane">
-      <div class="pane-header">
-        <div class="terminal-tabs">
-          <button class="tab-btn active" data-term="claude" id="tab-claude" title="Switch to Claude Code interactive session">
-            <span class="tab-icon" id="icon-tab-claude"></span> Claude Code CLI
-            <span class="badge badge-sm badge-outline" id="tab-badge-claude" title="ConPTY Process Status">PTY: STOPPED</span>
-            <span class="badge badge-sm badge-outline" id="mcp-badge-claude" title="MCP Bridge Session Status">MCP: OFFLINE</span>
+    <div class="pane-resizer" id="resizer-sidebar" role="separator" aria-orientation="vertical" aria-label="Resize task sidebar" tabindex="0"></div>
+
+    <!-- Center: terminals -->
+    <section class="pane terminal-pane" aria-label="Terminals">
+      <div class="pane-header terminal-header">
+        <div class="terminal-tabs" id="terminal-tabs" role="tablist" aria-label="Terminals">
+          <button class="tab-btn active" data-term="claude" id="tab-claude" role="tab" title="Claude Code interactive session">
+            <span class="tab-icon" id="icon-tab-claude"></span>
+            <span class="tab-label">Claude Code</span>
+            <span class="status-dot-sm" id="tab-dot-claude" title="PTY: NOT_STARTED"></span>
+            <span class="badge badge-sm badge-outline mcp-mini" id="mcp-badge-claude" title="MCP bridge status">MCP</span>
+            <span class="badge badge-xs badge-primary queue-badge" id="queue-badge-claude" title="Tasks waiting in this terminal's queue" hidden>0</span>
           </button>
-          <button class="tab-btn" data-term="gemini" id="tab-gemini" title="Switch to Gemini CLI interactive session">
-            <span class="tab-icon" id="icon-tab-gemini"></span> Gemini CLI
-            <span class="badge badge-sm badge-outline" id="tab-badge-gemini" title="ConPTY Process Status">PTY: STOPPED</span>
-            <span class="badge badge-sm badge-outline" id="mcp-badge-gemini" title="MCP Bridge Session Status">MCP: OFFLINE</span>
+          <button class="tab-btn" data-term="gemini" id="tab-gemini" role="tab" title="Gemini CLI interactive session">
+            <span class="tab-icon" id="icon-tab-gemini"></span>
+            <span class="tab-label">Gemini CLI</span>
+            <span class="status-dot-sm" id="tab-dot-gemini" title="PTY: NOT_STARTED"></span>
+            <span class="badge badge-sm badge-outline mcp-mini" id="mcp-badge-gemini" title="MCP bridge status">MCP</span>
+            <span class="badge badge-xs badge-primary queue-badge" id="queue-badge-gemini" title="Tasks waiting in this terminal's queue" hidden>0</span>
           </button>
         </div>
-        <div class="terminal-controls">
-          <button class="btn btn-xs btn-primary" id="btn-term-start" title="Spawn terminal ConPTY process">Start</button>
-          <button class="btn btn-xs btn-secondary" id="btn-term-restart" title="Restart terminal process">Restart</button>
-          <button class="btn btn-xs btn-danger" id="btn-term-stop" title="Terminate terminal process tree">Terminate</button>
-          <button class="btn btn-xs btn-outline" id="btn-term-clear" title="Clear xterm visible display buffer (does not write to PTY stdin)">Clear Buffer</button>
+        <button class="icon-btn icon-btn-accent" id="btn-term-new" title="Open a new terminal: Claude, Gemini, Codex, PowerShell, cmd or a custom profile" aria-label="New terminal">+ New</button>
+        <div class="toolbar-divider" aria-hidden="true"></div>
+        <div class="terminal-controls" role="toolbar" aria-label="Terminal controls">
+          <button class="icon-btn" id="btn-term-start" title="Start terminal" aria-label="Start terminal">Start</button>
+          <button class="icon-btn" id="btn-term-restart" title="Restart terminal" aria-label="Restart terminal">Restart</button>
+          <button class="icon-btn icon-btn-danger" id="btn-term-stop" title="Terminate terminal process tree" aria-label="Terminate terminal">Terminate</button>
+          <button class="icon-btn" id="btn-term-clear" title="Clear the visible buffer (nothing is sent to the process)" aria-label="Clear buffer">Clear Buffer</button>
         </div>
       </div>
       <div class="terminal-meta-bar">
-        <span class="meta-item"><span class="meta-label">Mode:</span> ConPTY Interactive</span>
-        <span class="meta-item"><span class="meta-label">PID:</span> <span id="term-pid">-</span></span>
-        <span class="meta-item"><span class="meta-label">MCP:</span> <span id="term-mcp-status" class="meta-mcp">OFFLINE</span></span>
-        <span class="meta-item"><span class="meta-label">CWD:</span> <span id="term-cwd" class="meta-cwd">-</span></span>
-        <span class="meta-item"><span class="meta-label">Size:</span> <span id="term-size">80x24</span></span>
-        <span class="meta-item isolation-tag" id="tag-isolated" title="Keystrokes are sent directly to ConPTY stdin with zero agent injection">Isolated</span>
+        <span class="meta-item"><span class="meta-label">PID</span> <span id="term-pid">-</span></span>
+        <span class="meta-item"><span class="meta-label">MCP</span> <span id="term-mcp-status" class="meta-mcp">OFFLINE</span></span>
+        <span class="meta-item"><span class="meta-label">Size</span> <span id="term-size">80x24</span></span>
+        <span class="meta-item meta-grow"><span class="meta-label">CWD</span> <span id="term-cwd" class="meta-cwd">-</span></span>
+        <span class="meta-item" id="queue-info" title="Work queue for this terminal"><span class="meta-label">Queue</span> <span id="queue-info-text">-</span></span>
+        <label class="meta-item auto-run" id="auto-run-wrap" title="When on, OrcheDev types the next queued task into this terminal whenever it is idle, and delivers reports and questions from workers it delegated to.">
+          <input type="checkbox" class="switch" id="auto-run-toggle" role="switch" aria-label="Auto-run queue" />
+          <span>Auto-run</span>
+        </label>
+        <span class="meta-item isolation-tag" id="tag-isolated" title="Keystrokes go straight to the terminal process; nothing is injected">Isolated</span>
       </div>
       <div class="terminal-body" id="terminal-wrapper">
         <div id="term-container-claude" class="term-instance-container"></div>
@@ -142,14 +161,16 @@
       </div>
     </section>
 
-    <!-- Right Pane: Task Detail Inspector -->
-    <section class="pane task-detail-pane">
+    <div class="pane-resizer" id="resizer-inspector" role="separator" aria-orientation="vertical" aria-label="Resize task inspector" tabindex="0"></div>
+
+    <!-- Right: task inspector -->
+    <section class="pane task-detail-pane" id="inspector-pane" aria-label="Task inspector">
       <div class="pane-header">
         <div class="pane-title">
           <span class="pane-icon" id="icon-inspector-title"></span>
-          <span>Task Detail Inspector</span>
-          <span class="badge badge-sm badge-secondary">Real-Time</span>
+          <span>Inspector</span>
         </div>
+        <span class="badge badge-sm badge-secondary">Live</span>
       </div>
       <div class="task-detail-panel" id="task-detail-container">
         <div class="empty-state">Select a task on the left to inspect parameters, execution timeline, and output.</div>
@@ -157,95 +178,96 @@
     </section>
   </main>
 
-  <!-- Area C: Activity Feed Drawer -->
+  <!-- ─────────────────────────── Activity sheet ─────────────────────────── -->
   <footer class="activity-drawer" id="activity-drawer">
-    <div class="drawer-header" id="drawer-toggle">
+    <div class="drawer-header" id="drawer-toggle" role="button" tabindex="0" aria-controls="activity-feed" aria-label="Toggle activity feed">
       <div class="drawer-title">
         <span class="drawer-icon" id="icon-drawer-arrow"></span>
-        <span>Real-Time Activity Feed</span>
+        <span>Activity</span>
         <span class="badge badge-xs badge-info" id="activity-count">0</span>
       </div>
       <div class="drawer-actions" onclick="event.stopPropagation();">
-        <div class="activity-filters" id="activity-filters">
+        <div class="activity-filters segmented segmented-sm" id="activity-filters">
           <button class="filter-chip active" data-sev="ALL">All</button>
           <button class="filter-chip" data-sev="TASKS">Tasks</button>
           <button class="filter-chip" data-sev="TERMINALS">Terminals</button>
           <button class="filter-chip" data-sev="SECURITY">Security</button>
           <button class="filter-chip" data-sev="ERRORS">Errors</button>
         </div>
-        <button class="btn btn-xs btn-outline" id="btn-clear-activity">Clear Feed</button>
+        <button class="btn btn-xs btn-ghost" id="btn-clear-activity">Clear</button>
       </div>
     </div>
-    <div class="drawer-body" id="activity-feed"></div>
+    <div class="drawer-body" id="activity-feed" role="log" aria-live="polite"></div>
   </footer>
 
-  <!-- Modal: Human Delegation Approval -->
+  <!-- ─────────────────────────── Approval sheet ─────────────────────────── -->
   <div class="modal-backdrop" id="modal-approval" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="modal-approval-title">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-dialog-lg">
       <div class="modal-header">
         <div class="modal-title" id="modal-approval-title">
           <span class="modal-icon" id="icon-modal-warn"></span>
-          <span>Task Delegation Approval Required</span>
+          <span>Approve Delegation</span>
         </div>
         <div class="modal-carousel-nav" id="modal-carousel-nav" style="display:none;">
-          <button class="btn btn-xs btn-outline" id="btn-appr-prev" title="Previous pending task">&larr; Prev</button>
+          <button class="icon-btn" id="btn-appr-prev" title="Previous pending task" aria-label="Previous pending task">&larr;</button>
           <span class="carousel-counter" id="appr-carousel-counter">1 of 1</span>
-          <button class="btn btn-xs btn-outline" id="btn-appr-next" title="Next pending task">Next &rarr;</button>
+          <button class="icon-btn" id="btn-appr-next" title="Next pending task" aria-label="Next pending task">&rarr;</button>
         </div>
-        <button class="btn-close" id="btn-close-approval" title="Close (Esc)">&times;</button>
+        <button class="btn-close" id="btn-close-approval" title="Close (Esc)" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body">
+        <div class="approval-route">
+          <div class="route-node">
+            <span class="route-k">From</span>
+            <span class="route-v" id="appr-source-agent">Claude Code</span>
+          </div>
+          <span class="route-arrow" aria-hidden="true">&rarr;</span>
+          <div class="route-node">
+            <span class="route-k">To</span>
+            <span class="route-v highlight-green" id="appr-target-agent">Gemini CLI</span>
+          </div>
+        </div>
         <div class="approval-meta-grid">
           <div class="meta-field">
-            <span class="meta-k">Correlation ID:</span>
+            <span class="meta-k">Correlation ID</span>
             <span class="meta-v font-mono" id="appr-corr-id">-</span>
           </div>
           <div class="meta-field">
-            <span class="meta-k">Source Agent:</span>
-            <span class="meta-v highlight" id="appr-source-agent">Claude Code</span>
+            <span class="meta-k">Created</span>
+            <span class="meta-v" id="appr-created-time">-</span>
           </div>
-          <div class="meta-field">
-            <span class="meta-k">Target Agent:</span>
-            <span class="meta-v highlight-green" id="appr-target-agent">Gemini CLI</span>
-          </div>
-          <div class="meta-field">
-            <span class="meta-k">Working Directory:</span>
+          <div class="meta-field meta-field-wide">
+            <span class="meta-k">Working Directory</span>
             <span class="meta-v font-mono" id="appr-cwd">-</span>
           </div>
-          <div class="meta-field">
-            <span class="meta-k">Expected Files:</span>
+          <div class="meta-field meta-field-wide">
+            <span class="meta-k">Expected Files</span>
             <span class="meta-v" id="appr-expected-files">-</span>
-          </div>
-          <div class="meta-field">
-            <span class="meta-k">Created:</span>
-            <span class="meta-v" id="appr-created-time">-</span>
           </div>
         </div>
 
         <div class="approval-section">
-          <label class="section-label">Proposed Plan (Claude):</label>
+          <label class="section-label">Proposed Plan (<span id="appr-plan-source">Claude</span>)</label>
           <div class="plan-box" id="appr-plan-text">-</div>
         </div>
 
         <div class="approval-section">
           <div class="section-header-flex">
-            <label class="section-label" for="appr-instructions-input">Detailed Instructions for Gemini:</label>
+            <label class="section-label" for="appr-instructions-input">Instructions for <span id="appr-instructions-target">Gemini</span></label>
             <span class="badge badge-xs badge-info" id="badge-instructions-edited" style="display:none;">EDITED BY HUMAN</span>
           </div>
-          <textarea id="appr-instructions-input" class="textarea-input appr-textarea" rows="4"></textarea>
-          <div class="help-text">You can edit the instructions above before approving. Claude's original instructions remain recorded for audit.</div>
+          <textarea id="appr-instructions-input" class="textarea-input appr-textarea" rows="5"></textarea>
+          <div class="help-text">You can edit the instructions above before approving. The original instructions remain recorded for audit.</div>
         </div>
 
-        <div class="approval-section">
-          <div class="impact-box">
-            <span class="impact-icon" id="icon-impact-shield"></span>
-            <span id="appr-impact-text">Target: Gemini CLI interactive session. Approving makes this task claimable in Gemini's inbox. Native file and command permissions will still be enforced by Gemini CLI.</span>
-          </div>
+        <div class="impact-box">
+          <span class="impact-icon" id="icon-impact-shield"></span>
+          <span id="appr-impact-text">Target: Gemini CLI interactive session. Approving makes this task claimable in Gemini's inbox. Native file and command permissions will still be enforced by Gemini CLI.</span>
         </div>
       </div>
       <div class="modal-footer">
-        <span class="modal-hint">Press <kbd>Ctrl+Enter</kbd> to Approve &bull; <kbd>Esc</kbd> to Dismiss</span>
-        <button class="btn btn-sm btn-danger" id="btn-appr-reject">Reject Plan</button>
+        <span class="modal-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> approve &middot; <kbd>Esc</kbd> dismiss</span>
+        <button class="btn btn-sm btn-danger-soft" id="btn-appr-reject">Reject Plan</button>
         <button class="btn btn-sm btn-secondary" id="btn-appr-cancel">Cancel</button>
         <button class="btn btn-sm btn-success" id="btn-appr-approve">
           <span class="btn-icon" id="icon-appr-check"></span> Approve Plan
@@ -254,13 +276,12 @@
     </div>
   </div>
 
-  <!-- Custom Dialog Container (Confirm / Prompt / Alert) -->
+  <!-- Custom dialog container (confirm / prompt / alert / form) -->
   <div class="modal-backdrop" id="modal-custom-dialog" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="dialog-modal-title"></div>
 
-  <!-- Toast Notification Container -->
-  <div class="toast-container" id="toast-container"></div>
+  <!-- Toasts -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-  <!-- Scripts -->
   <script src="/vendor/xterm/xterm.js"></script>
   <script src="/vendor/xterm/addon-fit.js"></script>
   <script type="module" src="/js/app.js"></script>

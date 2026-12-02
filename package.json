@@ -26,7 +26,9 @@
     "test:workstream_h": "node tests/test_phase3_workstream_h_e2e.js",
     "test:audit": "node tests/acceptance/run_acceptance_audit.js",
     "test:utils": "node --test utils/date-utils.test.js",
-    "test:all": "node tests/run_all_tests.js && node tests/ui_integration_tests.js && node tests/test_tab_switch_regression.js && node tests/test_working_directory.js && node tests/test_single_character_echo.js && node tests/test_terminal_restart_cwd.js && node tests/mcp_bridge_lifecycle.js && node tests/acceptance/run_acceptance_audit.js && node --test utils/date-utils.test.js"
+    "test:pnp": "node tests/test_plug_and_play_terminals.js",
+    "test:queue": "node tests/test_work_queue.js",
+    "test:all": "node tests/run_all_tests.js && node tests/ui_integration_tests.js && node tests/test_tab_switch_regression.js && node tests/test_working_directory.js && node tests/test_single_character_echo.js && node tests/test_terminal_restart_cwd.js && node tests/test_mcp_bridge_lifecycle.js && node tests/test_plug_and_play_terminals.js && node tests/test_work_queue.js && node tests/acceptance/run_acceptance_audit.js && node --test utils/date-utils.test.js"
   },
   "dependencies": {
     "@homebridge/node-pty-prebuilt-multiarch": "^0.14.1",

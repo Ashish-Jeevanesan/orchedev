@@ -10,7 +10,7 @@ const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
 async function run() {
   console.log('--- Acceptance Suite 4: Lifecycle Edge Cases & Concurrency ---');
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, allowHeadless: true /* legacy live-model suite */ });
   const { port, sessionToken } = await server.start();
   const checks = [];
 

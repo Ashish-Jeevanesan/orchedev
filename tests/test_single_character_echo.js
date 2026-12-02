@@ -14,7 +14,9 @@ async function testEcho() {
   console.log(`[ECHO TEST] Server started on port ${port}`);
 
   // Connect exactly as browser does (subprotocol + auth message)
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/terminal?id=claude`, [`token.${sessionToken}`]);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/terminal?id=claude`, [`token.${sessionToken}`], {
+    headers: { Origin: `http://127.0.0.1:${port}` }
+  });
 
   let outputMessagesCount = 0;
   const receivedOutputs = [];

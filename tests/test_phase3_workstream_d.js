@@ -299,6 +299,7 @@ async function runWorkstreamDTests() {
           className: '',
           innerHTML: '',
           style: {},
+          dataset: {},
           remove: function () {
             const idx = fakeChildren.indexOf(el);
             if (idx !== -1) fakeChildren.splice(idx, 1);
