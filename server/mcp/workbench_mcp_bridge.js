@@ -29,7 +29,7 @@ const SESSION_ID = `mcp_${AGENT_ID}_${Date.now()}_${crypto.randomBytes(4).toStri
 // Primary sessions keep their historical roles (claude = delegator, gemini = worker).
 const VALID_ROLES = ['delegator', 'worker', 'both'];
 function defaultRoleFor(agentId) {
-  if (agentId === 'claude') return 'delegator';
+  if (agentId === 'claude') return 'both'; // delegates, and claims tasks assigned to it
   if (agentId === 'gemini') return 'worker';
   return 'both';
 }

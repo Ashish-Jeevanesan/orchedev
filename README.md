@@ -26,6 +26,37 @@ npm start
 
 `npm start` launches the server on `127.0.0.1` and opens the workbench in a standalone Chrome or Edge app window, or in your default browser if neither is found. The primary Claude Code and Gemini CLI terminals start when you open their tabs. On macOS you can also double-click `start-workbench.command`.
 
+## Desktop app (Windows and macOS)
+
+OrcheDev also ships as a standalone desktop app. It is a small Rust shell built with [Tauri 2](https://tauri.app) that uses the operating system's own webview (WebView2 on Windows, WKWebView on macOS) instead of bundling a browser. The workbench server runs inside the app on a bundled Node.js runtime, so nothing else needs to be installed except the agent CLIs you want to use.
+
+- **Install:** download `OrcheDev_x.y.z_x64-setup.exe` (Windows) or `OrcheDev_x.y.z_aarch64.dmg` (Apple Silicon Macs) from [Releases](https://github.com/Ashish-Jeevanesan/orchedev/releases/latest).
+- **Data:** the queue database, profiles and logs live in `~/OrcheDev` (`%USERPROFILE%\OrcheDev` on Windows). That folder is also the default project folder; use **Browse…** to work in another one. Set `ORCHEDEV_HOME` to use a different folder.
+- **Updates:** the app checks for a new release about 20 seconds after it starts and every 6 hours after that. It asks before installing. You can also use **Check for Updates…** in the tray (menu bar) icon. Updates are signed, and the app refuses an update whose signature doesn't match.
+- **Closing the window** stops the workbench and its terminals. Queued work is kept for the next start.
+
+The builds are not code-signed yet, so the first launch shows a warning:
+- **Windows:** in the SmartScreen prompt, choose **More info → Run anyway**.
+- **macOS:** run `xattr -cr /Applications/OrcheDev.app` once after copying the app from the DMG, then open it.
+
+### Publishing an update
+
+1. Add a `## [x.y.z]` section to `CHANGELOG.md`. It becomes the release notes and the text in the update dialog.
+2. Run `npm run release -- x.y.z` (or `patch`, `minor` or `major`) on a clean `main`. This bumps the version in `package.json` and `src-tauri/Cargo.toml`, commits, tags `vx.y.z` and pushes.
+3. GitHub Actions (`.github/workflows/release.yml`) builds the Windows and macOS installers, signs the update bundles, and publishes the release. Installed apps pick it up at their next check.
+
+The workflow needs the repository secret `TAURI_SIGNING_PRIVATE_KEY`, which holds the contents of the update-signing key (kept outside the repo, in `~/.tauri/orchedev-updater.key`). It also reads `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, which is empty for this key. If that key is lost, installed apps can no longer verify updates and have to be reinstalled by hand, so back it up.
+
+### Building locally
+
+```bash
+npm install
+npm run desktop:dev     # run the desktop app from source
+npm run desktop:build   # build an installer for this machine
+```
+
+You need Rust and, on Windows, the Visual Studio C++ Build Tools ([Tauri prerequisites](https://tauri.app/start/prerequisites/)). `desktop:prepare` stages the server, its production dependencies and the Node.js runtime into `src-tauri/`, and must run on the platform you are building for.
+
 ## How it works
 
 1. You ask an agent terminal (for example Claude Code) to do something. It splits off work with `delegate_task` (or `delegate_to_gemini`).
@@ -106,8 +137,8 @@ See `CHANGELOG.md` for what changed in each release and `BUGS.md` for known issu
 
 ## Requirements
 
-- Windows 10/11 (ConPTY) or macOS
-- Node.js 22.5 or later (uses the built-in `node:sqlite` module)
+- Windows 10/11 (ConPTY) or macOS 11+
+- From source: Node.js 22.5 or later (uses the built-in `node:sqlite` module). The desktop app bundles its own Node.js.
 - The agent CLIs you want to use, installed and signed in: Claude Code, Gemini CLI, OpenAI Codex CLI
 
 ### macOS Prerequisites

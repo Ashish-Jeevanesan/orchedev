@@ -405,7 +405,7 @@ async function run() {
     const pcTools = await primaryClaude.toolNames();
     const scTools = await secondClaude.toolNames();
     const pgTools = await primaryGemini.toolNames();
-    assert(pcTools.includes('delegate_task') && pcTools.includes('delegate_to_gemini') && !pcTools.includes('get_inbox'), 'Primary Claude: delegator tools (incl. generic delegate_task)');
+    assert(pcTools.includes('delegate_task') && pcTools.includes('delegate_to_gemini') && pcTools.includes('claim_task'), 'Primary Claude: delegator tools plus claim_task for tasks assigned to it');
     assert(scTools.includes('delegate_task') && scTools.includes('get_inbox') && scTools.includes('claim_task'), 'claude-2: both delegator and worker tools');
     assert(pgTools.includes('get_inbox') && !pgTools.includes('delegate_task'), 'Primary Gemini keeps worker-only tools');
 

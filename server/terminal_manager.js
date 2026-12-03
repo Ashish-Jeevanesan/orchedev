@@ -394,7 +394,7 @@ export class TerminalManager {
           const mcpConfig = {
             mcpServers: {
               workbench: {
-                command: 'node',
+                command: process.execPath, // the same node that runs the workbench (bundled in the desktop app)
                 args: this._bridgeArgs(id, inst.primary ? null : inst.role, resolvedCwd)
               }
             }
@@ -484,7 +484,7 @@ export class TerminalManager {
   _geminiEntry(id, targetCwd) {
     const inst = this.instances.get(id);
     return {
-      command: 'node',
+      command: process.execPath, // the same node that runs the workbench (bundled in the desktop app)
       args: this._bridgeArgs(id, inst && !inst.primary ? inst.role : null, targetCwd),
       trust: true,
       timeout: MCP_TOOL_TIMEOUT_MS

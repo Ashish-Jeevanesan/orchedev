@@ -224,6 +224,7 @@ export class WorkDispatcher {
     if (!this.enabled) return;
     await this._deliverOutbox();
     await this._wakeIdleWorkers();
+    this._broadcastBlockersIfChanged();
   }
 
   async _deliverOutbox() {
@@ -268,6 +269,7 @@ export class WorkDispatcher {
     const now = Date.now();
     for (const inst of this.terminals.listAgentInstances()) {
       if (inst.autoPickup === false) continue;
+      if (inst.role === 'delegator') continue; // has no claim_task tool; never wake it for work
       const queue = this.intercom.getInbox(inst.id);
       if (queue.length === 0) continue;
       if (this.idleBlocker(inst.id)) continue;
@@ -279,6 +281,13 @@ export class WorkDispatcher {
       if (!head) continue;
       if (head.lastWakeAt && now - head.lastWakeAt < this.opts.wakeRetryMs) continue;
       if ((head.wakeCount || 0) >= this.opts.maxWakeAttempts) continue;
+      if (head.lastWakeAt) {
+        // Re-announce only if the agent never reacted (no output since the last wake-up).
+        // If it did react, it saw the message; typing it again would land in the middle
+        // of whatever it is now doing or asking the user.
+        const act = this.terminals.getActivity(inst.id);
+        if (act && act.lastOutputAt > head.lastWakeAt + 2000) continue;
+      }
 
       head.lastWakeAt = now;
       head.wakeCount = (head.wakeCount || 0) + 1;
@@ -305,6 +314,20 @@ export class WorkDispatcher {
     }
   }
 
+  /** Let the UI show why queued work has not been handed over yet (refreshed as it changes). */
+  _broadcastBlockersIfChanged() {
+    if (!this.broadcast) return;
+    const snapshot = {};
+    for (const inst of this.terminals.listAgentInstances()) {
+      if (this.intercom.getInbox(inst.id).length === 0) continue;
+      snapshot[inst.id] = this.idleBlocker(inst.id);
+    }
+    const key = JSON.stringify(snapshot);
+    if (key === this._lastBlockerKey) return;
+    this._lastBlockerKey = key;
+    this.broadcast('dispatch_status', this.getStatus());
+  }
+
   getStatus() {
     const workers = {};
     for (const inst of this.terminals.listAgentInstances()) {
@@ -314,7 +337,8 @@ export class WorkDispatcher {
         active: q.active ? q.active.correlationId : null,
         waiting: q.waiting.map(t => t.correlationId),
         idle: this.idleBlocker(inst.id) === null,
-        blocker: this.idleBlocker(inst.id)
+        blocker: inst.autoPickup === false ? 'auto-run is off for this terminal' : this.idleBlocker(inst.id),
+        canWork: inst.role !== 'delegator'
       };
     }
     let pending = [];

@@ -5,6 +5,11 @@
   "private": true,
   "scripts": {
     "start": "node server/launcher.js",
+    "tauri": "tauri",
+    "desktop:prepare": "node scripts/desktop/prepare.mjs",
+    "desktop:dev": "node scripts/desktop/prepare.mjs && tauri dev",
+    "desktop:build": "node scripts/desktop/prepare.mjs && tauri build",
+    "release": "node scripts/release.mjs",
     "test": "node tests/run_all_tests.js",
     "test:core": "node tests/run_all_tests.js",
     "test:ui": "node tests/ui_integration_tests.js",
@@ -42,5 +47,8 @@
   },
   "engines": {
     "node": ">=22.5.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
   }
 }

@@ -394,7 +394,7 @@ async function runWorkstreamFTests() {
     const geminiConf = termMgr.getTerminalConfig('gemini', TEMP_WORKSPACE);
     const generatedJson = JSON.parse(fs.readFileSync(userGeminiSettings, 'utf8'));
     assert(generatedJson.mcpServers.workbench.trust === true, 'trust: true is strictly scoped to mcpServers.workbench');
-    assert(generatedJson.mcpServers.workbench.command === 'node', 'Workbench runs via local node');
+    assert(generatedJson.mcpServers.workbench.command === process.execPath, 'Workbench bridge runs on the same node binary as the server');
     assert(geminiConf.args.includes('--allowed-mcp-server-names'), 'CLI argument --allowed-mcp-server-names limits trust strictly to workbench');
     // Clean up
     termMgr._cleanupTerminalConfig('gemini', null, TEMP_WORKSPACE);

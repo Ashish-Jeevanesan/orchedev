@@ -1,0 +1,6 @@
+# Build output
+/target/
+/gen/schemas/
+# Staged by scripts/desktop/prepare.mjs (never committed)
+/resources/app/
+/binaries/node-*

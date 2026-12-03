@@ -838,7 +838,7 @@ export class TaskViewController {
       ${task.state === 'QUEUED_FOR_CLAIM' ? `
         <div class="callout callout-info">
           <span class="impact-icon">${getIcon('hourglass', 15)}</span>
-          <span>Approved. Waiting for <strong>${this._escapeHtml(this._agentLabel(task.toAgent) || 'the worker')}</strong> to claim it &mdash; in that terminal, ask the agent to check its workbench inbox (e.g. <code>claim</code>).</span>
+          <span>${this._queuedHint(task)}</span>
         </div>
       ` : ''}
 
@@ -1028,12 +1028,38 @@ export class TaskViewController {
     for (const w of Object.values((status && status.workers) || {})) {
       (w.waiting || []).forEach((id, idx) => { positions[id] = idx + 1; });
     }
-    const changed = JSON.stringify(positions) !== JSON.stringify(this.queuePositions || {});
+    const workers = (status && status.workers) || {};
+    const changed = JSON.stringify(positions) !== JSON.stringify(this.queuePositions || {})
+      || JSON.stringify(workers) !== JSON.stringify(this.queueWorkers || {});
     this.queuePositions = positions;
+    this.queueWorkers = workers;
     if (changed && typeof document !== 'undefined' && this.listContainer) {
       this.renderList();
       if (this.selectedTaskId && !this._isEditingDetail()) this.renderDetail();
     }
+  }
+
+  /** Explains why a queued task has not been handed to its worker yet. */
+  _queuedHint(task) {
+    const who = `<strong>${this._escapeHtml(this._agentLabel(task.toAgent) || 'the worker')}</strong>`;
+    const w = (this.queueWorkers || {})[task.toAgent];
+    const pos = (this.queuePositions || {})[task.correlationId];
+    if (task.lastWakeAt) {
+      return `Handed to ${who} at ${new Date(task.lastWakeAt).toLocaleTimeString()}. Waiting for it to claim the task.`;
+    }
+    if (!w) {
+      return `Queued for ${who}. Open its terminal; OrcheDev hands the task over when it is running and idle.`;
+    }
+    if (pos && pos > 1) {
+      return `Queued #${pos} for ${who}. It gets this task after the ${pos - 1} ahead of it.`;
+    }
+    if (w.active) {
+      return `Queued for ${who}, which is busy with ${this._escapeHtml(w.active)}. It is next.`;
+    }
+    if (w.blocker) {
+      return `Queued for ${who}. Not handed over yet: ${this._escapeHtml(w.blocker)}. OrcheDev retries automatically.`;
+    }
+    return `Queued for ${who}. Handing it over now…`;
   }
 
   _isEditingDetail() {

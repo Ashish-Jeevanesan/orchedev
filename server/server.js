@@ -1346,6 +1346,9 @@ export class WorkbenchServer {
         if (!isKnownAgent) {
           return this._json(res, 400, { error: `Unknown target agent '${data.toAgent}'. Use discover_peers to see agent IDs.`, code: 'ERR_UNKNOWN_TARGET_AGENT' });
         }
+        if (targetInst && targetInst.role === 'delegator') {
+          return this._json(res, 400, { error: `'${target}' only delegates work and cannot take tasks. Send it to a worker terminal instead.`, code: 'ERR_TARGET_CANNOT_WORK' });
+        }
         data.toAgent = target;
         const task = this.intercomService.createDelegation({ ...data, deliverInline: data.inline === true });
 
@@ -1746,11 +1749,20 @@ export class WorkbenchServer {
       this.store.close();
     }
 
-    if (this.wssTerminals) this.wssTerminals.close();
-    if (this.wssEvents) this.wssEvents.close();
+    // Drop live terminal/event sockets and keep-alive HTTP connections; otherwise
+    // server.close() waits for the browser/webview to hang up, which it never does.
+    for (const wss of [this.wssTerminals, this.wssEvents]) {
+      if (!wss) continue;
+      for (const client of wss.clients) {
+        try { client.terminate(); } catch (e) {}
+      }
+      wss.close();
+    }
 
     if (this.server) {
-      await new Promise(r => this.server.close(r));
+      const closed = new Promise(r => this.server.close(r));
+      if (typeof this.server.closeAllConnections === 'function') this.server.closeAllConnections();
+      await Promise.race([closed, new Promise(r => setTimeout(r, 3000))]);
     }
     console.log('[WorkbenchServer] Shutdown complete.');
   }

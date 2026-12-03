@@ -2,6 +2,20 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - Unreleased
+
+### Added
+- **Desktop app for Windows and macOS.** A Tauri 2 (Rust) shell uses the system webview and runs the workbench server on a bundled Node.js runtime. It adds a tray (menu bar) menu, starts a single instance, shows a splash screen while the server starts, and keeps data in `~/OrcheDev`.
+- **Signed auto-updates from GitHub Releases.** The app checks at start, every 6 hours, and on demand. It asks before installing and restarts into the new version.
+- Release pipeline: `npm run release -- x.y.z` tags a version. GitHub Actions then builds the Windows (NSIS) and macOS (Apple Silicon DMG) installers and publishes the release with update metadata.
+
+### Fixed
+- Shutting down from the UI left the server process running, because open browser connections kept the HTTP server from closing.
+- MCP bridges now start with the same Node.js binary as the server instead of whatever `node` is on `PATH`.
+- Tasks assigned to Claude Code from the composer could never be picked up: the primary Claude terminal had no `claim_task` tool, but OrcheDev still typed the hand-over into it and re-announced it later, interrupting the conversation. The primary Claude terminal now both delegates and takes work. A terminal that can only delegate is no longer offered work, and delegating to one is refused.
+- A hand-over is typed again only if the agent never reacted to the first one.
+- The task inspector now says why a queued task hasn't been handed over yet (terminal busy, you were typing, a prompt is open, auto-run off, …) and when it was handed over.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

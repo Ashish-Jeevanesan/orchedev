@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The bundled splash page only. The workbench UI is served by the local server and gets no Tauri IPC access.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

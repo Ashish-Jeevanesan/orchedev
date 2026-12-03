@@ -35,3 +35,10 @@ Thumbs.db
 # Device-specific launchers (kept local only, not pushed to GitHub)
 start-workbench.vbs
 start-workbench-office.vbs
+
+# Desktop app (Tauri) build output and signing keys
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/resources/app/
+src-tauri/binaries/node-*
+*.key

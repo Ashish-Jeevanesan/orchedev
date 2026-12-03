@@ -21,7 +21,8 @@ export const AGENT_INTEGRATIONS = Object.freeze(['claude', 'gemini', 'codex', 'e
 
 /** Primary sessions that always exist (backward compatible IDs). */
 export const PRIMARY_TERMINALS = Object.freeze({
-  claude: { profileId: 'claude', label: 'Claude Code CLI', role: 'delegator' },
+  // Claude plans and delegates, and can also take tasks you assign it from the composer
+  claude: { profileId: 'claude', label: 'Claude Code CLI', role: 'both' },
   gemini: { profileId: 'gemini', label: 'Gemini CLI', role: 'worker' }
 });
 

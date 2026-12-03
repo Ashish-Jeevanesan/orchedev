@@ -172,7 +172,7 @@ async function runTests() {
     assert(claudeToolNames.includes('discover_peers'), 'Claude has discover_peers tool');
     assert(claudeToolNames.includes('delegate_to_gemini'), 'Claude has delegate_to_gemini tool');
     assert(claudeToolNames.includes('get_delegation_status'), 'Claude has get_delegation_status tool');
-    assert(!claudeToolNames.includes('claim_task'), 'Claude does NOT have worker claim_task tool');
+    assert(claudeToolNames.includes('claim_task'), 'Claude can also claim tasks assigned to it (role both)');
 
     const geminiToolsRes = await geminiClient.sendRequest('tools/list');
     const geminiToolNames = geminiToolsRes.tools.map(t => t.name);

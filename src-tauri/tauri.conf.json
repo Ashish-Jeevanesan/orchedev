@@ -1,0 +1,72 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OrcheDev",
+  "version": "../package.json",
+  "identifier": "com.ashishjeevanesan.orchedev",
+  "build": {
+    "frontendDist": "splash"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "OrcheDev",
+        "url": "index.html",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 620,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis",
+      "app",
+      "dmg"
+    ],
+    "createUpdaterArtifacts": true,
+    "publisher": "Ashish Jeevanesan",
+    "category": "DeveloperTool",
+    "shortDescription": "Orchestrate AI coding agents with control",
+    "longDescription": "OrcheDev is a local-first, human-supervised orchestration workbench for AI coding agent terminals.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/node"
+    ],
+    "resources": {
+      "resources/app/": "app/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/Ashish-Jeevanesan/orchedev/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU0NjIyMTU3N0FDMTk5MzcKUldRM21jRjZWeUZpVk1rNlhSNTBWekZ2OHB1NVAxMXZ6WUdLcUVVL04yeEtOejhQUTlNZmRnV2MK",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

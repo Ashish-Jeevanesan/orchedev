@@ -1,0 +1,302 @@
+//! Starts, watches and stops the bundled Node.js workbench server.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+use crate::AppState;
+
+const READY_PREFIX: &str = "ORCHEDEV_READY ";
+const READY_TIMEOUT: Duration = Duration::from_secs(45);
+const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub struct ServerHandle {
+    child: Arc<Mutex<Child>>,
+    port: Option<u16>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Ready {
+    port: u16,
+    token: String,
+}
+
+/// Where OrcheDev keeps its state (queue database, profiles, logs) and the default
+/// project folder. `ORCHEDEV_HOME` overrides it.
+pub fn data_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(p) = std::env::var("ORCHEDEV_HOME") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let home = app
+        .path()
+        .home_dir()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    home.join("OrcheDev")
+}
+
+fn node_binary() -> PathBuf {
+    // Tauri places `externalBin` sidecars next to the main executable.
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    if cfg!(windows) {
+        dir.join("node.exe")
+    } else {
+        dir.join("node")
+    }
+}
+
+fn app_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Ok(p) = std::env::var("ORCHEDEV_APP_DIR") {
+        // Development override: run the server straight from a source checkout.
+        return Ok(PathBuf::from(p));
+    }
+    let res = app
+        .path()
+        .resource_dir()
+        .map_err(|e| format!("resource folder not found: {e}"))?;
+    Ok(res.join("app"))
+}
+
+/// GUI apps on macOS start with a minimal PATH; borrow the login shell's so the agent
+/// CLIs (claude, gemini, codex) installed via Homebrew or npm are found.
+fn login_shell_path() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let out = Command::new(shell)
+        .args(["-ilc", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn open_log(data: &Path) -> Option<File> {
+    let dir = data.join("logs");
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("desktop.log");
+    // Keep the log from growing without bound.
+    if fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+        let _ = fs::rename(&path, dir.join("desktop.log.1"));
+    }
+    OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+fn fail(app: &AppHandle, message: String) {
+    let log = data_dir(app).join("logs").join("desktop.log");
+    let app2 = app.clone();
+    app.dialog()
+        .message(format!("{message}\n\nDetails are in {}", log.display()))
+        .title("OrcheDev could not start")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| app2.exit(1));
+}
+
+pub fn start(app: AppHandle) {
+    std::thread::spawn(move || {
+        if let Err(e) = start_inner(&app) {
+            fail(&app, e);
+        }
+    });
+}
+
+fn start_inner(app: &AppHandle) -> Result<(), String> {
+    let data = data_dir(app);
+    fs::create_dir_all(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
+    let app_dir = app_dir(app)?;
+    let launcher = app_dir.join("server").join("launcher.js");
+    if !launcher.exists() {
+        return Err(format!("server files missing: {}", launcher.display()));
+    }
+    let node = match std::env::var("ORCHEDEV_NODE") {
+        Ok(p) if !p.is_empty() => PathBuf::from(p),
+        _ => node_binary(),
+    };
+
+    let mut cmd = Command::new(&node);
+    cmd.arg(&launcher)
+        .current_dir(&data)
+        .env("HEADLESS", "1")
+        .env("ORCHEDEV_DESKTOP", "1")
+        .env("WORKBENCH_CWD", &data)
+        .env("ORCHEDEV_VERSION", app.package_info().version.to_string())
+        .stdin(Stdio::piped()) // closed when we exit -> the server shuts itself down
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = login_shell_path() {
+        cmd.env("PATH", path);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot start the workbench server ({}): {e}", node.display()))?;
+    let stdout = child.stdout.take().ok_or("no server stdout")?;
+    let stderr = child.stderr.take().ok_or("no server stderr")?;
+    let child = Arc::new(Mutex::new(child));
+
+    {
+        let state = app.state::<AppState>();
+        *state.server.lock().unwrap() = Some(ServerHandle {
+            child: child.clone(),
+            port: None,
+            token: None,
+        });
+    }
+
+    let log = Arc::new(Mutex::new(open_log(&data)));
+    pipe_to_log(stderr, log.clone(), "[server:err] ");
+
+    // Read stdout until the ready line, then keep logging the rest.
+    let (tx, rx) = std::sync::mpsc::channel::<Ready>();
+    {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(json) = line.strip_prefix(READY_PREFIX) {
+                    if let Ok(r) = serde_json::from_str::<Ready>(json) {
+                        let _ = tx.send(r);
+                        continue; // never write the session token to the log
+                    }
+                }
+                write_log(&log, "[server] ", &line);
+            }
+        });
+    }
+
+    let ready = rx
+        .recv_timeout(READY_TIMEOUT)
+        .map_err(|_| "the workbench server did not report ready in time".to_string())?;
+
+    {
+        let state = app.state::<AppState>();
+        let mut guard = state.server.lock().unwrap();
+        if let Some(h) = guard.as_mut() {
+            h.port = Some(ready.port);
+            h.token = Some(ready.token.clone());
+        }
+    }
+
+    let url = format!("http://127.0.0.1:{}/#token={}", ready.port, ready.token);
+    let url = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("main window missing")?;
+    window.navigate(url).map_err(|e| e.to_string())?;
+
+    watch_exit(app.clone(), child);
+    Ok(())
+}
+
+fn write_log(log: &Arc<Mutex<Option<File>>>, prefix: &str, line: &str) {
+    if let Some(f) = log.lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{prefix}{line}");
+    }
+}
+
+fn pipe_to_log<R: Read + Send + 'static>(src: R, log: Arc<Mutex<Option<File>>>, prefix: &'static str) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(src).lines().map_while(Result::ok) {
+            write_log(&log, prefix, &line);
+        }
+    });
+}
+
+/// If the server exits on its own (Shutdown button in the UI, or a crash), close the app.
+fn watch_exit(app: AppHandle, child: Arc<Mutex<Child>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let status = child.lock().unwrap().try_wait();
+        match status {
+            Ok(Some(code)) => {
+                let state = app.state::<AppState>();
+                {
+                    let mut quitting = state.quitting.lock().unwrap();
+                    if *quitting {
+                        return;
+                    }
+                    *quitting = true;
+                }
+                if code.success() {
+                    // Shutdown requested from inside the workbench.
+                    app.exit(0);
+                } else {
+                    fail(&app, format!("The workbench server stopped unexpectedly ({code})."));
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => return,
+        }
+    });
+}
+
+/// Ask the server to shut down (it terminates its terminals), then make sure it is gone.
+pub fn stop_blocking(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let handle = state.server.lock().unwrap().take();
+    let Some(h) = handle else { return };
+
+    if let (Some(port), Some(token)) = (h.port, h.token.as_deref()) {
+        let _ = post_shutdown(port, token);
+    }
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = h.child.lock().unwrap().try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let mut child = h.child.lock().unwrap();
+    kill_tree(&mut child);
+}
+
+fn post_shutdown(port: u16, token: &str) -> std::io::Result<()> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let origin = format!("http://127.0.0.1:{port}");
+    let req = format!(
+        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nX-Session-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    stream.write_all(req.as_bytes())?;
+    let mut buf = [0u8; 256];
+    let _ = stream.read(&mut buf);
+    Ok(())
+}
+
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}

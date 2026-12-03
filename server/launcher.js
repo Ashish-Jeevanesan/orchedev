@@ -50,6 +50,8 @@ function findBrowserBinary() {
 }
 
 const DB_PATH = process.env.WORKBENCH_DB_PATH || path.join(CWD, 'data', 'orchedev.db');
+// Set by the desktop shell (src-tauri): it owns the window and reads the ready line from stdout.
+const DESKTOP = process.env.ORCHEDEV_DESKTOP === '1';
 
 async function main() {
   console.log('===============================================================');
@@ -64,6 +66,11 @@ async function main() {
   });
 
   const { port, sessionToken } = await server.start();
+
+  if (DESKTOP) {
+    await runDesktopMode(server, port, sessionToken);
+    return;
+  }
 
   // Save session details securely
   const sessionInfo = {
@@ -130,6 +137,37 @@ async function main() {
       try { fs.unlinkSync(SESSION_FILE); } catch (e) {}
     }
   });
+}
+
+/**
+ * Desktop app mode: hand the port and token to the shell over stdout, exit once the
+ * server has shut down (Shutdown button or the shell's /api/shutdown), and shut down
+ * by ourselves if the shell goes away (its end of our stdin closes).
+ */
+async function runDesktopMode(server, port, sessionToken) {
+  console.log(`[Launcher] Desktop mode. Workbench on 127.0.0.1:${port}, work queue: ${DB_PATH}`);
+
+  let exiting = false;
+  const originalShutdown = server.shutdown.bind(server);
+  server.shutdown = async (...args) => {
+    if (exiting) return;
+    exiting = true;
+    try {
+      await originalShutdown(...args);
+    } catch (err) {
+      console.error('[Launcher] Shutdown error:', err.message);
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => server.shutdown());
+  process.on('SIGTERM', () => server.shutdown());
+  process.stdin.on('end', () => server.shutdown());
+  process.stdin.on('error', () => server.shutdown());
+  process.stdin.resume();
+
+  // Must stay the last line written before the shell navigates; it is not logged by the shell.
+  process.stdout.write(`ORCHEDEV_READY ${JSON.stringify({ port, token: sessionToken })}\n`);
 }
 
 main().catch((err) => {
