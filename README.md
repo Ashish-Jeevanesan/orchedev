@@ -171,6 +171,10 @@ xcode-select --install
 ```
 This is required because the terminal PTY dependency (`@homebridge/node-pty-prebuilt-multiarch`) compiles native bindings from source on Darwin if prebuilt binaries are unavailable for the specific architecture.
 
+## Website
+
+The source of [orchedev.com](https://orchedev.com) lives in [`website/`](website/): plain HTML, CSS and JavaScript with no build step, in the same design language as the app. Netlify deploys it from this repo using [`netlify.toml`](netlify.toml) whenever `website/` changes on `main`. The download buttons always point to the latest GitHub release.
+
 ## Documentation
 
 Project architecture, implementation reports, testing notes, and development documentation are maintained in the `research/` directory.

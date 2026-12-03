@@ -904,7 +904,7 @@ export class TaskViewController {
         <dl class="kv-grid">
           <dt>Duration</dt><dd>${elapsed}</dd>
           <dt>Folder</dt><dd class="mono">${this._escape(task.cwd || '-')}</dd>
-          <dt>Storage</dt><dd>Durable (.workbench_tasks)</dd>
+          <dt>Storage</dt><dd>Durable (work queue database)</dd>
         </dl>
       </div>
 

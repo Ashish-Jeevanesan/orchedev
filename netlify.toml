@@ -1,0 +1,31 @@
+# Netlify builds orchedev.com from the website/ folder of this repo.
+# No build step: the site is plain HTML, CSS and JS.
+[build]
+  base = "website"
+  publish = "."
+  command = ""
+  # Skip deploys when nothing under website/ (or this file) changed
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ../netlify.toml"
+
+[[redirects]]
+  from = "/download"
+  to = "https://github.com/Ashish-Jeevanesan/orchedev/releases/latest"
+  status = 302
+
+[[redirects]]
+  from = "/github"
+  to = "https://github.com/Ashish-Jeevanesan/orchedev"
+  status = 302
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'self'; script-src 'self' 'sha256-Du+OJKJSbdUgz5nrHeWWINvez6XKDDU/tyj/5c2uvwo='; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.github.com; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=604800"
