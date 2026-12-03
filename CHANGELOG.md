@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-03
 
 ### Added
 - **Desktop app for Windows and macOS.** A Tauri 2 (Rust) shell uses the system webview and runs the workbench server on a bundled Node.js runtime. It adds a tray (menu bar) menu, starts a single instance, shows a splash screen while the server starts, and keeps data in `~/OrcheDev`.
