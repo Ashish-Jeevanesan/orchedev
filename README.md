@@ -15,6 +15,7 @@ AI coding agents are powerful, but coordinating several of them safely is hard. 
 - **Visible execution:** work happens in real interactive CLI sessions that you can watch and type into.
 - **Any terminal:** Claude Code, Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or your own command, as many as you need.
 - **Durable work queue:** tasks one agent sends to another are stored on disk and survive restarts.
+- **Saved workspaces:** save a project folder with its open terminals, then reopen it later to get the same terminals and its task history back.
 - **Human control:** approve delegations, pause auto-run per terminal, answer native CLI permission prompts yourself.
 - **Independent review:** the delegating agent gets a report and can inspect the worker's changes.
 - **Local-first:** the server binds to loopback only, uses a per-session token, and keeps all data on your machine.
@@ -93,6 +94,17 @@ Next to the primary Claude Code and Gemini CLI sessions, the **+ New** button op
   - Gemini: estimated % of today's requests, against the daily limit set in **Settings**
 
   A tab's tooltip also shows how full its context window is.
+
+## Workspaces
+
+OrcheDev starts blank: no terminals run until you open a workspace.
+
+- **Create:** choose **New Workspace**, name it and pick its folder. It opens straight away.
+- **Save:** a workspace remembers its folder and the terminals that are open, with each one's name and folder. It saves itself as you open, close or rename terminals. Use **Save** or **Save As…** in the header to save it yourself.
+- **Open:** pick a workspace from the start screen, or use **Switch** in the header. OrcheDev moves to its folder, starts its terminals in their saved folders, and lists every task done in that workspace. If a saved folder or terminal type no longer exists, you get a warning and the rest still opens.
+- **Close:** stops the terminals and returns to the start screen. Tasks queued for a terminal stay queued until it comes back.
+
+Each task records the workspace that was open when it was created. Deleting a workspace keeps its tasks.
 
 ## Work queue
 
