@@ -62,7 +62,8 @@ async function main() {
     cwd: CWD,
     port: process.env.PORT ? Number(process.env.PORT) : 0,
     // Durable local work queue: created on first start, resumed on later starts
-    dbPath: DB_PATH
+    dbPath: DB_PATH,
+    blankStart: true
   });
 
   const { port, sessionToken } = await server.start();

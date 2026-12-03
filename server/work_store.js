@@ -23,7 +23,7 @@ process.emitWarning = function (warning, ...args) {
 const { DatabaseSync } = await import('node:sqlite');
 process.emitWarning = originalEmitWarning;
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (
@@ -39,9 +39,20 @@ const SCHEMA = `
     created_at     INTEGER,
     queued_at      INTEGER,
     updated_at     INTEGER,
+    workspace_id   TEXT,
     data           TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks (to_agent, state, queue_seq);
+  CREATE TABLE IF NOT EXISTS workspaces (
+    id             TEXT PRIMARY KEY,
+    name           TEXT UNIQUE NOT NULL,
+    root_dir       TEXT NOT NULL,
+    terminals      TEXT,
+    created_at     INTEGER,
+    updated_at     INTEGER,
+    last_opened_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_workspaces_name ON workspaces (name);
   CREATE TABLE IF NOT EXISTS task_events (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     correlation_id TEXT,
@@ -103,6 +114,26 @@ export class WorkStore {
         db.exec('PRAGMA synchronous = NORMAL;');
         db.exec('PRAGMA busy_timeout = 3000;');
         db.exec(SCHEMA);
+
+        // Idempotent migrations for existing databases
+        const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map(c => c.name);
+        if (!taskCols.includes('workspace_id')) {
+          db.exec('ALTER TABLE tasks ADD COLUMN workspace_id TEXT;');
+        }
+        db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks (workspace_id);');
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS workspaces (
+            id             TEXT PRIMARY KEY,
+            name           TEXT UNIQUE NOT NULL,
+            root_dir       TEXT NOT NULL,
+            terminals      TEXT,
+            created_at     INTEGER,
+            updated_at     INTEGER,
+            last_opened_at INTEGER
+          );
+          CREATE INDEX IF NOT EXISTS idx_workspaces_name ON workspaces (name);
+        `);
+
         // Integrity probe so a damaged file is detected at boot, not mid-task
         db.prepare('SELECT COUNT(*) AS n FROM tasks').get();
         return db;
@@ -115,7 +146,10 @@ export class WorkStore {
 
     try {
       const db = openAndInit();
-      db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
+      db.prepare(`
+        INSERT INTO meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run('schema_version', String(SCHEMA_VERSION));
       db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('created_at', String(Date.now()));
       logger.info(
         'STORE:OPENED',
@@ -148,15 +182,47 @@ export class WorkStore {
     const db = this.db;
     this.stmts = {
       upsertTask: db.prepare(`
-        INSERT INTO tasks (correlation_id, queue_seq, from_agent, to_agent, state, created_at, queued_at, updated_at, data)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tasks (correlation_id, queue_seq, from_agent, to_agent, state, created_at, queued_at, updated_at, workspace_id, data)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(correlation_id) DO UPDATE SET
           queue_seq = excluded.queue_seq, from_agent = excluded.from_agent, to_agent = excluded.to_agent,
           state = excluded.state, created_at = excluded.created_at, queued_at = excluded.queued_at,
-          updated_at = excluded.updated_at, data = excluded.data
+          updated_at = excluded.updated_at, workspace_id = excluded.workspace_id, data = excluded.data
       `),
-      loadTasks: db.prepare('SELECT data FROM tasks ORDER BY COALESCE(queue_seq, 0), created_at'),
+      loadTasks: db.prepare('SELECT workspace_id, data FROM tasks ORDER BY COALESCE(queue_seq, 0), created_at'),
       countTasks: db.prepare('SELECT COUNT(*) AS n FROM tasks'),
+      tasksForWorkspace: db.prepare(`
+        SELECT workspace_id, data FROM tasks
+        WHERE workspace_id = ?
+        ORDER BY created_at DESC
+      `),
+      countTasksForWorkspace: db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE workspace_id = ?'),
+      listWorkspaces: db.prepare(`
+        SELECT id, name, root_dir AS rootDir, terminals, created_at AS createdAt, updated_at AS updatedAt, last_opened_at AS lastOpenedAt
+        FROM workspaces
+        ORDER BY name COLLATE NOCASE ASC
+      `),
+      getWorkspace: db.prepare(`
+        SELECT id, name, root_dir AS rootDir, terminals, created_at AS createdAt, updated_at AS updatedAt, last_opened_at AS lastOpenedAt
+        FROM workspaces
+        WHERE id = ?
+      `),
+      getWorkspaceByName: db.prepare(`
+        SELECT id, name, root_dir AS rootDir, terminals, created_at AS createdAt, updated_at AS updatedAt, last_opened_at AS lastOpenedAt
+        FROM workspaces
+        WHERE LOWER(name) = LOWER(?)
+      `),
+      upsertWorkspace: db.prepare(`
+        INSERT INTO workspaces (id, name, root_dir, terminals, created_at, updated_at, last_opened_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          root_dir = excluded.root_dir,
+          terminals = excluded.terminals,
+          updated_at = excluded.updated_at,
+          last_opened_at = COALESCE(excluded.last_opened_at, workspaces.last_opened_at)
+      `),
+      deleteWorkspace: db.prepare('DELETE FROM workspaces WHERE id = ?'),
       addEvent: db.prepare('INSERT INTO task_events (correlation_id, ts, type, actor, summary) VALUES (?, ?, ?, ?, ?)'),
       listEvents: db.prepare('SELECT id, correlation_id AS correlationId, ts, type, actor, summary FROM task_events WHERE correlation_id = ? ORDER BY id'),
       addDelivery: db.prepare(`
@@ -176,7 +242,8 @@ export class WorkStore {
       deleteTerminal: db.prepare('DELETE FROM terminals WHERE id = ?'),
       listTerminals: db.prepare('SELECT id, profile_id AS profileId, label, created_at AS createdAt, auto_pickup AS autoPickup FROM terminals ORDER BY created_at'),
       getSetting: db.prepare('SELECT value FROM settings WHERE key = ?'),
-      setSetting: db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      setSetting: db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
+      deleteSetting: db.prepare('DELETE FROM settings WHERE key = ?')
     };
   }
 
@@ -196,6 +263,7 @@ export class WorkStore {
           t.createdAt || now,
           t.queuedAt || null,
           now,
+          t.workspaceId || t.workspace_id || null,
           JSON.stringify(t)
         );
       }
@@ -210,7 +278,26 @@ export class WorkStore {
     const out = [];
     for (const row of this.stmts.loadTasks.all()) {
       try {
-        out.push(JSON.parse(row.data));
+        const t = JSON.parse(row.data);
+        if (row.workspace_id && !t.workspaceId) {
+          t.workspaceId = row.workspace_id;
+        }
+        out.push(t);
+      } catch (e) {
+        logger.warn('STORE:TASK_ROW_SKIPPED', `Skipped unreadable task row: ${e.message}`);
+      }
+    }
+    return out;
+  }
+
+  listTasksForWorkspace(workspaceId) {
+    if (!workspaceId) return [];
+    const out = [];
+    for (const row of this.stmts.tasksForWorkspace.all(workspaceId)) {
+      try {
+        const t = JSON.parse(row.data);
+        t.workspaceId = t.workspaceId || row.workspace_id;
+        out.push(t);
       } catch (e) {
         logger.warn('STORE:TASK_ROW_SKIPPED', `Skipped unreadable task row: ${e.message}`);
       }
@@ -220,6 +307,129 @@ export class WorkStore {
 
   taskCount() {
     return this.stmts.countTasks.get().n;
+  }
+
+  // ── Workspaces ─────────────────────────────────────────────────────────────
+
+  listWorkspaces() {
+    const rows = this.stmts.listWorkspaces.all();
+    return rows.map(r => {
+      let terminals = [];
+      try {
+        terminals = r.terminals ? JSON.parse(r.terminals) : [];
+      } catch (e) {}
+      let taskCount = 0;
+      try {
+        taskCount = this.stmts.countTasksForWorkspace.get(r.id)?.n || 0;
+      } catch (e) {}
+      return {
+        id: r.id,
+        name: r.name,
+        rootDir: r.rootDir,
+        terminals,
+        terminalCount: terminals.length,
+        taskCount,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        lastOpenedAt: r.lastOpenedAt
+      };
+    });
+  }
+
+  getWorkspace(id) {
+    if (!id) return null;
+    const r = this.stmts.getWorkspace.get(id);
+    if (!r) return null;
+    let terminals = [];
+    try {
+      terminals = r.terminals ? JSON.parse(r.terminals) : [];
+    } catch (e) {}
+    let taskCount = 0;
+    try {
+      taskCount = this.stmts.countTasksForWorkspace.get(r.id)?.n || 0;
+    } catch (e) {}
+    return {
+      id: r.id,
+      name: r.name,
+      rootDir: r.rootDir,
+      terminals,
+      terminalCount: terminals.length,
+      taskCount,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      lastOpenedAt: r.lastOpenedAt
+    };
+  }
+
+  getWorkspaceByName(name) {
+    if (!name) return null;
+    const r = this.stmts.getWorkspaceByName.get(name.trim());
+    if (!r) return null;
+    let terminals = [];
+    try {
+      terminals = r.terminals ? JSON.parse(r.terminals) : [];
+    } catch (e) {}
+    let taskCount = 0;
+    try {
+      taskCount = this.stmts.countTasksForWorkspace.get(r.id)?.n || 0;
+    } catch (e) {}
+    return {
+      id: r.id,
+      name: r.name,
+      rootDir: r.rootDir,
+      terminals,
+      terminalCount: terminals.length,
+      taskCount,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      lastOpenedAt: r.lastOpenedAt
+    };
+  }
+
+  saveWorkspace({ id, name, rootDir, terminals = [], createdAt = null, updatedAt = null, lastOpenedAt = null }) {
+    if (!id || !name || !rootDir) {
+      throw new Error('Workspace id, name, and rootDir are required');
+    }
+    const now = Date.now();
+    const terminalsJson = typeof terminals === 'string' ? terminals : JSON.stringify(terminals || []);
+    this.stmts.upsertWorkspace.run(
+      id,
+      name.trim(),
+      rootDir,
+      terminalsJson,
+      createdAt || now,
+      updatedAt || now,
+      lastOpenedAt || null
+    );
+    return this.getWorkspace(id);
+  }
+
+  deleteWorkspace(id) {
+    if (!id) return false;
+    const res = this.stmts.deleteWorkspace.run(id);
+    const active = this.getActiveWorkspaceId();
+    if (active === id) {
+      this.setActiveWorkspace(null);
+    }
+    return res.changes > 0;
+  }
+
+  setActiveWorkspace(id) {
+    if (id) {
+      this.setSetting('active_workspace_id', String(id));
+    } else {
+      this.stmts.deleteSetting.run('active_workspace_id');
+    }
+  }
+
+  getActiveWorkspaceId() {
+    return this.getSetting('active_workspace_id', null);
+  }
+
+  getActiveWorkspace() {
+    const id = this.getActiveWorkspaceId();
+    if (!id) return null;
+    return this.getWorkspace(id);
   }
 
   // ── Events ─────────────────────────────────────────────────────────────────

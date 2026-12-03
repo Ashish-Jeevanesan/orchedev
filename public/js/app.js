@@ -10,6 +10,7 @@ import { getIcon, initIcons } from './icons.js';
 import { LayoutController } from './ui_motion.js';
 import { SessionsViewController } from './sessions_view.js';
 import { UsageView } from './usage_view.js';
+import { WorkspacesViewController } from './workspaces_view.js';
 
 function extractAndClearToken() {
   const hash = window.location.hash;
@@ -46,6 +47,9 @@ class WorkbenchApp {
     this.terminalView = null;
     this.taskView = null;
     this.activityView = null;
+    this.workspacesView = null;
+    this.activeWorkspaceId = null;
+    this.blankStart = false;
     this.projectCwd = null;
     this.allowedRoots = [];
     this.statusEl = document.getElementById('ws-status');
@@ -107,8 +111,26 @@ class WorkbenchApp {
     this.usageView = new UsageView();
     this.usageView.init();
 
+    this.workspacesView = new WorkspacesViewController({
+      token: this.token,
+      onToast: (msg, type) => this.activityView.toast(msg, type),
+      onWorkspaceOpened: async (ws, warnings) => {
+        this.activeWorkspaceId = ws.id;
+        this.setWorkingFolderDisplay(ws.rootDir);
+        await this.taskView.loadTasksForWorkspace(ws.id);
+        if (this.terminalView) {
+          const tabToOpen = Array.isArray(ws.terminals) && ws.terminals[0]?.id ? ws.terminals[0].id : 'claude';
+          this.terminalView.switchTab(tabToOpen);
+        }
+      },
+      onWorkspaceClosed: () => {
+        this.activeWorkspaceId = null;
+        this.taskView.loadTasksForWorkspace(null);
+      }
+    });
+    this.workspacesView.init();
+
     this.terminalView.init();
-    await this.taskView.loadInitialTasks();
 
     this._connectEventsWs();
     await this._verifySession();
@@ -174,9 +196,25 @@ class WorkbenchApp {
           if (msg.payload && Array.isArray(msg.payload.profiles)) {
             this.terminalView.setProfiles(msg.payload.profiles);
           }
+        } else if (msg.type === 'workspace_opened') {
+          const ws = msg.payload?.workspace;
+          if (ws?.rootDir) this.setWorkingFolderDisplay(ws.rootDir);
+          this.activeWorkspaceId = ws?.id || null;
+          this.workspacesView?.refresh();
+          if (ws?.id) this.taskView?.loadTasksForWorkspace(ws.id);
+          this.terminalView?.reconnectAll();
+        } else if (msg.type === 'workspace_closed') {
+          this.activeWorkspaceId = null;
+          this.workspacesView?.refresh();
+          this.taskView?.loadTasksForWorkspace(null);
         } else if (msg.type === 'workspace_changed') {
           const newCwd = msg.payload.projectCwd;
           this.setWorkingFolderDisplay(newCwd);
+          if (msg.payload.activeWorkspace) {
+            this.activeWorkspaceId = msg.payload.activeWorkspace.id;
+            this.workspacesView?.refresh();
+            this.taskView?.loadTasksForWorkspace(this.activeWorkspaceId);
+          }
         } else if (msg.type === 'gemini_approval') {
           const payload = msg.payload || {};
           const sleepTag = payload.sleepMode ? ' [Sleep Mode]' : '';
@@ -314,8 +352,20 @@ class WorkbenchApp {
       if (data.allowedRoots) {
         this.allowedRoots = data.allowedRoots;
       }
+      this.activeWorkspaceId = data.activeWorkspaceId || null;
+      this.blankStart = !!data.blankStart;
       if (data.projectCwd) {
         this.setWorkingFolderDisplay(data.projectCwd, data.allowedRoots);
+      }
+      if (this.workspacesView) {
+        await this.workspacesView.refresh();
+      }
+      if (this.activeWorkspaceId) {
+        await this.taskView.loadTasksForWorkspace(this.activeWorkspaceId);
+      } else if (this.blankStart) {
+        this.taskView.setActiveWorkspaceId(null);
+      } else {
+        await this.taskView.loadInitialTasks();
       }
       if (data.terminals) {
         this.terminalView.updateProcessStatuses(data.terminals);

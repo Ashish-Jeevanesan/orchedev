@@ -143,12 +143,14 @@ export class IntercomService {
     store = null,
     queueMode = false,
     resumeInterrupted = false,
-    approvalPolicy = null
+    approvalPolicy = null,
+    activeWorkspaceId = null
   } = {}) {
     this.cwd = path.resolve(cwd);
     this.broadcastEvent = eventBroadcaster; // (type, payload) => void
     this.storageFile = path.join(this.cwd, '.workbench_tasks.json');
     this.tasksDir = path.join(this.cwd, '.workbench', 'tasks');
+    this.activeWorkspaceId = activeWorkspaceId || null;
 
     // Centralized CWD authorization service
     this.workspaceAuth = workspaceAuth || new WorkspaceAuthorizationService({
@@ -226,6 +228,10 @@ export class IntercomService {
 
   getAllowedRoots() {
     return this.workspaceAuth.getAllowedRoots();
+  }
+
+  setActiveWorkspaceId(id) {
+    this.activeWorkspaceId = id || null;
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -1011,6 +1017,7 @@ export class IntercomService {
     const now = Date.now();
     const task = {
       correlationId: corrId,
+      workspaceId: this.activeWorkspaceId || null,
       fromAgent,
       fromSessionId: fromPeer?.sessionId || null,
       toAgent,

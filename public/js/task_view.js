@@ -14,6 +14,7 @@ export class TaskViewController {
     this.selectedTaskId = null;
     this.timerInterval = null;
     this.projectCwd = null;
+    this.activeWorkspaceId = null;
 
     // Filter & Search State
     this.currentFilter = 'all'; // 'all' | 'active' | 'approvals' | 'completed' | 'failed'
@@ -112,6 +113,39 @@ export class TaskViewController {
       this.updateApprovalPill();
     } catch (e) {
       console.error('Failed to load initial tasks:', e);
+    }
+  }
+
+  setActiveWorkspaceId(id) {
+    this.activeWorkspaceId = id || null;
+    this.renderList();
+    this.updateApprovalPill();
+  }
+
+  async loadTasksForWorkspace(workspaceId) {
+    this.activeWorkspaceId = workspaceId || null;
+    if (!workspaceId) {
+      this.tasks.clear();
+      this.renderList();
+      this.updateApprovalPill();
+      return;
+    }
+    try {
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/tasks`, {
+        headers: { 'X-Session-Token': this.token }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      this.tasks.clear();
+      if (Array.isArray(data.tasks)) {
+        for (const task of data.tasks) {
+          this.tasks.set(task.correlationId, task);
+        }
+      }
+      this.renderList();
+      this.updateApprovalPill();
+    } catch (e) {
+      console.error('Failed to load tasks for workspace:', e);
     }
   }
 
@@ -481,6 +515,9 @@ export class TaskViewController {
   updateApprovalPill() {
     let pendingCount = 0;
     for (const task of this.tasks.values()) {
+      if (this.activeWorkspaceId && task.workspaceId && task.workspaceId !== this.activeWorkspaceId) {
+        continue;
+      }
       if (task.state === 'APPROVAL_REQUESTED') {
         pendingCount++;
       }
@@ -787,7 +824,10 @@ export class TaskViewController {
   }
 
   renderList() {
-    const allTasks = Array.from(this.tasks.values()).reverse();
+    let allTasks = Array.from(this.tasks.values()).reverse();
+    if (this.activeWorkspaceId) {
+      allTasks = allTasks.filter(t => !t.workspaceId || t.workspaceId === this.activeWorkspaceId);
+    }
 
     // Calculate category counts
     let countActive = 0;
@@ -823,7 +863,7 @@ export class TaskViewController {
     if (filteredTasks.length === 0) {
       const emptyMsg = this.searchQuery
         ? `No tasks matching "${this._escape(this.searchQuery)}".`
-        : (allTasks.length === 0 ? 'No delegated tasks in this session yet.' : 'No tasks match current filter.');
+        : (allTasks.length === 0 ? 'No delegated tasks in this workspace yet.' : 'No tasks match current filter.');
       this.listContainer.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
       return;
     }

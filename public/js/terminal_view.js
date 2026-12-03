@@ -611,6 +611,9 @@ export class TerminalViewController {
         } else if (msg.type === 'exit') {
           sess.term.writeln(`\r\n\x1b[33m[Process exited with code ${msg.exitCode}]\x1b[0m\r\n`);
           sess.isRunning = false;
+        } else if (msg.type === 'error' && msg.code === 'ERR_NO_WORKSPACE') {
+          // Blank start: nothing runs until a workspace is opened; reconnectAll() attaches then.
+          sess.isRunning = false;
         } else if (msg.type === 'error') {
           sess.term.writeln(`\r\n\x1b[31m[Terminal error] ${msg.message}\x1b[0m\r\n`);
           sess.isRunning = false;
@@ -628,6 +631,20 @@ export class TerminalViewController {
         this.pidEl.textContent = '-';
       }
     };
+  }
+
+  /** Attach every terminal tab again, e.g. after a workspace has been opened. */
+  reconnectAll() {
+    for (const id of Object.keys(this.sessions)) {
+      const sess = this.sessions[id];
+      if (!sess || sess.closing) continue;
+      if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
+        try { sess.ws.close(); } catch (e) {}
+      }
+      sess.ws = null;
+      try { sess.term.reset(); } catch (e) {} // the server replays the scrollback on attach
+      this.connect(id);
+    }
   }
 
   updateProcessStatuses(statuses) {

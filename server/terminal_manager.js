@@ -334,7 +334,7 @@ export class TerminalManager {
     return this.listInstances().filter(i => AGENT_INTEGRATIONS.includes(i.integration));
   }
 
-  createInstance({ profileId, label = null, name = null } = {}) {
+  createInstance({ id: requestedId = null, profileId, label = null, name = null } = {}) {
     const profile = this.profileStore.get(profileId);
     if (!profile) {
       throw new TerminalInstanceError(`Unknown terminal profile '${profileId}'`, 'ERR_UNKNOWN_PROFILE', 404);
@@ -347,13 +347,20 @@ export class TerminalManager {
     }
 
     const base = slugify(profile.id);
-    let n = this.instanceCounters.get(base) || 0;
-    let id;
-    do {
-      n += 1;
-      id = `${base}-${n}`;
-    } while (this.instances.has(id));
-    this.instanceCounters.set(base, n);
+    let id = requestedId;
+    if (id && !this.instances.has(id) && INSTANCE_ID_RE.test(id)) {
+      const m = id.match(/^(.*)-(\d+)$/);
+      if (m) {
+        this.instanceCounters.set(m[1], Math.max(this.instanceCounters.get(m[1]) || 0, Number(m[2])));
+      }
+    } else {
+      let n = this.instanceCounters.get(base) || 0;
+      do {
+        n += 1;
+        id = `${base}-${n}`;
+      } while (this.instances.has(id));
+      this.instanceCounters.set(base, n);
+    }
 
     if (!INSTANCE_ID_RE.test(id)) {
       throw new TerminalInstanceError(`Generated terminal id '${id}' is invalid`);

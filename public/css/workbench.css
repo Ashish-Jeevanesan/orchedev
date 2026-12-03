@@ -782,6 +782,42 @@ kbd {
   color: var(--accent);
 }
 
+.workspace-switcher-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border-radius: 9px;
+  background: var(--neutral-soft);
+}
+
+.ws-active-name {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.btn-ws-close {
+  color: var(--danger);
+}
+.btn-ws-close:hover {
+  color: #ff453a;
+  background: var(--danger-soft);
+}
+
 .header-center {
   display: flex;
   align-items: center;
@@ -1466,6 +1502,171 @@ body.is-resizing .term-instance-container {
 
 .term-instance-container .xterm-viewport {
   background: transparent !important;
+}
+
+/* ───────────────────────────── Welcome Panel (Blank State) ───────────────────────────── */
+.workspace-welcome-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  flex: 1 1 auto;
+  height: 100%;
+  overflow-y: auto;
+  padding: 40px 24px;
+  background: var(--term-bg);
+  color: #e5e5ea;
+}
+
+.ws-welcome-header {
+  text-align: center;
+  max-width: 560px;
+  margin-bottom: 32px;
+}
+
+.ws-welcome-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 3px 10px;
+  border-radius: 20px;
+  margin-bottom: 12px;
+}
+
+.ws-welcome-title {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #f5f5f7;
+  margin: 0 0 8px 0;
+}
+
+.ws-welcome-desc {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: #8e8e93;
+  margin: 0 0 20px 0;
+}
+
+.ws-welcome-actions {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+}
+
+.workspaces-list {
+  width: 100%;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ws-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--radius-md);
+  transition: all var(--dur-fast) var(--ease-out);
+}
+
+.ws-card:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.ws-card-active {
+  border-color: rgba(48, 209, 88, 0.4);
+  background: rgba(48, 209, 88, 0.06);
+}
+
+.ws-card-last-opened:not(.ws-card-active) {
+  border-color: rgba(10, 132, 255, 0.35);
+}
+
+.ws-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ws-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.ws-card-name {
+  font-size: 15px;
+  font-weight: 650;
+  color: #f5f5f7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-card-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #a1a1a6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-bottom: 8px;
+}
+
+.ws-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #6e6e73;
+}
+
+.ws-meta-sep {
+  color: rgba(255, 255, 255, 0.2);
+}
+
+.ws-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ws-empty-state {
+  text-align: center;
+  padding: 48px 20px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px dashed rgba(255, 255, 255, 0.1);
+  border-radius: var(--radius-lg);
+}
+
+.ws-empty-icon {
+  margin-bottom: 12px;
+  color: #6e6e73;
+}
+
+.ws-empty-state h3 {
+  font-size: 16px;
+  font-weight: 600;
+  color: #f5f5f7;
+  margin: 0 0 6px 0;
+}
+
+.ws-empty-state p {
+  font-size: 13px;
+  color: #8e8e93;
+  margin: 0 0 16px 0;
 }
 
 /* ───────────────────────────── 8. Inspector ───────────────────────────── */

@@ -29,6 +29,17 @@
         <button class="btn btn-xs btn-ghost" id="btn-copy-ws-path" title="Copy current workspace path to clipboard">Copy</button>
         <button class="btn btn-xs btn-ghost" id="btn-browse-folder" title="Browse for a project folder">Browse...</button>
       </div>
+
+      <div class="workspace-switcher-bar" id="workspace-switcher-bar" role="group" aria-label="Saved workspace">
+        <span class="ws-label" id="ws-label-name" title="Active saved workspace">Workspace:</span>
+        <span class="ws-active-name" id="ws-active-name-display" title="Active workspace name">None</span>
+        <div class="ws-actions" id="ws-actions-group">
+          <button class="btn btn-xs btn-ghost" id="btn-ws-save" title="Save changes to active workspace" disabled>Save</button>
+          <button class="btn btn-xs btn-ghost" id="btn-ws-save-as" title="Save current state as a new workspace">Save As...</button>
+          <button class="btn btn-xs btn-ghost" id="btn-ws-switch" title="Switch to another saved workspace">Switch</button>
+          <button class="btn btn-xs btn-ghost btn-ws-close" id="btn-ws-close" title="Close current workspace and return to blank state" disabled>Close</button>
+        </div>
+      </div>
     </div>
 
     <div class="header-center system-pills" role="status" aria-live="polite">
@@ -109,6 +120,21 @@
 
     <!-- Center: terminals -->
     <section class="pane terminal-pane" aria-label="Terminals">
+      <!-- Welcome Panel (blank state when no workspace is open) -->
+      <div class="workspace-welcome-panel" id="workspace-welcome-panel" style="display:none;">
+        <div class="ws-welcome-header">
+          <div class="ws-welcome-badge">Workspace</div>
+          <h2 class="ws-welcome-title">Saved Workspaces</h2>
+          <p class="ws-welcome-desc">Select a saved workspace to restore its working folder, open terminals, and task history, or create a new workspace.</p>
+          <div class="ws-welcome-actions">
+            <button class="btn btn-primary" id="btn-welcome-new-workspace">+ New Workspace</button>
+          </div>
+        </div>
+        <div class="workspaces-list" id="workspaces-list-container">
+          <!-- Dynamically populated by WorkspacesViewController -->
+        </div>
+      </div>
+
       <div class="pane-header terminal-header">
         <div class="terminal-tabs" id="terminal-tabs" role="tablist" aria-label="Terminals">
           <button class="tab-btn active" data-term="claude" id="tab-claude" role="tab" title="Claude Code interactive session">
@@ -293,6 +319,36 @@
       </div>
       <div class="modal-footer">
         <span class="modal-hint">Resuming restarts that terminal with the CLI's own <code>--resume</code>, bringing its full conversation history back.</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Workspace Editor Modal (New / Save As) -->
+  <div class="modal-backdrop" id="modal-workspace-editor" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="modal-workspace-editor-title">
+    <div class="modal-dialog modal-dialog-sm">
+      <div class="modal-header">
+        <div class="modal-title" id="modal-workspace-editor-title">
+          <span>New Workspace</span>
+        </div>
+        <button class="btn-close" id="btn-close-modal-ws" title="Close (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group" style="margin-bottom: 14px;">
+          <label for="ws-input-name" class="control-label" style="display:block; margin-bottom: 6px; font-weight: 500; font-size: 12px;">Workspace Name</label>
+          <input type="text" id="ws-input-name" class="search-input" placeholder="e.g. Frontend Core, Backend API" style="width:100%; height:32px; font-size:13px;" maxlength="64" />
+        </div>
+        <div class="form-group">
+          <label for="ws-input-root" class="control-label" style="display:block; margin-bottom: 6px; font-weight: 500; font-size: 12px;">Root Directory</label>
+          <div style="display:flex; gap: 8px;">
+            <input type="text" id="ws-input-root" class="search-input" placeholder="D:\path\to\project" style="flex:1; height:32px; font-size:12px; font-family:var(--font-mono);" />
+            <button class="btn btn-sm btn-secondary" id="btn-ws-input-browse" type="button">Browse...</button>
+          </div>
+          <div class="help-text" style="margin-top:6px; font-size:11px; color:var(--text-muted);">Restoring this workspace sets the project working folder and spawns its terminals here.</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-sm btn-secondary" id="btn-modal-ws-cancel">Cancel</button>
+        <button class="btn btn-sm btn-primary" id="btn-modal-ws-save">Save Workspace</button>
       </div>
     </div>
   </div>

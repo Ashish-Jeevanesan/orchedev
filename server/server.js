@@ -8,7 +8,7 @@ import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { WebSocketServer, WebSocket } from 'ws';
 import { TerminalManager, TerminalInstanceError } from './terminal_manager.js';
-import { ProfileValidationError } from './terminal_profiles.js';
+import { ProfileValidationError, slugify } from './terminal_profiles.js';
 import { WorkStore } from './work_store.js';
 import { WorkDispatcher } from './work_dispatcher.js';
 import { AgentActivity } from './agent_activity.js';
@@ -86,11 +86,16 @@ export class WorkbenchServer {
     queueMode = true,
     resumeInterrupted = true,
     dispatch = true,
-    usageScan = true
+    usageScan = true,
+    blankStart = false
   }) {
     this.cwd = cwd;
     this.usageScanning = usageScan; // scan ~/.codex and ~/.gemini for plan usage
     this.port = port;
+    this.blankStart = !!blankStart;
+    this.activeWorkspaceId = null;
+    this._workspaceAutoSaveTimer = null;
+    this._workspaceAutoSaveTargetId = null;
     // Legacy direct (headless) single-agent execution is disabled by default: it spawns hidden
     // background model clients, which violates the visible-session architecture. Only the
     // legacy live-model acceptance suites opt in explicitly.
@@ -158,7 +163,8 @@ export class WorkbenchServer {
       store: this.store,
       queueMode: this.queueMode,
       resumeInterrupted: this.resumeInterrupted,
-      approvalPolicy: () => this.getAgentApproval()
+      approvalPolicy: () => this.getAgentApproval(),
+      activeWorkspaceId: this.activeWorkspaceId
     });
 
     if (this.dispatchOptions) {
@@ -622,6 +628,27 @@ export class WorkbenchServer {
 
       const setupPtyForwarding = () => {
         if (isAttached) return;
+        if (this.blankStart && !this.activeWorkspaceId) {
+          logger.warn('TERMINAL:BLANK_START_REJECT', `Terminal connection '${terminalId}' rejected: no workspace is open`);
+          const sendErr = () => {
+            try {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                  type: 'error',
+                  message: 'No workspace open',
+                  code: 'ERR_NO_WORKSPACE'
+                }));
+                ws.close(4009, 'No workspace open');
+              }
+            } catch (e) {}
+          };
+          if (ws.readyState === WebSocket.OPEN) {
+            setTimeout(sendErr, 25);
+          } else {
+            ws.once('open', () => setTimeout(sendErr, 25));
+          }
+          return;
+        }
         isAttached = true;
 
         currentDataHandler = (output) => {
@@ -641,6 +668,7 @@ export class WorkbenchServer {
         try {
           this.terminalManager.startTerminal(terminalId, { cols: 80, rows: 24 }, currentDataHandler, currentExitHandler);
           this._recordSessionPairing();
+          this._scheduleWorkspaceAutoSave();
         } catch (err) {
           isAttached = false;
           logger.error('TERMINAL:START_FAILED', `Failed to start terminal '${terminalId}': ${err.message}`, {
@@ -744,6 +772,7 @@ export class WorkbenchServer {
 
     // 1. Session verification
     if (pathname === '/api/session/verify' && req.method === 'GET') {
+      const activeWorkspace = this.activeWorkspaceId ? this.store.getWorkspace(this.activeWorkspaceId) : null;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({
         authenticated: true,
@@ -751,6 +780,9 @@ export class WorkbenchServer {
         projectCwd: this.currentProjectCwd,
         appDir: this.cwd,
         allowedRoots: this.workspaceAuth ? this.workspaceAuth.getAllowedRoots() : [this.cwd],
+        activeWorkspaceId: this.activeWorkspaceId,
+        activeWorkspace,
+        blankStart: this.blankStart,
         terminals: this.terminalManager.getAllStatuses(),
         settings: this.getSettings(),
         geminiSleepMode: this._geminiSleepMode,
@@ -801,11 +833,15 @@ export class WorkbenchServer {
 
     // Workspace Project Directory Endpoints
     if (pathname === '/api/workspace' && req.method === 'GET') {
+      const activeWorkspace = this.activeWorkspaceId ? this.store.getWorkspace(this.activeWorkspaceId) : null;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({
         projectCwd: this.currentProjectCwd,
         appDir: this.cwd,
-        allowedRoots: this.workspaceAuth ? this.workspaceAuth.getAllowedRoots() : [this.cwd]
+        allowedRoots: this.workspaceAuth ? this.workspaceAuth.getAllowedRoots() : [this.cwd],
+        activeWorkspaceId: this.activeWorkspaceId,
+        activeWorkspace,
+        blankStart: this.blankStart
       }));
     }
 
@@ -832,6 +868,7 @@ export class WorkbenchServer {
         this.currentProjectCwd = realResolved;
         this.terminalManager.setProjectCwd(realResolved);
         this.coordinatorService.setProjectCwd(realResolved);
+        this._scheduleWorkspaceAutoSave();
         this.broadcastEvent('workspace_changed', { projectCwd: realResolved });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -866,6 +903,7 @@ export class WorkbenchServer {
         this.currentProjectCwd = realResolved;
         this.terminalManager.setProjectCwd(realResolved);
         this.coordinatorService.setProjectCwd(realResolved);
+        this._scheduleWorkspaceAutoSave();
         this.broadcastEvent('workspace_changed', { projectCwd: realResolved });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -874,6 +912,229 @@ export class WorkbenchServer {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: err.message }));
       }
+    }
+
+    // Workspaces API (Saved Workspaces)
+    if (pathname === '/api/workspaces' && req.method === 'GET') {
+      const workspaces = this.store.listWorkspaces();
+      const lastOpened = [...workspaces].filter(w => w.lastOpenedAt).sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
+      const lastOpenedId = lastOpened ? lastOpened.id : null;
+      const enriched = workspaces.map(w => ({
+        ...w,
+        isLastOpened: w.id === lastOpenedId,
+        isActive: w.id === this.activeWorkspaceId
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        workspaces: enriched,
+        activeId: this.activeWorkspaceId,
+        lastOpenedId
+      }));
+    }
+
+    if (pathname === '/api/workspaces' && req.method === 'POST') {
+      try {
+        const body = await this._readBody(req, res, 65536);
+        const data = JSON.parse(body || '{}');
+        const rawName = data.name;
+        if (!rawName || typeof rawName !== 'string' || !rawName.trim()) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Workspace name is required and cannot be empty', code: 'ERR_INVALID_NAME' }));
+        }
+        const cleanName = rawName.trim();
+        if (cleanName.length > 64) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Workspace name must be between 1 and 64 characters', code: 'ERR_INVALID_NAME' }));
+        }
+        if (/[\x00-\x1f\x7f]/.test(cleanName)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Workspace name contains invalid characters', code: 'ERR_INVALID_NAME' }));
+        }
+
+        // Validate root directory (defaults to currentProjectCwd)
+        const rawRootDir = data.rootDir || this.currentProjectCwd;
+        if (!rawRootDir || typeof rawRootDir !== 'string' || rawRootDir.includes('\0') || rawRootDir.includes('%00')) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Valid directory path is required without null bytes', code: 'ERR_INVALID_DIRECTORY' }));
+        }
+        const resolved = path.resolve(rawRootDir);
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: `Directory does not exist or is inaccessible: ${resolved}`, code: 'ERR_DIRECTORY_NOT_FOUND' }));
+        }
+        const realRootDir = fs.realpathSync(resolved);
+        this.workspaceAuth.addAllowedRoot(realRootDir);
+        if (this.intercomService) {
+          this.intercomService.addAllowedRoot(realRootDir);
+        }
+
+        // Check uniqueness by name
+        const existing = this.store.getWorkspaceByName(cleanName);
+        if (existing && !data.overwrite) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: `Workspace named '${cleanName}' already exists`, code: 'ERR_WORKSPACE_EXISTS' }));
+        }
+
+        const id = existing ? existing.id : `ws_${slugify(cleanName).slice(0, 30) || 'workspace'}_${crypto.randomBytes(3).toString('hex')}`;
+        const terminals = this._snapshotTerminals(realRootDir);
+
+        const saved = this.store.saveWorkspace({
+          id,
+          name: cleanName,
+          rootDir: realRootDir,
+          terminals,
+          createdAt: existing ? existing.createdAt : Date.now(),
+          updatedAt: Date.now(),
+          lastOpenedAt: existing ? existing.lastOpenedAt : null
+        });
+
+        const status = existing ? 200 : 201;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ workspace: saved }));
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e.message, code: 'ERR_INVALID_BODY' }));
+      }
+    }
+
+    if (pathname === '/api/workspaces/close' && req.method === 'POST') {
+      try {
+        await this._closeWorkspace();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true }));
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e.message }));
+      }
+    }
+
+    const wsTasksMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/tasks$/);
+    if (wsTasksMatch && req.method === 'GET') {
+      const wsId = decodeURIComponent(wsTasksMatch[1]);
+      const ws = this.store.getWorkspace(wsId);
+      if (!ws) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: `Workspace '${wsId}' not found`, code: 'ERR_WORKSPACE_NOT_FOUND' }));
+      }
+      const storedTasks = this.store.listTasksForWorkspace(wsId);
+      const fullTasks = storedTasks.map(t => {
+        const live = this.intercomService?.delegations.get(t.correlationId);
+        return live ? { ...t, ...live } : t;
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ tasks: fullTasks, workspaceId: wsId }));
+    }
+
+    const wsOpenMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/open$/);
+    if (wsOpenMatch && req.method === 'POST') {
+      const wsId = decodeURIComponent(wsOpenMatch[1]);
+      try {
+        const result = await this._openWorkspace(wsId);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify(result));
+      } catch (err) {
+        const code = err.statusCode || (err.code === 'ERR_DIRECTORY_NOT_FOUND' || err.code === 'ERR_WORKSPACE_EXISTS' ? 409 : 400);
+        res.writeHead(code, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: err.message, code: err.code || 'ERR_OPEN_FAILED' }));
+      }
+    }
+
+    const wsIdMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
+    if (wsIdMatch && req.method === 'GET') {
+      const wsId = decodeURIComponent(wsIdMatch[1]);
+      const ws = this.store.getWorkspace(wsId);
+      if (!ws) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: `Workspace '${wsId}' not found`, code: 'ERR_WORKSPACE_NOT_FOUND' }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ workspace: ws }));
+    }
+
+    if (wsIdMatch && req.method === 'PUT') {
+      const wsId = decodeURIComponent(wsIdMatch[1]);
+      const ws = this.store.getWorkspace(wsId);
+      if (!ws) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: `Workspace '${wsId}' not found`, code: 'ERR_WORKSPACE_NOT_FOUND' }));
+      }
+      try {
+        const body = await this._readBody(req, res, 65536);
+        const data = JSON.parse(body || '{}');
+
+        if (data.name !== undefined) {
+          const rawName = String(data.name || '').trim();
+          if (!rawName || rawName.length > 64) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Workspace name must be between 1 and 64 characters', code: 'ERR_INVALID_NAME' }));
+          }
+          if (/[\x00-\x1f\x7f]/.test(rawName)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Workspace name contains invalid characters', code: 'ERR_INVALID_NAME' }));
+          }
+          const conflict = this.store.getWorkspaceByName(rawName);
+          if (conflict && conflict.id !== wsId) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: `Workspace named '${rawName}' already exists`, code: 'ERR_WORKSPACE_EXISTS' }));
+          }
+          ws.name = rawName;
+        }
+
+        if (data.rootDir !== undefined) {
+          const rawRootDir = data.rootDir;
+          if (!rawRootDir || typeof rawRootDir !== 'string' || rawRootDir.includes('\0') || rawRootDir.includes('%00')) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Valid directory path is required without null bytes', code: 'ERR_INVALID_DIRECTORY' }));
+          }
+          const resolved = path.resolve(rawRootDir);
+          if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: `Directory does not exist or is inaccessible: ${resolved}`, code: 'ERR_DIRECTORY_NOT_FOUND' }));
+          }
+          const realRootDir = fs.realpathSync(resolved);
+          this.workspaceAuth.addAllowedRoot(realRootDir);
+          if (this.intercomService) {
+            this.intercomService.addAllowedRoot(realRootDir);
+          }
+          ws.rootDir = realRootDir;
+        }
+
+        if (data.snapshot === true) {
+          ws.terminals = this._snapshotTerminals();
+        }
+
+        ws.updatedAt = Date.now();
+        const updated = this.store.saveWorkspace(ws);
+        if (this.activeWorkspaceId === wsId) {
+          this.broadcastEvent('workspace_changed', { projectCwd: ws.rootDir, activeWorkspace: updated });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ workspace: updated }));
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e.message, code: 'ERR_INVALID_BODY' }));
+      }
+    }
+
+    if (wsIdMatch && req.method === 'DELETE') {
+      const wsId = decodeURIComponent(wsIdMatch[1]);
+      const ws = this.store.getWorkspace(wsId);
+      if (!ws) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: `Workspace '${wsId}' not found`, code: 'ERR_WORKSPACE_NOT_FOUND' }));
+      }
+      this.store.deleteWorkspace(wsId);
+      if (this.activeWorkspaceId === wsId) {
+        this.activeWorkspaceId = null;
+        this.store.setActiveWorkspace(null);
+        if (this.intercomService) this.intercomService.setActiveWorkspaceId(null);
+        this.broadcastEvent('workspace_closed', { timestamp: Date.now() });
+        this.broadcastEvent('workspace_changed', { projectCwd: this.cwd, activeWorkspace: null });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: true }));
     }
 
     // 2. Terminal profiles (plug-and-play presets + persisted custom profiles)
@@ -923,6 +1184,10 @@ export class WorkbenchServer {
     // 3a. Open a new terminal instance from a profile (spawned when its tab connects)
     if (pathname === '/api/terminals' && req.method === 'POST') {
       try {
+        if (this.blankStart && !this.activeWorkspaceId) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'No workspace open', code: 'ERR_NO_WORKSPACE' }));
+        }
         const body = await this._readBody(req, res, 65536);
         const data = JSON.parse(body || '{}');
         const instance = this.terminalManager.createInstance({
@@ -930,6 +1195,7 @@ export class WorkbenchServer {
           name: typeof data.name === 'string' ? data.name : null,
           label: data.label
         });
+        this._scheduleWorkspaceAutoSave();
         const status = this.terminalManager.getStatus(instance.id);
         this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
         res.writeHead(201, { 'Content-Type': 'application/json' });
@@ -954,6 +1220,7 @@ export class WorkbenchServer {
       try {
         const data = JSON.parse(await this._readBody(req, res, 4096) || '{}');
         const inst = this.terminalManager.renameInstance(renameMatch[1], data.name);
+        this._scheduleWorkspaceAutoSave();
         this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
         this.broadcastEvent('peer_status', this.intercomService.getPeers().map(peer => {
           const i = this.terminalManager.getInstance(peer.agentId);
@@ -973,6 +1240,7 @@ export class WorkbenchServer {
       const termId = termDeleteMatch[1];
       try {
         await this.terminalManager.removeInstance(termId);
+        this._scheduleWorkspaceAutoSave();
         this._releaseAgentPeer(termId, 'Terminal closed by user');
         this.activity?.clear(termId);
         this.usage?.forgetTerminal(termId);
@@ -997,6 +1265,11 @@ export class WorkbenchServer {
         return res.end(JSON.stringify({ error: `Unknown terminal '${termId}'`, code: 'ERR_UNKNOWN_TERMINAL' }));
       }
 
+      if (this.blankStart && !this.activeWorkspaceId && (action === 'start' || action === 'restart')) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'No workspace open', code: 'ERR_NO_WORKSPACE' }));
+      }
+
       try {
         logger.info('API:TERMINAL_ACTION_REQUEST', `Terminal ${termId} action requested: ${action}`, {
           terminalId: termId,
@@ -1007,11 +1280,13 @@ export class WorkbenchServer {
         if (action === 'start') {
           this.terminalManager.startTerminal(termId);
           this._recordSessionPairing();
+          this._scheduleWorkspaceAutoSave();
         } else if (action === 'restart') {
           this._releaseAgentPeer(termId, 'Terminal restarted by user');
           this._recordSessionPairing();
           await this.terminalManager.restartTerminal(termId);
           this._recordSessionPairing();
+          this._scheduleWorkspaceAutoSave();
         } else if (action === 'terminate') {
           this._recordSessionPairing();
           await this.terminalManager.terminate(termId);
@@ -1086,6 +1361,11 @@ export class WorkbenchServer {
 
     if (pathname === '/api/sessions/resume' && req.method === 'POST') {
       try {
+        if (this.blankStart && !this.activeWorkspaceId) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'No workspace open', code: 'ERR_NO_WORKSPACE' }));
+        }
+
         const body = await this._readBody(req, res);
         const { claudeSessionId, geminiSessionId } = JSON.parse(body || '{}');
         if (!claudeSessionId && !geminiSessionId) {
@@ -1331,6 +1611,7 @@ export class WorkbenchServer {
       try {
         const data = JSON.parse(await this._readBody(req, res, 4096) || '{}');
         const enabled = this.terminalManager.setAutoPickup(autoPickupMatch[1], data.enabled !== false);
+        this._scheduleWorkspaceAutoSave();
         this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
         return this._json(res, 200, { id: autoPickupMatch[1], autoPickup: enabled });
       } catch (e) {
@@ -1859,9 +2140,310 @@ export class WorkbenchServer {
     });
   }
 
+  // fallbackCwd: folder recorded for terminals that are not running (defaults to the project folder).
+  _snapshotTerminals(fallbackCwd = null) {
+    return this.terminalManager.listInstances().map(inst => ({
+      id: inst.id,
+      profileId: inst.profileId,
+      name: inst.name || inst.label || inst.id,
+      cwd: this.terminalManager.terminals.get(inst.id)?.cwd || fallbackCwd || this.currentProjectCwd,
+      autoPickup: inst.autoPickup !== false
+    }));
+  }
+
+  _flushWorkspaceAutoSave() {
+    if (this._workspaceAutoSaveTimer) {
+      clearTimeout(this._workspaceAutoSaveTimer);
+      this._workspaceAutoSaveTimer = null;
+    }
+    const targetId = this._workspaceAutoSaveTargetId || this.activeWorkspaceId;
+    this._workspaceAutoSaveTargetId = null;
+    if (!targetId) return;
+    try {
+      const ws = this.store.getWorkspace(targetId);
+      if (ws) {
+        const snapshot = this._snapshotTerminals();
+        this.store.saveWorkspace({
+          ...ws,
+          terminals: snapshot,
+          updatedAt: Date.now()
+        });
+        logger.info('WORKSPACE:AUTO_SAVED', `Flushed terminal snapshot for workspace '${ws.name}' (${ws.id})`);
+      }
+    } catch (err) {
+      logger.warn('WORKSPACE:AUTO_SAVE_WARN', `Failed to flush auto-save workspace: ${err.message}`);
+    }
+  }
+
+  _scheduleWorkspaceAutoSave(workspaceId = null) {
+    const targetId = workspaceId || this.activeWorkspaceId;
+    if (!targetId) return;
+    this._workspaceAutoSaveTargetId = targetId;
+    if (this._workspaceAutoSaveTimer) {
+      clearTimeout(this._workspaceAutoSaveTimer);
+    }
+    this._workspaceAutoSaveTimer = setTimeout(() => {
+      this._workspaceAutoSaveTimer = null;
+      const idToSave = this._workspaceAutoSaveTargetId;
+      this._workspaceAutoSaveTargetId = null;
+      if (!idToSave) return;
+      try {
+        const ws = this.store.getWorkspace(idToSave);
+        if (ws) {
+          const snapshot = this._snapshotTerminals();
+          this.store.saveWorkspace({
+            ...ws,
+            terminals: snapshot,
+            updatedAt: Date.now()
+          });
+          logger.info('WORKSPACE:AUTO_SAVED', `Auto-saved terminal snapshot for active workspace '${ws.name}' (${ws.id})`);
+        }
+      } catch (err) {
+        logger.warn('WORKSPACE:AUTO_SAVE_WARN', `Failed to auto-save workspace: ${err.message}`);
+      }
+    }, 400);
+  }
+
+  async _cleanupAndRemoveInstance(termId, reason = 'Terminal closed by workspace switch') {
+    try {
+      await this.terminalManager.removeInstance(termId);
+    } catch (e) {}
+    this._releaseAgentPeer(termId, reason);
+    this.activity?.clear(termId);
+    this.usage?.forgetTerminal(termId);
+  }
+
+  async _openWorkspace(wsId) {
+    // 1. Immediately flush any pending auto-save for the current workspace before switching
+    this._flushWorkspaceAutoSave();
+
+    const ws = this.store.getWorkspace(wsId);
+    if (!ws) {
+      const err = new Error(`Workspace '${wsId}' not found`);
+      err.statusCode = 404;
+      err.code = 'ERR_WORKSPACE_NOT_FOUND';
+      throw err;
+    }
+
+    // Validate rootDir
+    const rawRootDir = ws.rootDir;
+    if (!rawRootDir || typeof rawRootDir !== 'string' || rawRootDir.includes('\0') || rawRootDir.includes('%00')) {
+      const err = new Error(`Workspace root directory is invalid: ${rawRootDir}`);
+      err.statusCode = 409;
+      err.code = 'ERR_INVALID_DIRECTORY';
+      throw err;
+    }
+    const resolved = path.resolve(rawRootDir);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      const err = new Error(`Workspace root directory does not exist or is inaccessible: ${resolved}`);
+      err.statusCode = 409;
+      err.code = 'ERR_DIRECTORY_NOT_FOUND';
+      throw err;
+    }
+    const realRootDir = fs.realpathSync(resolved);
+
+    // Authorize root
+    this.workspaceAuth.addAllowedRoot(realRootDir);
+    if (this.intercomService) {
+      this.intercomService.addAllowedRoot(realRootDir);
+    }
+
+    // Set CWD across services
+    this.currentProjectCwd = realRootDir;
+    this.terminalManager.setProjectCwd(realRootDir);
+    if (this.coordinatorService) {
+      this.coordinatorService.setProjectCwd(realRootDir);
+    }
+
+    // Update active workspace
+    this.activeWorkspaceId = ws.id;
+    this.store.setActiveWorkspace(ws.id);
+    if (this.intercomService) {
+      this.intercomService.setActiveWorkspaceId(ws.id);
+    }
+    ws.lastOpenedAt = Date.now();
+    this.store.saveWorkspace(ws);
+
+    const warnings = [];
+    const savedTerminals = Array.isArray(ws.terminals) ? ws.terminals : [];
+    const savedIds = new Set(savedTerminals.map(t => t.id));
+
+    // 1. Stop terminals not in workspace with complete cleanup
+    for (const [id] of this.terminalManager.terminals.entries()) {
+      if (!savedIds.has(id)) {
+        try {
+          await this.terminalManager.terminate(id);
+        } catch (e) {}
+        this._releaseAgentPeer(id, 'Terminal stopped by workspace switch');
+        this.activity?.clear(id);
+      }
+    }
+    // Remove extra instances not in workspace with full cleanup
+    for (const [id, inst] of Array.from(this.terminalManager.instances.entries())) {
+      if (!inst.primary && !savedIds.has(id)) {
+        await this._cleanupAndRemoveInstance(id, 'Terminal closed by workspace switch');
+      }
+    }
+
+    // 2. Recreate / spawn workspace terminals
+    for (const saved of savedTerminals) {
+      let targetCwd = realRootDir;
+      if (saved.cwd) {
+        try {
+          if (saved.cwd.includes('\0') || saved.cwd.includes('%00')) {
+            warnings.push(`Terminal "${saved.name || saved.id}" working directory contains invalid characters; defaulted to workspace root.`);
+          } else {
+            const cResolved = path.resolve(saved.cwd);
+            if (fs.existsSync(cResolved) && fs.statSync(cResolved).isDirectory()) {
+              const realCwd = fs.realpathSync(cResolved);
+              const rel = path.relative(realRootDir, realCwd);
+              const isUnderRoot = !rel.startsWith('..') && !path.isAbsolute(rel);
+              let isAuthorized = false;
+              if (!isUnderRoot) {
+                try { this.workspaceAuth.authorizeCwd(realCwd); isAuthorized = true; } catch (e) { isAuthorized = false; }
+              }
+              if (isUnderRoot || isAuthorized) {
+                targetCwd = realCwd;
+                this.workspaceAuth.addAllowedRoot(realCwd);
+                if (this.intercomService) this.intercomService.addAllowedRoot(realCwd);
+              } else {
+                warnings.push(`Terminal "${saved.name || saved.id}" working directory "${saved.cwd}" is outside the workspace root; defaulted to workspace root.`);
+              }
+            } else {
+              warnings.push(`Terminal "${saved.name || saved.id}" working directory "${saved.cwd}" does not exist; defaulted to workspace root.`);
+            }
+          }
+        } catch (e) {
+          warnings.push(`Terminal "${saved.name || saved.id}" working directory could not be resolved; defaulted to workspace root.`);
+        }
+      }
+
+      const isPrimary = saved.id === 'claude' || saved.id === 'gemini' || !!this.terminalManager.instances.get(saved.id)?.primary;
+
+      if (isPrimary) {
+        const inst = this.terminalManager.instances.get(saved.id);
+        if (inst && saved.name && saved.name !== inst.name) {
+          try {
+            this.terminalManager.renameInstance(saved.id, saved.name);
+          } catch (e) {
+            warnings.push(`Could not rename primary terminal '${saved.id}' to '${saved.name}': ${e.message}`);
+          }
+        }
+        if (typeof saved.autoPickup === 'boolean') {
+          this.terminalManager.setAutoPickup(saved.id, saved.autoPickup);
+        }
+        try {
+          await this.terminalManager.restartTerminal(saved.id, { cwd: targetCwd });
+        } catch (err) {
+          warnings.push(`Failed to start terminal '${saved.id}': ${err.message}`);
+        }
+      } else {
+        const profile = this.terminalManager.profileStore.get(saved.profileId);
+        if (!profile) {
+          warnings.push(`Profile "${saved.profileId}" for terminal "${saved.name || saved.id}" not found; skipped.`);
+          continue;
+        }
+
+        let instance = this.terminalManager.instances.get(saved.id);
+        if (instance) {
+          if (saved.name && saved.name !== instance.name) {
+            try {
+              this.terminalManager.renameInstance(saved.id, saved.name);
+            } catch (e) {
+              const suggested = this.terminalManager.suggestName(profile.name);
+              warnings.push(`Terminal name "${saved.name}" was taken; renamed to "${suggested}".`);
+              try { this.terminalManager.renameInstance(saved.id, suggested); } catch (err) {}
+            }
+          }
+          if (typeof saved.autoPickup === 'boolean') {
+            this.terminalManager.setAutoPickup(saved.id, saved.autoPickup);
+          }
+          try {
+            await this.terminalManager.restartTerminal(saved.id, { cwd: targetCwd });
+          } catch (err) {
+            warnings.push(`Failed to restart terminal '${saved.name || saved.id}': ${err.message}`);
+          }
+        } else {
+          let desiredName = saved.name || null;
+          if (desiredName) {
+            try {
+              this.terminalManager.validateName(desiredName);
+            } catch (e) {
+              const suggested = this.terminalManager.suggestName(profile.name);
+              warnings.push(`Terminal name "${desiredName}" was unavailable; renamed to "${suggested}".`);
+              desiredName = suggested;
+            }
+          }
+          try {
+            const created = this.terminalManager.createInstance({
+              id: saved.id,
+              profileId: saved.profileId,
+              name: desiredName
+            });
+            if (typeof saved.autoPickup === 'boolean') {
+              this.terminalManager.setAutoPickup(created.id, saved.autoPickup);
+            }
+            await this.terminalManager.startTerminal(created.id, { cwd: targetCwd });
+          } catch (e) {
+            warnings.push(`Failed to recreate terminal instance "${saved.name || saved.id}": ${e.message}`);
+          }
+        }
+      }
+    }
+
+    const updatedWs = this.store.getWorkspace(ws.id);
+    this.broadcastEvent('workspace_opened', { workspace: updatedWs, warnings });
+    this.broadcastEvent('workspace_changed', { projectCwd: realRootDir, activeWorkspace: updatedWs });
+    this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    if (this.intercomService) {
+      this.broadcastEvent('peer_status', this.intercomService.getPeers().map(peer => {
+        const i = this.terminalManager.getInstance(peer.agentId);
+        return i ? { ...peer, name: i.name, label: i.label, profileId: i.profileId, role: i.role } : peer;
+      }));
+    }
+
+    return {
+      success: true,
+      workspace: updatedWs,
+      warnings
+    };
+  }
+
+  async _closeWorkspace() {
+    this._flushWorkspaceAutoSave();
+
+    for (const [id] of this.terminalManager.terminals.entries()) {
+      try {
+        await this.terminalManager.terminate(id);
+      } catch (e) {}
+      this._releaseAgentPeer(id, 'Terminal stopped by workspace close');
+      this.activity?.clear(id);
+    }
+    for (const [id, inst] of Array.from(this.terminalManager.instances.entries())) {
+      if (!inst.primary) {
+        await this._cleanupAndRemoveInstance(id, 'Terminal closed by workspace close');
+      }
+    }
+    this.activeWorkspaceId = null;
+    this.store.setActiveWorkspace(null);
+    if (this.intercomService) {
+      this.intercomService.setActiveWorkspaceId(null);
+    }
+    this.broadcastEvent('workspace_closed', { timestamp: Date.now() });
+    this.broadcastEvent('workspace_changed', { projectCwd: this.cwd, activeWorkspace: null });
+    this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    if (this.intercomService) {
+      this.broadcastEvent('peer_status', this.intercomService.getPeers().map(peer => {
+        const i = this.terminalManager.getInstance(peer.agentId);
+        return i ? { ...peer, name: i.name, label: i.label, profileId: i.profileId, role: i.role } : peer;
+      }));
+    }
+  }
+
   async shutdown() {
     console.log('[WorkbenchServer] Shutting down server and all child processes...');
     this._recordSessionPairing();
+    this._flushWorkspaceAutoSave();
 
 
     if (this._geminiMcpHealthInterval) {
