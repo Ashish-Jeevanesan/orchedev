@@ -2,6 +2,15 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Saved workspaces.** Save a project folder together with the terminals you have open. Later, open it from the start screen or with **Switch** in the header: OrcheDev moves to that folder, starts the same terminals in their own folders and lists every task done in that workspace. A workspace saves itself as you open, close or rename terminals, and the header also has **Save**, **Save As…** and **Close**.
+
+### Changed
+- OrcheDev now starts with a blank start screen listing your saved workspaces. No terminals run until you open or create one.
+- Each new task records the workspace it was created in, so the task list shows the open workspace's work. Your existing tasks are kept when you upgrade.
+
 ## [0.3.1] - 2026-12-03
 
 ### Fixed
