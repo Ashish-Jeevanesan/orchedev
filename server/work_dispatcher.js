@@ -13,7 +13,7 @@
 import { logger } from './logger.js';
 import { DelegationState, TERMINAL_STATES } from './intercom_service.js';
 
-const PROMPT_GUARD = /(do you want to|allow (once|always|for this)|yes, and don't ask|\(y\/n\)|\[y\/n\]|apply this change|waiting for (your )?(approval|confirmation)|allow execution|trust this folder|press enter to continue|select an option|approve\?|confirm\?)/i;
+export const PROMPT_GUARD = /(do you want to|allow (once|always|for this)|yes, and don't ask|\(y\/n\)|\[y\/n\]|apply this change|waiting for (your )?(approval|confirmation)|allow execution|trust this folder|press enter to continue|select an option|approve\?|confirm\?)/i;
 
 export const DEFAULT_DISPATCH = Object.freeze({
   tickMs: 1500,
@@ -48,16 +48,19 @@ export class WorkDispatcher {
     this.timer = null;
     this.busy = new Set(); // terminal ids with an injection in flight
     this.enabled = true;
+    this.activity = null; // AgentActivity, set by the server: agent hooks say when it is busy
 
     this._onTransition = (evt) => this._handleTransition(evt);
     this._onAdviceRequested = (evt) => this._handleAdviceRequested(evt);
     this._onAdviceAnswered = (evt) => this._handleAdviceAnswered(evt);
+    this._onLateCompleted = (evt) => this._handleLateCompleted(evt);
   }
 
   start() {
     this.intercom.events.on('task:transition', this._onTransition);
     this.intercom.events.on('advice:requested', this._onAdviceRequested);
     this.intercom.events.on('advice:answered', this._onAdviceAnswered);
+    this.intercom.events.on('task:late_completed', this._onLateCompleted);
     this.timer = setInterval(() => this.tick().catch(err => {
       logger.error('DISPATCH:TICK_ERROR', `Dispatcher tick failed: ${err.message}`);
     }), this.opts.tickMs);
@@ -72,6 +75,7 @@ export class WorkDispatcher {
     this.intercom.events.off('task:transition', this._onTransition);
     this.intercom.events.off('advice:requested', this._onAdviceRequested);
     this.intercom.events.off('advice:answered', this._onAdviceAnswered);
+    this.intercom.events.off('task:late_completed', this._onLateCompleted);
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -110,6 +114,36 @@ export class WorkDispatcher {
       kind: 'report',
       message: this.buildReportMessage(task)
     });
+  }
+
+  /** The worker finished after the task had timed out: the parent still needs the result. */
+  _handleLateCompleted({ task }) {
+    if (!task || !task.lateCompletion) return;
+    if (!task.fromAgent || task.fromAgent === 'user' || !this._isAgentTerminal(task.fromAgent)) return;
+    if (task.lateReportQueuedAt) return;
+    task.lateReportQueuedAt = Date.now();
+    this.intercom._persist();
+    this._enqueue({
+      terminalId: task.fromAgent,
+      correlationId: task.correlationId,
+      kind: 'late_report',
+      message: this.buildLateReportMessage(task)
+    });
+  }
+
+  buildLateReportMessage(task) {
+    const late = task.lateCompletion;
+    const worker = this._label(task.toAgent);
+    const lines = [`[OrcheDev] Late report from ${worker} (${task.toAgent}) for task ${task.correlationId}: it was marked ${task.state} earlier, but ${worker} has now finished the work.`];
+    lines.push(`Task: ${truncate(task.instructions, 300)}`);
+    lines.push(`Summary: ${truncate(late.summary, 3000)}`);
+    lines.push(`Files changed: ${(late.modifiedFiles || []).join(', ') || 'none reported'}`);
+    if (late.testResults) {
+      const tests = typeof late.testResults === 'object' ? JSON.stringify(late.testResults) : String(late.testResults);
+      lines.push(`Tests: ${truncate(tests, 1200)}`);
+    }
+    lines.push('Please review this result and continue (ignore the earlier timeout report for this task).');
+    return lines.join('\n');
   }
 
   _handleAdviceRequested({ task, request }) {
@@ -167,6 +201,10 @@ export class WorkDispatcher {
       lines.push('Please review this result and continue.');
     } else {
       lines.push(`Reason: ${truncate(task.error || task.cancellationReason || 'not reported', 1500)}`);
+      if (task.lateCompletion) {
+        lines.push(`The worker still finished: ${truncate(task.lateCompletion.summary, 2000)}`);
+        lines.push(`Files changed: ${(task.lateCompletion.modifiedFiles || []).join(', ') || 'none reported'}`);
+      }
       lines.push('Decide whether to retry, change the plan, or tell the user.');
     }
     return lines.join('\n');
@@ -206,6 +244,8 @@ export class WorkDispatcher {
         return 'waiting inside a delegate call';
       }
     }
+    const hookBusy = this.activity ? this.activity.hookBlocker(terminalId) : null;
+    if (hookBusy) return hookBusy;
     const now = Date.now();
     if (now - act.lastOutputAt < this.opts.outputQuietMs) return 'terminal is busy (recent output)';
     if (now - act.lastUserInputAt < this.opts.userQuietMs) return 'user is typing';
@@ -249,11 +289,11 @@ export class WorkDispatcher {
       await this._inject(d.terminalId, d.message);
       this.store.markDelivered(d.id);
       const task = d.correlationId ? this.intercom.getDelegation(d.correlationId) : null;
-      if (task && d.kind === 'report') {
+      if (task && (d.kind === 'report' || d.kind === 'late_report')) {
         task.parentNotifiedAt = Date.now();
         this.intercom._persist();
       }
-      const type = d.kind === 'report' ? 'PARENT_NOTIFIED' : d.kind === 'advice_request' ? 'ADVICE_DELIVERED' : 'ADVICE_ANSWER_DELIVERED';
+      const type = d.kind === 'report' || d.kind === 'late_report' ? 'PARENT_NOTIFIED' : d.kind === 'advice_request' ? 'ADVICE_DELIVERED' : 'ADVICE_ANSWER_DELIVERED';
       this.intercom._emitEvent({
         eventType: type,
         correlationId: d.correlationId,

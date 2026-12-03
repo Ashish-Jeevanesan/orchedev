@@ -38,6 +38,7 @@ const SVG_ICONS = {
   workflow: '<rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/>',
   'pen-line': '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
   hourglass: '<path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
   moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
   history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>'
 };
@@ -49,7 +50,6 @@ export function getIcon(name, size = 14, className = 'icon-svg') {
 
 export function initIcons() {
   const iconTargets = {
-    'icon-logo': getIcon('workflow', 14),
     'btn-toggle-sidebar': getIcon('panel-left', 16),
     'btn-toggle-inspector': getIcon('panel-right', 16),
     'btn-settings': getIcon('settings', 16),
@@ -74,7 +74,7 @@ export function initIcons() {
     'btn-term-clear': getIcon('eraser', 14),
     'tag-isolated': `${getIcon('shield-check', 12)} Isolated`,
     'icon-sleep-mode': getIcon('moon', 13),
-    'btn-open-sessions': `${getIcon('history', 14)} Sessions`
+    'btn-open-sessions': `${getIcon('history', 14)}<span class="btn-text">Sessions</span>`
   };
 
   for (const [id, html] of Object.entries(iconTargets)) {

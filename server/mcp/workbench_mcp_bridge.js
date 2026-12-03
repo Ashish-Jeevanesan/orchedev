@@ -20,6 +20,8 @@ const AGENT_ID = (getArg('--agent', 'WORKBENCH_AGENT_ID', 'claude')).toLowerCase
 const PORT = Number(getArg('--port', 'WORKBENCH_PORT', 0));
 const TOKEN = getArg('--token', 'WORKBENCH_TOKEN', '');
 const BRIDGE_CWD = getArg('--cwd', 'WORKBENCH_PROJECT_CWD', process.cwd());
+// The terminal's name in OrcheDev ("Orion"); others address it by this name
+const AGENT_NAME = getArg('--name', 'WORKBENCH_AGENT_NAME', '') || AGENT_ID;
 const SESSION_ID = `mcp_${AGENT_ID}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
 // Role decides which tools this agent sees:
@@ -79,7 +81,14 @@ const mcpServer = new Server(
   {
     capabilities: {
       tools: {}
-    }
+    },
+    instructions: [
+      `You are "${AGENT_NAME}", an agent terminal in OrcheDev (terminal id: ${AGENT_ID}).`,
+      'OrcheDev runs several AI CLI terminals side by side; each one has a name such as Atlas or Orion.',
+      'When the user says to give work to a terminal by name (for example "send the design to Orion"), call delegate_task with toAgent set to that name.',
+      'Call discover_peers to see every terminal, its CLI, whether it is running, and what it is working on.',
+      CAN_WORK ? 'When OrcheDev tells you a task is waiting for you, claim it with claim_task and finish with report_task_completion or report_task_failure.' : ''
+    ].filter(Boolean).join(' ')
   }
 );
 
@@ -92,7 +101,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
   const tools = [
     {
       name: 'discover_peers',
-      description: 'Discover active AI agent peers registered in the local Workbench workspace.',
+      description: 'List the agent terminals in OrcheDev by name (e.g. Atlas, Orion), with their CLI, role, whether they are running, their folder, and what they are working on. Use these names with delegate_task.',
       inputSchema: {
         type: 'object',
         properties: {},
@@ -105,13 +114,13 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
     tools.push(
       {
         name: 'delegate_task',
-        description: 'Queue a task for another agent terminal in the Workbench (use discover_peers to see agent IDs, e.g. "gemini", "claude-2", "codex-1"). Tasks go into the target\'s durable FIFO queue and are picked up automatically when it is free. By default this returns immediately; when the work is done OrcheDev types a report (summary, files changed, tests) into this terminal, and if the worker needs a decision you will be asked here (answer with answer_worker). Set wait=true to block until the result instead.',
+        description: 'Queue a task for another agent terminal by its name (e.g. "Orion", "Atlas"; discover_peers lists them). Tasks go into the target\'s durable FIFO queue and are picked up automatically when it is free. By default this returns immediately; when the work is done OrcheDev types a report (summary, files changed, tests) into this terminal, and if the worker needs a decision you will be asked here (answer with answer_worker). Set wait=true to block until the result instead.',
         inputSchema: {
           type: 'object',
           properties: {
             toAgent: {
               type: 'string',
-              description: 'Agent ID of the target terminal (from discover_peers).'
+              description: 'Name of the target terminal, e.g. "Orion" (its id such as "gemini-2" also works).'
             },
             plan: {
               type: 'string',
@@ -335,11 +344,15 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
   try {
     if (name === 'discover_peers') {
       const peers = await coordinatorFetch('/api/intercom/peers');
+      let agents = null;
+      try {
+        agents = (await coordinatorFetch(`/api/agents?self=${encodeURIComponent(AGENT_ID)}`)).agents;
+      } catch (e) {}
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ peers }, null, 2)
+            text: JSON.stringify({ you: AGENT_NAME, agents, peers }, null, 2)
           }
         ]
       };
@@ -352,15 +365,15 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { plan, instructions, expectedFiles, timeoutSeconds } = toolArgs || {};
       const toAgent = name === 'delegate_to_gemini'
         ? 'gemini'
-        : String((toolArgs && toolArgs.toAgent) || '').trim().toLowerCase();
+        : String((toolArgs && toolArgs.toAgent) || '').trim().replace(/^@/, '');
       const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : 900000;
       // delegate_to_gemini keeps its historical blocking behaviour; delegate_task queues by default
       const wait = name === 'delegate_to_gemini' ? true : (toolArgs && toolArgs.wait === true);
 
-      if (!toAgent || !/^[a-z0-9_-]{1,40}$/.test(toAgent)) {
-        throw new Error('toAgent parameter is required and must be a valid agent ID (see discover_peers)');
+      if (!toAgent || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$/.test(toAgent)) {
+        throw new Error('toAgent is required: the name of the target terminal (see discover_peers)');
       }
-      if (toAgent === AGENT_ID) {
+      if (toAgent.toLowerCase() === AGENT_ID || toAgent.toLowerCase() === AGENT_NAME.toLowerCase()) {
         throw new Error('An agent cannot delegate a task to itself');
       }
       if (!instructions || typeof instructions !== 'string' || instructions.trim() === '') {

@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <title>OrcheDev — Agent Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/img/orchedev-icon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/img/favicon-32.png">
+  <link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
   <link rel="stylesheet" href="/vendor/xterm/xterm.css">
   <link rel="stylesheet" href="/css/workbench.css">
 </head>
@@ -14,7 +17,7 @@
     <div class="header-left">
       <button class="icon-btn" id="btn-toggle-sidebar" title="Show or hide the task sidebar (Ctrl+B)" aria-label="Toggle task sidebar" aria-pressed="true"></button>
       <div class="app-logo">
-        <span class="logo-icon" id="icon-logo"></span>
+        <img class="logo-icon" src="/img/orchedev-icon.svg" alt="" width="24" height="24">
         <span class="logo-title">OrcheDev</span>
         <span class="logo-badge">Local</span>
       </div>
@@ -29,20 +32,7 @@
     </div>
 
     <div class="header-center system-pills" role="status" aria-live="polite">
-      <div class="pill" id="pill-claude" title="Claude Code interactive terminal">
-        <span class="pill-dot"></span>
-        <span class="pill-label">Claude</span>
-        <span class="pill-val" id="val-claude">STOPPED</span>
-      </div>
-      <div class="pill" id="pill-gemini" title="Gemini CLI interactive terminal">
-        <span class="pill-dot"></span>
-        <span class="pill-label">Gemini</span>
-        <span class="pill-val" id="val-gemini">STOPPED</span>
-      </div>
-      <div class="pill pill-quiet" id="pill-persistence" title="Task history is persisted on disk">
-        <span class="pill-label">Storage</span>
-        <span class="pill-val highlight-green">DURABLE</span>
-      </div>
+      <div class="usage-pills" id="usage-pills" aria-label="Plan usage"></div>
       <button class="pill pill-warning" id="pill-approvals" style="display:none;" title="Review pending delegations">
         <span class="pill-dot blink"></span>
         <span class="pill-label">Approvals</span>
@@ -81,7 +71,7 @@
             </select>
           </div>
         </div>
-        <textarea id="task-prompt-input" class="textarea-input" placeholder="Describe the task for the selected agent. You'll approve it before it runs." aria-label="Task instructions"></textarea>
+        <textarea id="task-prompt-input" class="textarea-input" placeholder="Describe the task for the selected terminal. To split work, start lines with a name: @Orion analyse the logs, @Atlas draft the design. You approve each task before it runs." aria-label="Task instructions"></textarea>
         <div class="composer-footer">
           <span class="composer-hint" title="Ctrl+Enter sends · Up arrow recalls history"><kbd>Ctrl</kbd><kbd>&crarr;</kbd> to send</span>
           <button class="btn btn-primary" id="btn-dispatch-task" title="Dispatch task (Ctrl+Enter)">

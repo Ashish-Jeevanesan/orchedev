@@ -1438,6 +1438,8 @@ export class IntercomService {
         summary: task.lateCompletion.summary
       });
 
+      this.events.emit('task:late_completed', { task });
+
       this._emitEvent({
         eventType: 'TASK_LATE_COMPLETED',
         level: 'WARN',
@@ -1675,6 +1677,17 @@ export class IntercomService {
       else if (task.state === DelegationState.CLAIMED || task.state === DelegationState.RUNNING) {
         // Time spent waiting for the parent's advice does not count against the worker
         if (task.adviceStatus === 'PENDING') continue;
+        // Nor does time the worker spends waiting for the human (a permission prompt or a
+        // question on its screen): a locked PC must not time the task out.
+        const waitingOnHuman = this.waitingOnHuman ? !!this.waitingOnHuman(task) : false;
+        if (waitingOnHuman) {
+          if (!task.humanWaitSince) task.humanWaitSince = now;
+          continue;
+        }
+        if (task.humanWaitSince) {
+          task.pausedMs = (task.pausedMs || 0) + (now - task.humanWaitSince);
+          task.humanWaitSince = null;
+        }
         const budget = task.executionTimeoutMs || this.timeouts.executionTimeoutMs;
         const elapsed = now - (task.startedAt || task.claimTime || task.createdAt) - (task.pausedMs || 0);
         if (elapsed > budget) {

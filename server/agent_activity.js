@@ -1,0 +1,170 @@
+// server/agent_activity.js
+// What each terminal is doing right now, for the tab glow and tooltips:
+//   working  - the agent is busy (thinking, running tools, printing)
+//   waiting  - it needs you: a permission prompt, a question, or a decision about a task
+//   idle     - ready for input
+//   stopped  - the process is not running
+//
+// Signals, best first:
+//   1. Agent hooks (Claude Code: UserPromptSubmit / PreToolUse / PostToolUse / Notification /
+//      Stop), sent by server/hooks/agent_hook.mjs to POST /api/agent-events.
+//   2. Workbench state: a task waiting on your answer, a Gemini permission prompt OrcheDev escalated.
+//   3. The terminal itself: recent output that wasn't just your typing echoed back, and
+//      permission-style prompts visible at the bottom of the screen.
+
+import { PROMPT_GUARD } from './work_dispatcher.js';
+
+const OUTPUT_WORKING_MS = 2500; // output this recent means the agent is busy
+const ECHO_WINDOW_MS = 1200;    // output this soon after a keystroke is just the echo
+const SCREEN_TAIL_CHARS = 700;  // only the bottom of the screen counts for prompts
+const HOOK_STALE_MS = 10 * 60 * 1000;
+
+export class AgentActivity {
+  constructor({ terminalManager, intercom, broadcast = null, extraWaiting = null, now = () => Date.now() }) {
+    this.terminals = terminalManager;
+    this.intercom = intercom;
+    this.broadcast = broadcast;
+    this.extraWaiting = extraWaiting; // (id) => reason string | null
+    this.now = now;
+    this.hooks = new Map(); // id -> { state, reason, at }
+    this.last = new Map();  // id -> computed snapshot (for change detection)
+    this.timer = null;
+  }
+
+  start(intervalMs = 1000) {
+    this.timer = setInterval(() => this.tick(), intervalMs);
+    this.timer.unref?.();
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** Map an agent hook event to a state. Returns true when it was recognised. */
+  recordHook(id, { event, message = '', notificationType = '', endsWithQuestion = false } = {}) {
+    const at = this.now();
+    let next = null;
+    switch (event) {
+      case 'UserPromptSubmit':
+      case 'PreToolUse':
+      case 'PostToolUse':
+      case 'SubagentStart':
+        next = { state: 'working', reason: 'Working' };
+        break;
+      case 'Notification': {
+        const type = String(notificationType || '').toLowerCase();
+        const msg = String(message || '').trim();
+        if (type === 'idle_prompt' || /waiting for your input/i.test(msg)) {
+          // Claude finished and is idle; keep a pending question if there was one
+          const prev = this.hooks.get(id);
+          next = prev && prev.state === 'waiting' ? prev : { state: 'idle', reason: 'Ready for your next message' };
+        } else if (type === 'elicitation_dialog') {
+          next = { state: 'waiting', reason: msg || 'Asked you a question' };
+        } else {
+          next = { state: 'waiting', reason: msg || 'Needs your permission' };
+        }
+        break;
+      }
+      case 'Stop':
+        next = endsWithQuestion
+          ? { state: 'waiting', reason: 'Asked you a question' }
+          : { state: 'idle', reason: 'Finished, ready for your next message' };
+        break;
+      case 'SessionStart':
+        next = { state: 'idle', reason: 'Ready' };
+        break;
+      default:
+        return false;
+    }
+    this.hooks.set(id, { ...next, at });
+    this.tick();
+    return true;
+  }
+
+  clear(id) {
+    this.hooks.delete(id);
+    this.last.delete(id);
+  }
+
+  compute(id) {
+    const now = this.now();
+    const act = this.terminals.getActivity(id);
+    if (!act || act.status !== 'RUNNING') {
+      this.hooks.delete(id);
+      return { state: 'stopped', reason: act ? `Process ${String(act.status || '').toLowerCase()}` : 'Not started' };
+    }
+
+    const task = this.intercom ? this.intercom.getActiveTask(id) : null;
+    const onTask = task ? ` · task ${task.correlationId}` : '';
+
+    // A task this terminal is working on is waiting for *your* answer (asked via ask_parent)
+    if (task && task.adviceStatus === 'PENDING' && task.fromAgent === 'user') {
+      return { state: 'waiting', reason: `Asked you a question about ${task.correlationId} (answer it in the inspector)`, task: task.correlationId };
+    }
+    const extra = this.extraWaiting ? this.extraWaiting(id) : null;
+    if (extra) return { state: 'waiting', reason: extra, task: task?.correlationId || null };
+
+    const recentOutput = act.lastOutputAt && now - act.lastOutputAt < OUTPUT_WORKING_MS
+      && (act.lastOutputAt - (act.lastUserInputAt || 0)) > ECHO_WINDOW_MS;
+
+    const hook = this.hooks.get(id);
+    if (hook && now - hook.at < HOOK_STALE_MS) {
+      // Hooks are authoritative, except that typing after a question means you answered it
+      if (hook.state === 'waiting' && act.lastUserInputAt > hook.at && recentOutput) {
+        return { state: 'working', reason: `Working${onTask}`, task: task?.correlationId || null, source: 'hook' };
+      }
+      return { state: hook.state, reason: hook.state === 'working' ? `${hook.reason}${onTask}` : hook.reason, task: task?.correlationId || null, source: 'hook' };
+    }
+
+    if (recentOutput) {
+      return { state: 'working', reason: `Working${onTask}`, task: task?.correlationId || null, source: 'screen' };
+    }
+    const tail = this.terminals.getScreenTail(id, SCREEN_TAIL_CHARS);
+    if (PROMPT_GUARD.test(tail)) {
+      return { state: 'waiting', reason: 'Waiting for your answer to a prompt in the terminal', task: task?.correlationId || null, source: 'screen' };
+    }
+    if (task) {
+      return { state: 'working', reason: `On task ${task.correlationId} (quiet)`, task: task.correlationId, source: 'task' };
+    }
+    return { state: 'idle', reason: 'Idle', source: 'screen' };
+  }
+
+  snapshot() {
+    const out = {};
+    for (const inst of this.terminals.listInstances()) {
+      out[inst.id] = this.compute(inst.id);
+    }
+    return out;
+  }
+
+  tick() {
+    const snap = this.snapshot();
+    let changed = false;
+    for (const [id, s] of Object.entries(snap)) {
+      const prev = this.last.get(id);
+      if (!prev || prev.state !== s.state || prev.reason !== s.reason) {
+        changed = true;
+        this.last.set(id, { ...s, since: prev && prev.state === s.state ? prev.since : this.now() });
+      }
+      snap[id] = this.last.get(id);
+    }
+    for (const id of [...this.last.keys()]) {
+      if (!(id in snap)) {
+        this.last.delete(id);
+        changed = true;
+      }
+    }
+    if (changed && this.broadcast) this.broadcast('agent_activity', snap);
+    return snap;
+  }
+
+  /** Busy/waiting according to hooks; used by the dispatcher to avoid typing into a busy agent. */
+  hookBlocker(id) {
+    const hook = this.hooks.get(id);
+    if (!hook || this.now() - hook.at >= HOOK_STALE_MS) return null;
+    if (hook.state === 'working') return 'agent is working';
+    if (hook.state === 'waiting') return `agent is waiting for you (${hook.reason})`;
+    return null;
+  }
+}

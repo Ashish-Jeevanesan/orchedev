@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" alt="OrcheDev" width="112"></p>
+
 # OrcheDev
 
 **Orchestrate with control. Execute with confidence.**
@@ -17,7 +19,11 @@ AI coding agents are powerful, but coordinating several of them safely is hard. 
 - **Independent review:** the delegating agent gets a report and can inspect the worker's changes.
 - **Local-first:** the server binds to loopback only, uses a per-session token, and keeps all data on your machine.
 
-## Quick start
+## Download
+
+Installers for Windows (`.exe`) and Apple Silicon Macs (`.dmg`) are on the [Releases page](https://github.com/Ashish-Jeevanesan/orchedev/releases/latest). The desktop app updates itself when a new release is published (see [Desktop app](#desktop-app-windows-and-macos)).
+
+## Quick start (from source)
 
 ```bash
 npm install
@@ -77,6 +83,17 @@ Next to the primary Claude Code and Gemini CLI sessions, the **+ New** button op
 
 ![New terminal dialog](docs/screenshots/new-terminal.png)
 
+## Names, activity and usage
+
+- **Names:** each terminal has a name (Atlas, Orion, …). You choose it when you open the terminal, and can rename any terminal by double-clicking or right-clicking its tab. Tell Claude "send the design to Orion and the analysis to Atlas" and it delegates by name. In the task box, lines starting with `@Orion` / `@Atlas` become separate tasks.
+- **Activity:** a tab pulses blue while that terminal is working. It glows sunset amber when it is waiting for you; hover over it to see why (for example "Needs your permission to run: npm test" or "Asked you a question").
+- **Usage:** the header shows plan usage per provider:
+  - Claude: 5-hour and weekly %, with reset times
+  - Codex: 5-hour and weekly %
+  - Gemini: estimated % of today's requests, against the daily limit set in **Settings**
+
+  A tab's tooltip also shows how full its context window is.
+
 ## Work queue
 
 The queue lives in a local SQLite database, `data/orchedev.db`, which is created on first start and resumed after restarts. Set `WORKBENCH_DB_PATH` to store it elsewhere, for example outside a cloud-synced folder. It holds tasks, a per-task event log, and an outbox of notifications that have not yet been delivered.
@@ -111,6 +128,9 @@ The interface follows your system's light or dark setting. The task and inspecto
 - `server/intercom_service.js`: the task state machine (approval → queue → claim → run → complete or fail), advice, and recovery.
 - `server/work_store.js` and `server/work_dispatcher.js`: the durable SQLite queue and the dispatcher that wakes idle workers and delivers reports.
 - `server/mcp/workbench_mcp_bridge.js`: the MCP stdio bridge each agent CLI talks to.
+- `server/agent_activity.js` and `server/hooks/agent_hook.mjs`: what each terminal is doing (working, waiting for you, idle), from Claude Code hooks or the terminal screen.
+- `server/usage_tracker.js`: plan usage per provider for the header meters.
+- `src-tauri/`: the desktop app shell (Rust, Tauri 2) and its updater.
 - `public/`: the web UI (xterm.js terminals, task composer, inspector, activity feed).
 
 MCP configuration never touches your project folder. Claude Code gets a per-terminal config file in the OS temp folder. Gemini CLI gets one entry per terminal in `~/.gemini/settings.json`, which is restored automatically if Gemini rewrites that file. On shutdown only OrcheDev's own entries are removed.
@@ -121,6 +141,8 @@ MCP configuration never touches your project folder. Claude Code gets a per-term
 npm run test:all     # core, UI, terminals, MCP bridge, plug-and-play, work queue, acceptance
 npm run test:queue   # durable queue, auto pickup, advice, reports, restart resume
 npm run test:pnp     # terminal profiles and multi-terminal wiring
+npm run test:names   # terminal names, rename, delegating by name, @name lines
+npm run test:activity # tab activity states, usage meters, late reports
 ```
 
 Some legacy suites (`tests/run_all_tests.js`, acceptance suites 3 and 4) drive headless Gemini or Claude sessions. They need working CLI authentication, for example `GOOGLE_CLOUD_PROJECT` for some Gemini accounts.

@@ -74,6 +74,8 @@ export class TerminalViewController {
   init() {
     for (const id of PRIMARY_IDS) {
       this._initTerminal(id);
+      const btn = document.getElementById(`tab-${id}`);
+      if (btn) this._bindTabRename(btn, id);
     }
     this.switchTab('claude');
     this.loadProfiles();
@@ -211,6 +213,7 @@ export class TerminalViewController {
         this.closeTerminal(id);
       };
       closeEl.addEventListener('click', doClose);
+      this._bindTabRename(btn, id);
       closeEl.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') doClose(e);
       });
@@ -218,6 +221,7 @@ export class TerminalViewController {
     }
 
     this._initTerminal(id);
+    this._renderTabActivity(id);
     return sess;
   }
 
@@ -299,6 +303,11 @@ export class TerminalViewController {
     }));
     options.push({ value: CUSTOM, label: '+ Add custom terminal profile…' });
     const firstAvailable = this.profiles.find(p => p.available !== false);
+    let suggested = '';
+    try {
+      const r = await fetch(`/api/terminals/suggest-name?profileId=${encodeURIComponent(firstAvailable ? firstAvailable.id : '')}`, { headers: { 'X-Session-Token': this.token } });
+      if (r.ok) suggested = (await r.json()).name || '';
+    } catch (e) {}
 
     const values = await dialogService.form({
       title: 'Open New Terminal',
@@ -314,8 +323,10 @@ export class TerminalViewController {
         },
         {
           name: 'label',
-          label: 'Tab label (optional)',
-          placeholder: 'e.g. Claude reviewer'
+          label: 'Name',
+          value: suggested,
+          placeholder: 'e.g. Orion',
+          help: 'You and the other agents address this terminal by its name, for example "send the design to Orion".'
         }
       ],
       onChange: (vals, root) => {
@@ -401,7 +412,7 @@ export class TerminalViewController {
       const res = await fetch('/api/terminals', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
-        body: JSON.stringify({ profileId, label: label || undefined })
+        body: JSON.stringify({ profileId, name: label || undefined })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -409,7 +420,7 @@ export class TerminalViewController {
       this._ensureDynamicSession(data);
       this.switchTab(data.id);
       this._emitAgentsChanged();
-      this._toast(`Opened terminal ${data.label}`, 'success');
+      this._toast(`Opened ${data.name || data.label}`, 'success');
       return data;
     } catch (err) {
       this._toast(`Could not open terminal: ${err.message}`, 'error');
@@ -423,7 +434,7 @@ export class TerminalViewController {
       .filter(s => s && s.integration && s.integration !== 'none')
       .map(s => ({
         id: s.id,
-        label: s.label || s.id,
+        label: s.name || s.label || s.id,
         status: s.status,
         mcpStatus: this.peerStatuses[s.id] ? this.peerStatuses[s.id].status : 'OFFLINE'
       }));
@@ -636,6 +647,14 @@ export class TerminalViewController {
       const sess = PRIMARY_IDS.includes(id) ? this.sessions[id] : this._ensureDynamicSession(status);
       if (!sess) continue;
       if (status.integration) sess.integration = status.integration;
+      const displayName = status.name || status.label;
+      if (displayName) {
+        sess.label = displayName;
+        const labelEl = document.getElementById(`tab-${id}`)?.querySelector?.('.tab-label');
+        if (labelEl && labelEl.textContent !== displayName) labelEl.textContent = displayName;
+        const pillLabel = document.getElementById(`pill-${id}`)?.querySelector?.('.pill-label');
+        if (pillLabel && pillLabel.textContent !== displayName) pillLabel.textContent = displayName;
+      }
       sess.isRunning = (status.status === 'RUNNING');
       sess.pid = status.pid;
       sess.cwd = status.cwd;
@@ -670,6 +689,74 @@ export class TerminalViewController {
 
     this._renderQueueMeta();
     this._emitAgentsChanged();
+  }
+
+  /** Activity per terminal from the server: { id: { state, reason, since } }. */
+  updateActivity(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    this.activity = { ...(this.activity || {}), ...snapshot };
+    for (const id of Object.keys(this.sessions)) this._renderTabActivity(id);
+  }
+
+  /** Per-terminal context-window use, from the usage meters. */
+  setContextUsage(context) {
+    this.contextUsage = context || {};
+    for (const id of Object.keys(this.sessions)) this._renderTabActivity(id);
+  }
+
+  /** Double-click (or right-click) a tab to rename that terminal. */
+  _bindTabRename(btn, id) {
+    const open = (e) => {
+      if (e.target.closest('.tab-close')) return;
+      e.preventDefault();
+      this.renameTerminal(id);
+    };
+    btn.addEventListener('dblclick', open);
+    btn.addEventListener('contextmenu', open);
+  }
+
+  async renameTerminal(id) {
+    const current = (this.statuses[id] && (this.statuses[id].name || this.statuses[id].label)) || this.sessions[id]?.label || id;
+    const name = await dialogService.prompt({
+      title: 'Rename Terminal',
+      message: `Agents and you address this terminal by its name, for example "send the analysis to ${current}". Its queue and history stay the same.`,
+      placeholder: 'e.g. Orion',
+      defaultValue: current,
+      confirmText: 'Rename',
+      icon: 'edit'
+    });
+    if (!name || name.trim() === current) return;
+    try {
+      const res = await fetch(`/api/terminals/${encodeURIComponent(id)}/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+        body: JSON.stringify({ name: name.trim() })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      this._toast(`Renamed to ${data.name}`, 'success');
+    } catch (err) {
+      this._toast(`Could not rename: ${err.message}`, 'error');
+    }
+  }
+
+  _renderTabActivity(id) {
+    const btn = typeof document !== 'undefined' ? document.getElementById(`tab-${id}`) : null;
+    if (!btn) return;
+    const a = (this.activity || {})[id] || { state: 'stopped', reason: 'Not started' };
+    const state = ['working', 'waiting', 'idle', 'stopped'].includes(a.state) ? a.state : 'idle';
+    for (const s of ['working', 'waiting', 'idle', 'stopped']) btn.classList.toggle(`act-${s}`, s === state);
+    btn.dataset.activity = state;
+    const sess = this.sessions[id];
+    const name = sess && sess.label ? sess.label : id;
+    const headline = state === 'working' ? 'Working' : state === 'waiting' ? 'Waiting for you' : state === 'idle' ? 'Idle' : 'Not running';
+    const ctx = (this.contextUsage || {})[id];
+    const lines = [`${name}: ${headline}`];
+    if (a.reason && a.reason !== headline && a.reason !== 'Idle') lines.push(a.reason);
+    if (a.since && state !== 'stopped') lines.push(`Since ${new Date(a.since).toLocaleTimeString()}`);
+    if (ctx && ctx.pct !== null && ctx.pct !== undefined) lines.push(`Context window: ${Math.round(ctx.pct)}% used`);
+    btn.title = lines.join('\n');
+    btn.setAttribute('aria-description', lines.join('. '));
   }
 
   updatePeerStatuses(peers) {

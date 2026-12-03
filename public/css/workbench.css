@@ -711,13 +711,9 @@ kbd {
 .logo-icon {
   width: 24px;
   height: 24px;
-  border-radius: 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #fff;
-  background: linear-gradient(145deg, #3b82f6, #6d5ef8);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  display: block;
+  flex-shrink: 0;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.18));
 }
 
 .logo-title {
@@ -2681,4 +2677,168 @@ body.no-transition *::after {
 #btn-gemini-sleep-mode.active:hover:not(:disabled) {
   background: var(--warning);
   color: var(--text-on-accent);
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+   Terminal tab activity: working (pulsing accent glow), waiting for you
+   (steady sunset-amber glow), idle and stopped (no glow)
+   ────────────────────────────────────────────────────────────────────────── */
+
+.tab-btn {
+  position: relative;
+  --act-color: transparent;
+}
+
+.tab-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  /* Inset glow: the tab strip scrolls horizontally and would clip an outer shadow */
+  box-shadow: inset 0 0 0 1px var(--act-color), inset 0 0 12px 0 var(--act-color);
+  opacity: 0;
+  transition: opacity var(--dur-med) var(--ease-out);
+}
+
+.tab-btn.act-working {
+  --act-color: rgba(10, 132, 255, 0.75);
+}
+
+.tab-btn.act-working::after {
+  animation: tab-working-pulse 1.6s ease-in-out infinite;
+}
+
+.tab-btn.act-waiting {
+  --act-color: rgba(255, 159, 10, 0.95);
+  color: #ffd27a;
+  background: rgba(255, 159, 10, 0.14);
+}
+
+.tab-btn.act-waiting::after {
+  opacity: 1;
+  animation: tab-waiting-breathe 2.4s ease-in-out infinite;
+}
+
+.tab-btn.act-waiting.active {
+  background: rgba(255, 159, 10, 0.22);
+}
+
+/* A small marker before the label, so the state is not conveyed by colour alone */
+.tab-btn.act-working .tab-label::before,
+.tab-btn.act-waiting .tab-label::before {
+  display: inline-block;
+  margin-right: 5px;
+  font-size: 9px;
+  vertical-align: 1px;
+}
+
+.tab-btn.act-working .tab-label::before {
+  content: "\25CF";
+  color: #4aa8ff;
+  animation: tab-dot-blink 1.2s ease-in-out infinite;
+}
+
+.tab-btn.act-waiting .tab-label::before {
+  content: "\25B2";
+  color: #ffb340;
+}
+
+@keyframes tab-working-pulse {
+  0%, 100% { opacity: 0.15; }
+  50% { opacity: 0.9; }
+}
+
+@keyframes tab-waiting-breathe {
+  0%, 100% { box-shadow: inset 0 0 0 1px var(--act-color), inset 0 0 6px 0 var(--act-color); }
+  50% { box-shadow: inset 0 0 0 1px var(--act-color), inset 0 0 16px 1px var(--act-color); }
+}
+
+@keyframes tab-dot-blink {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-btn.act-working::after { animation: none; opacity: 0.7; }
+  .tab-btn.act-waiting::after { animation: none; }
+  .tab-btn.act-working .tab-label::before { animation: none; opacity: 1; }
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+   Plan usage meters (header)
+   ────────────────────────────────────────────────────────────────────────── */
+
+.usage-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-pills[hidden] {
+  display: none;
+}
+
+.usage-pill {
+  gap: 8px;
+  cursor: default;
+}
+
+.usage-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-window {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.usage-bar {
+  position: relative;
+  width: 34px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--neutral-soft);
+  overflow: hidden;
+  box-shadow: inset 0 0 0 0.5px var(--separator);
+}
+
+.usage-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 3px;
+  background: var(--success);
+  transition: width var(--dur-med) var(--ease-out), background-color var(--dur-med) var(--ease-out);
+}
+
+.usage-pct {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-main);
+  min-width: 28px;
+}
+
+.usage-meter.usage-warn .usage-fill { background: var(--warning); }
+.usage-meter.usage-critical .usage-fill { background: var(--danger); }
+.usage-meter.usage-critical .usage-pct { color: var(--danger); }
+.usage-pill.usage-critical { background: var(--danger-soft); }
+
+@media (max-width: 1360px) {
+  .usage-window { display: none; }
+  .usage-bar { width: 26px; }
+}
+
+/* Header: right-hand controls never overlap; text labels collapse to icons when narrow */
+.header-right > * {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1600px) {
+  #sleep-mode-label,
+  #btn-open-sessions .btn-text {
+    display: none;
+  }
 }

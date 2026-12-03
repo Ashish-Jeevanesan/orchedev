@@ -35,6 +35,19 @@ export function stripAnsi(str) {
 export const MAX_TERMINAL_INSTANCES = 16;
 const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
+// Names are how you and the agents address a terminal ("send the design to Orion").
+// Each terminal keeps a fixed id internally (queue, database, sessions); the name can change.
+export const NAME_POOL = Object.freeze([
+  'Atlas', 'Orion', 'Vega', 'Lyra', 'Nova', 'Sirius', 'Altair', 'Rigel', 'Deneb', 'Polaris',
+  'Castor', 'Pollux', 'Aquila', 'Draco', 'Cygnus', 'Hydra', 'Electra', 'Mira', 'Juno', 'Talos'
+]);
+const NAME_RE = /^[A-Za-z][A-Za-z0-9 _.-]{0,31}$/;
+const PRIMARY_DEFAULT_NAMES = Object.freeze({ claude: 'Claude', gemini: 'Gemini' });
+
+export function normalizeName(name) {
+  return String(name || '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+}
+
 export class TerminalInstanceError extends Error {
   constructor(message, code = 'ERR_TERMINAL_INSTANCE', status = 400) {
     super(message);
@@ -81,10 +94,12 @@ export class TerminalManager {
     this._geminiServerNamesWritten = new Set();
     for (const [id, def] of Object.entries(PRIMARY_TERMINALS)) {
       const profile = this.profileStore.get(def.profileId);
+      const name = this._storedPrimaryName(id) || PRIMARY_DEFAULT_NAMES[id] || def.label;
       this.instances.set(id, {
         id,
         profileId: def.profileId,
-        label: def.label,
+        name,
+        label: name,
         integration: profile.integration,
         role: def.role,
         primary: true,
@@ -94,6 +109,79 @@ export class TerminalManager {
     }
     for (const inst of this.instances.values()) inst.autoPickup = this._loadAutoPickup(inst.id);
     this._restoreInstances();
+  }
+
+  _storedPrimaryName(id) {
+    if (!this.store) return null;
+    try {
+      const n = normalizeName(this.store.getSetting(`terminalName.${id}`, null));
+      return NAME_RE.test(n) ? n : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Lower-case key used for uniqueness and lookups. */
+  _nameKey(name) {
+    return normalizeName(name).replace(/^@/, '').toLowerCase();
+  }
+
+  /** Throws unless `name` is valid and not used by another terminal. Returns the cleaned name. */
+  validateName(name, exceptId = null) {
+    const clean = normalizeName(name).replace(/^@/, '');
+    if (!NAME_RE.test(clean)) {
+      throw new TerminalInstanceError('Names start with a letter and use up to 32 letters, digits, spaces, dots, dashes or underscores', 'ERR_INVALID_NAME', 400);
+    }
+    const key = clean.toLowerCase();
+    for (const inst of this.instances.values()) {
+      if (inst.id === exceptId) continue;
+      if ((inst.name || inst.label || '').toLowerCase() === key || inst.id === key) {
+        throw new TerminalInstanceError(`The name '${clean}' is already used by another terminal`, 'ERR_NAME_TAKEN', 409);
+      }
+    }
+    return clean;
+  }
+
+  /** First unused name from the pool (or "<Profile> N" once the pool runs out). */
+  suggestName(profileName = 'Agent') {
+    const used = new Set([...this.instances.values()].map(i => (i.name || i.label || '').toLowerCase()));
+    const free = NAME_POOL.find(n => !used.has(n.toLowerCase()));
+    if (free) return free;
+    for (let i = 2; i < 1000; i++) {
+      const candidate = `${String(profileName).replace(/[^A-Za-z0-9 _.-]/g, '').trim() || 'Agent'} ${i}`;
+      if (!used.has(candidate.toLowerCase())) return candidate;
+    }
+    return `Agent ${Date.now() % 100000}`;
+  }
+
+  /**
+   * Find a terminal from what a person or agent wrote: its name ("Orion", "@orion", any case)
+   * or its id ("gemini-2"). Returns the instance or null.
+   */
+  resolveAgent(ref) {
+    const key = this._nameKey(ref);
+    if (!key) return null;
+    if (this.instances.has(key)) return this.instances.get(key);
+    for (const inst of this.instances.values()) {
+      if ((inst.name || inst.label || '').toLowerCase() === key) return inst;
+    }
+    return null;
+  }
+
+  renameInstance(id, newName) {
+    const inst = this._requireInstance(id);
+    const name = this.validateName(newName, id);
+    const previous = inst.name;
+    inst.name = name;
+    inst.label = name;
+    if (this.store) {
+      try {
+        if (inst.primary) this.store.setSetting(`terminalName.${id}`, name);
+        else this.store.saveTerminal({ id, profileId: inst.profileId, label: name, createdAt: inst.createdAt, autoPickup: inst.autoPickup !== false });
+      } catch (e) {}
+    }
+    logger.info('TERMINAL:RENAMED', `Terminal '${id}' renamed from '${previous}' to '${name}'`, { id, previous, name });
+    return inst;
   }
 
   _loadAutoPickup(id) {
@@ -121,10 +209,17 @@ export class TerminalManager {
         logger.warn('TERMINAL:RESTORE_SKIPPED', `Could not restore terminal '${t.id}' (profile '${t.profileId}' missing)`);
         continue;
       }
+      let name = normalizeName(t.label);
+      try {
+        name = this.validateName(name, t.id);
+      } catch (e) {
+        name = this.suggestName(profile.name); // older labels like "Claude Code #2" become a proper name
+      }
       this.instances.set(t.id, {
         id: t.id,
         profileId: profile.id,
-        label: t.label || `${profile.name}`,
+        name,
+        label: name,
         integration: profile.integration,
         role: 'both',
         primary: false,
@@ -239,7 +334,7 @@ export class TerminalManager {
     return this.listInstances().filter(i => AGENT_INTEGRATIONS.includes(i.integration));
   }
 
-  createInstance({ profileId, label = null } = {}) {
+  createInstance({ profileId, label = null, name = null } = {}) {
     const profile = this.profileStore.get(profileId);
     if (!profile) {
       throw new TerminalInstanceError(`Unknown terminal profile '${profileId}'`, 'ERR_UNKNOWN_PROFILE', 404);
@@ -264,12 +359,13 @@ export class TerminalManager {
       throw new TerminalInstanceError(`Generated terminal id '${id}' is invalid`);
     }
 
-    let cleanLabel = typeof label === 'string' ? label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40) : '';
-    if (!cleanLabel) cleanLabel = `${profile.name} #${n}`;
+    const requested = normalizeName(name || label || '');
+    const cleanLabel = requested ? this.validateName(requested) : this.suggestName(profile.name);
 
     const instance = {
       id,
       profileId: profile.id,
+      name: cleanLabel,
       label: cleanLabel,
       integration: profile.integration,
       role: 'both',
@@ -329,6 +425,8 @@ export class TerminalManager {
       '--token', this.sessionToken,
       '--cwd', resolvedCwd
     ];
+    const inst = this.instances.get(id);
+    if (inst && inst.name) args.push('--name', inst.name);
     if (role && role !== 'auto') {
       args.push('--role', role);
     }
@@ -340,6 +438,44 @@ export class TerminalManager {
   _claudeConfigPath(id) {
     const fileName = id === 'claude' ? 'orchedev_claude_mcp_config.json' : `orchedev_claude_mcp_config_${id}.json`;
     return path.join(os.tmpdir(), fileName);
+  }
+
+  _claudeSettingsPath(id) {
+    const fileName = id === 'claude' ? 'orchedev_claude_settings.json' : `orchedev_claude_settings_${id}.json`;
+    return path.join(os.tmpdir(), fileName);
+  }
+
+  /** Command line for the activity/usage relay (forward slashes: safe in bash, cmd and PowerShell). */
+  _hookCommand(id, extra) {
+    const q = (p) => `"${String(p).replace(/\\/g, '/')}"`;
+    const script = path.join(__serverDir, 'hooks', 'agent_hook.mjs');
+    return `${q(process.execPath)} ${q(script)} --agent ${id} --port ${this.workbenchPort} --token ${this.sessionToken} ${extra}`;
+  }
+
+  /**
+   * Extra Claude Code settings layered on top of the user's own (claude --settings):
+   * hooks that report working / waiting / idle, and a statusLine relay that reports plan
+   * usage and then shows the user's own status line unchanged.
+   */
+  _writeClaudeSettings(id) {
+    const settingsPath = this._claudeSettingsPath(id);
+    const hook = (event) => [{ hooks: [{ type: 'command', command: this._hookCommand(id, `--event ${event}`), timeout: 5 }] }];
+    const toolHook = (event) => [{ matcher: '*', hooks: [{ type: 'command', command: this._hookCommand(id, `--event ${event}`), timeout: 5 }] }];
+    const settings = {
+      hooks: {
+        SessionStart: hook('SessionStart'),
+        UserPromptSubmit: hook('UserPromptSubmit'),
+        PreToolUse: toolHook('PreToolUse'),
+        PostToolUse: toolHook('PostToolUse'),
+        Notification: hook('Notification'),
+        Stop: hook('Stop')
+      },
+      statusLine: { type: 'command', command: this._hookCommand(id, '--statusline'), padding: 0 }
+    };
+    this._rememberConfigFile(settingsPath);
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+    this.generatedFiles.add(settingsPath);
+    return settingsPath;
   }
 
   _geminiServerName(id) {
@@ -402,6 +538,9 @@ export class TerminalManager {
           fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
           args.push('--mcp-config', mcpConfigPath);
           this.generatedFiles.add(mcpConfigPath);
+          if (process.env.ORCHEDEV_DISABLE_AGENT_HOOKS !== '1') {
+            args.push('--settings', this._writeClaudeSettings(id));
+          }
           logger.info('TERMINAL:MCP_CONFIG_PREPARED', `Prepared Claude MCP configuration in ${mcpConfigPath}`, {
             terminalId: id,
             mcpConfigPath,
@@ -861,6 +1000,10 @@ export class TerminalManager {
     const inst = this.instances.get(id);
     const integration = inst ? inst.integration : (id === 'claude' ? 'claude' : id === 'gemini' ? 'gemini' : 'none');
     if (integration === 'claude') {
+      const settingsFile = this._claudeSettingsPath(id);
+      try { if (fs.existsSync(settingsFile)) fs.unlinkSync(settingsFile); } catch (e) {}
+      this.preExistingConfigs.delete(settingsFile);
+      this.generatedFiles.delete(settingsFile);
       const configFile = this._claudeConfigPath(id);
       try {
         if (fs.existsSync(configFile)) {
@@ -952,6 +1095,7 @@ export class TerminalManager {
     if (!inst) return {};
     return {
       profileId: inst.profileId,
+      name: inst.name || inst.label,
       label: inst.label,
       integration: inst.integration,
       role: inst.role,

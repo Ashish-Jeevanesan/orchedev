@@ -11,6 +11,8 @@ import { TerminalManager, TerminalInstanceError } from './terminal_manager.js';
 import { ProfileValidationError } from './terminal_profiles.js';
 import { WorkStore } from './work_store.js';
 import { WorkDispatcher } from './work_dispatcher.js';
+import { AgentActivity } from './agent_activity.js';
+import { UsageTracker } from './usage_tracker.js';
 import { CliSessionRegistry } from './cli_session_registry.js';
 import { SessionPairings } from './session_pairings.js';
 import { TaskCoordinatorService } from './task_coordinator_service.js';
@@ -83,9 +85,11 @@ export class WorkbenchServer {
     agentApproval = null,
     queueMode = true,
     resumeInterrupted = true,
-    dispatch = true
+    dispatch = true,
+    usageScan = true
   }) {
     this.cwd = cwd;
+    this.usageScanning = usageScan; // scan ~/.codex and ~/.gemini for plan usage
     this.port = port;
     // Legacy direct (headless) single-agent execution is disabled by default: it spawns hidden
     // background model clients, which violates the visible-session architecture. Only the
@@ -167,6 +171,27 @@ export class WorkbenchServer {
       });
       this.dispatcher.start();
     }
+
+    this.activity = new AgentActivity({
+      terminalManager: this.terminalManager,
+      intercom: this.intercomService,
+      broadcast: (type, payload) => this.broadcastEvent(type, payload),
+      extraWaiting: (id) => (id === 'gemini' && this._geminiApprovalBlock)
+        ? `Waiting for you to answer a permission prompt${this._geminiApprovalBlock.command ? `: ${this._geminiApprovalBlock.command}` : ''}`
+        : null
+    });
+    this.activity.start();
+    if (this.dispatcher) this.dispatcher.activity = this.activity;
+    // Execution time limits pause while the worker is waiting for you (prompt or question)
+    this.intercomService.waitingOnHuman = (task) => {
+      try { return this.activity.compute(task.toAgent).state === 'waiting'; } catch (e) { return false; }
+    };
+
+    this.usage = new UsageTracker({
+      broadcast: (type, payload) => this.broadcastEvent(type, payload),
+      getSetting: (key) => this.store.getSetting(key, undefined)
+    });
+    if (this.usageScanning !== false) this.usage.start();
 
     this.server = http.createServer((req, res) => this._handleHttp(req, res));
 
@@ -429,12 +454,41 @@ export class WorkbenchServer {
     return v === 'required' ? 'required' : 'auto';
   }
 
+  /** Every agent terminal with its name, CLI, role, process/MCP status, activity and queue. */
+  _agentDirectory(selfId = null) {
+    const statuses = this.terminalManager.getAllStatuses();
+    const peers = new Map(this.intercomService.getPeers().map(p => [p.agentId, p]));
+    const activity = this.activity ? this.activity.tick() : {};
+    return this.terminalManager.listAgentInstances().map((inst) => {
+      const profile = this.terminalManager.profileStore.get(inst.profileId);
+      const q = this.intercomService.getQueue(inst.id);
+      const peer = peers.get(inst.id);
+      return {
+        name: inst.name || inst.label,
+        id: inst.id,
+        cli: profile ? profile.name : inst.profileId,
+        role: inst.role,
+        canTakeTasks: inst.role !== 'delegator',
+        canDelegate: inst.role !== 'worker',
+        process: statuses[inst.id] ? statuses[inst.id].status : 'NOT_STARTED',
+        mcp: peer ? peer.status : 'OFFLINE',
+        folder: peer ? peer.cwd : (statuses[inst.id] ? statuses[inst.id].cwd : null),
+        activity: activity[inst.id] ? activity[inst.id].state : null,
+        workingOn: q.active ? q.active.correlationId : null,
+        queued: q.waiting.length,
+        autoRun: inst.autoPickup !== false,
+        you: selfId ? inst.id === selfId : undefined
+      };
+    });
+  }
+
   getSettings() {
     return {
       agentApproval: this.getAgentApproval(),
       agentApprovalLocked: !!this.agentApprovalOverride,
       dbPath: this.store.dbPath,
-      persistent: !this.store.isMemory
+      persistent: !this.store.isMemory,
+      geminiDailyLimit: Number(this.store.getSetting('usage.geminiDailyLimit', 1000)) || 1000
     };
   }
 
@@ -699,7 +753,9 @@ export class WorkbenchServer {
         allowedRoots: this.workspaceAuth ? this.workspaceAuth.getAllowedRoots() : [this.cwd],
         terminals: this.terminalManager.getAllStatuses(),
         settings: this.getSettings(),
-        geminiSleepMode: this._geminiSleepMode
+        geminiSleepMode: this._geminiSleepMode,
+        activity: this.activity ? this.activity.tick() : {},
+        usage: this.usage ? this.usage.snapshot() : null
       }));
     }
 
@@ -871,6 +927,7 @@ export class WorkbenchServer {
         const data = JSON.parse(body || '{}');
         const instance = this.terminalManager.createInstance({
           profileId: typeof data.profileId === 'string' ? data.profileId.trim().toLowerCase() : '',
+          name: typeof data.name === 'string' ? data.name : null,
           label: data.label
         });
         const status = this.terminalManager.getStatus(instance.id);
@@ -885,6 +942,31 @@ export class WorkbenchServer {
       }
     }
 
+    // 3a-2. Suggest a free name for a new terminal
+    if (pathname === '/api/terminals/suggest-name' && req.method === 'GET') {
+      const profile = this.terminalManager.profileStore.get(String(parsedUrl.searchParams.get('profileId') || ''));
+      return this._json(res, 200, { name: this.terminalManager.suggestName(profile ? profile.name : 'Agent') });
+    }
+
+    // 3a-3. Rename a terminal (any terminal, including the primary ones)
+    const renameMatch = pathname.match(/^\/api\/terminals\/([a-z0-9-]+)\/rename$/);
+    if (renameMatch && req.method === 'POST') {
+      try {
+        const data = JSON.parse(await this._readBody(req, res, 4096) || '{}');
+        const inst = this.terminalManager.renameInstance(renameMatch[1], data.name);
+        this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+        this.broadcastEvent('peer_status', this.intercomService.getPeers().map(peer => {
+          const i = this.terminalManager.getInstance(peer.agentId);
+          return i ? { ...peer, name: i.name, label: i.label, profileId: i.profileId, role: i.role } : peer;
+        }));
+        return this._json(res, 200, { id: inst.id, name: inst.name });
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return;
+        const code = e instanceof TerminalInstanceError ? e.status : 400;
+        return this._json(res, code, { error: e.message, code: e.code || 'ERR_INVALID_PARAMETERS' });
+      }
+    }
+
     // 3b. Close (terminate + remove) a non-primary terminal instance
     const termDeleteMatch = pathname.match(/^\/api\/terminals\/([a-z0-9-]+)$/);
     if (termDeleteMatch && req.method === 'DELETE') {
@@ -892,6 +974,8 @@ export class WorkbenchServer {
       try {
         await this.terminalManager.removeInstance(termId);
         this._releaseAgentPeer(termId, 'Terminal closed by user');
+        this.activity?.clear(termId);
+        this.usage?.forgetTerminal(termId);
         this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ removed: true, id: termId }));
@@ -1074,7 +1158,8 @@ export class WorkbenchServer {
             : 'gemini';
           // Legacy alias: the removed headless workflow now routes to the visible Gemini session
           if (targetAgent === 'claude_gemini_workflow') targetAgent = 'gemini';
-          const targetInstance = this.terminalManager.getInstance(targetAgent);
+          const targetInstance = this.terminalManager.resolveAgent(targetAgent) || this.terminalManager.getInstance(targetAgent);
+          if (targetInstance) targetAgent = targetInstance.id;
           if (!targetInstance || !targetInstance.integration || targetInstance.integration === 'none') {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({
@@ -1174,6 +1259,43 @@ export class WorkbenchServer {
       return this._json(res, 200, { ...status, settings: this.getSettings() });
     }
 
+    // Agent hook relay (server/hooks/agent_hook.mjs): activity events and Claude status line
+    if (pathname === '/api/agent-events' && req.method === 'POST') {
+      try {
+        const data = JSON.parse(await this._readBody(req, res, 65536) || '{}');
+        const agentId = typeof data.agentId === 'string' ? data.agentId.trim().toLowerCase() : '';
+        if (!this.terminalManager.hasInstance(agentId)) {
+          return this._json(res, 404, { error: `Unknown terminal '${agentId}'` });
+        }
+        if (data.event === 'StatusLine') {
+          this.usage?.recordClaudeStatus(agentId, {
+            rateLimits: data.rateLimits,
+            contextWindow: data.contextWindow,
+            model: typeof data.model === 'string' ? data.model.slice(0, 80) : null
+          });
+          return this._json(res, 200, { ok: true });
+        }
+        const known = this.activity?.recordHook(agentId, {
+          event: String(data.event || ''),
+          message: typeof data.message === 'string' ? data.message.slice(0, 300) : '',
+          notificationType: typeof data.notificationType === 'string' ? data.notificationType : '',
+          endsWithQuestion: data.endsWithQuestion === true
+        });
+        return this._json(res, 200, { ok: true, recognised: !!known });
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return;
+        return this._json(res, 400, { error: e.message });
+      }
+    }
+
+    if (pathname === '/api/activity' && req.method === 'GET') {
+      return this._json(res, 200, this.activity ? this.activity.tick() : {});
+    }
+
+    if (pathname === '/api/usage' && req.method === 'GET') {
+      return this._json(res, 200, this.usage ? this.usage.snapshot() : { providers: {}, context: {} });
+    }
+
     if (pathname === '/api/settings' && req.method === 'GET') {
       return this._json(res, 200, this.getSettings());
     }
@@ -1186,6 +1308,14 @@ export class WorkbenchServer {
             return this._json(res, 400, { error: "agentApproval must be 'auto' or 'required'" });
           }
           this.store.setSetting('agentApproval', data.agentApproval);
+        }
+        if (data.geminiDailyLimit !== undefined) {
+          const n = Math.round(Number(data.geminiDailyLimit));
+          if (!Number.isFinite(n) || n < 1 || n > 1000000) {
+            return this._json(res, 400, { error: 'geminiDailyLimit must be a whole number between 1 and 1000000' });
+          }
+          this.store.setSetting('usage.geminiDailyLimit', n);
+          this.usage?.scan();
         }
         const settings = this.getSettings();
         this.broadcastEvent('settings_changed', settings);
@@ -1267,10 +1397,15 @@ export class WorkbenchServer {
     if (pathname === '/api/intercom/peers' && req.method === 'GET') {
       const peers = this.intercomService.getPeers().map(peer => {
         const inst = this.terminalManager.getInstance(peer.agentId);
-        return inst ? { ...peer, label: inst.label, profileId: inst.profileId, role: inst.role } : peer;
+        return inst ? { ...peer, name: inst.name || inst.label, label: inst.label, profileId: inst.profileId, role: inst.role } : peer;
       });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(peers));
+    }
+
+    // Directory of agent terminals by name, running or not (used by discover_peers)
+    if (pathname === '/api/agents' && req.method === 'GET') {
+      return this._json(res, 200, { agents: this._agentDirectory(parsedUrl.searchParams.get('self') || null) });
     }
 
     if (pathname === '/api/intercom/register' && req.method === 'POST') {
@@ -1341,15 +1476,17 @@ export class WorkbenchServer {
         const body = await this._readBody(req, res);
         const data = JSON.parse(body);
         const target = typeof data.toAgent === 'string' ? data.toAgent.trim().toLowerCase() : '';
-        const targetInst = this.terminalManager.getInstance(target);
+        // Accept the terminal's name ("Orion", "@orion") as well as its id
+        const targetInst = this.terminalManager.resolveAgent(target) || this.terminalManager.getInstance(target);
         const isKnownAgent = (targetInst && targetInst.integration !== 'none') || this.intercomService.activePeers.has(target);
         if (!isKnownAgent) {
-          return this._json(res, 400, { error: `Unknown target agent '${data.toAgent}'. Use discover_peers to see agent IDs.`, code: 'ERR_UNKNOWN_TARGET_AGENT' });
+          const names = this.terminalManager.listAgentInstances().map(i => i.name || i.id).join(', ');
+          return this._json(res, 400, { error: `No terminal named '${data.toAgent}'. Available: ${names}. Use discover_peers for details.`, code: 'ERR_UNKNOWN_TARGET_AGENT' });
         }
         if (targetInst && targetInst.role === 'delegator') {
           return this._json(res, 400, { error: `'${target}' only delegates work and cannot take tasks. Send it to a worker terminal instead.`, code: 'ERR_TARGET_CANNOT_WORK' });
         }
-        data.toAgent = target;
+        data.toAgent = targetInst ? targetInst.id : target;
         const task = this.intercomService.createDelegation({ ...data, deliverInline: data.inline === true });
 
         if (data.inline === true) {
@@ -1374,6 +1511,7 @@ export class WorkbenchServer {
             correlationId: task.correlationId,
             state: task.state,
             toAgent: task.toAgent,
+            toName: targetInst ? (targetInst.name || targetInst.label) : task.toAgent,
             position: position || null,
             activeTask: this.intercomService.getActiveTask(task.toAgent)?.correlationId || null,
             requiresApproval: task.state === 'APPROVAL_REQUESTED'
@@ -1706,6 +1844,7 @@ export class WorkbenchServer {
         '.json': 'application/json; charset=utf-8',
         '.svg': 'image/svg+xml',
         '.png': 'image/png',
+        '.ico': 'image/x-icon',
         '.woff2': 'font/woff2'
       };
 
@@ -1736,6 +1875,8 @@ export class WorkbenchServer {
     this.eventSockets.clear();
 
     if (this.dispatcher) this.dispatcher.stop();
+    this.activity?.stop();
+    this.usage?.stop();
     await this.terminalManager.shutdownAll();
     if (this.coordinatorService) {
       await this.coordinatorService.shutdown();

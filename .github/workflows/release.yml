@@ -2,9 +2,11 @@
 # Triggered by pushing a version tag (npm run release -- x.y.z). Installed apps read
 # releases/latest/download/latest.json and offer the signed update.
 #
-# Required repository secrets (Settings > Secrets and variables > Actions):
+# Repository secrets (Settings > Secrets and variables > Actions):
 #   TAURI_SIGNING_PRIVATE_KEY           updater signing key (contents of the .key file)
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password (empty if none)
+# Without the key the installers are still published, but installed apps are not
+# offered that release as an automatic update.
 name: Release desktop app
 
 on:
@@ -90,6 +92,23 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Stage server and Node runtime
         run: node scripts/desktop/prepare.mjs --target ${{ matrix.target }}
+      - name: Check update signing
+        id: sign
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "extra=" >> "$GITHUB_OUTPUT"
+          else
+            # Still publish installers, but without update signatures: installed apps
+            # will not be offered this release as an automatic update.
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set. Installers are published without update signatures, so installed apps cannot auto-update to this release."
+            echo '{ "bundle": { "createUpdaterArtifacts": false } }' > src-tauri/tauri.nosign.conf.json
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "extra=--config src-tauri/tauri.nosign.conf.json" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build and upload installers
         uses: tauri-apps/tauri-action@v0
         env:
@@ -99,8 +118,8 @@ jobs:
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           tauriScript: npx tauri
-          args: --target ${{ matrix.target }}
-          includeUpdaterJson: true
+          args: --target ${{ matrix.target }} ${{ steps.sign.outputs.extra }}
+          includeUpdaterJson: ${{ steps.sign.outputs.signed == 'true' }}
           updaterJsonPreferNsis: true
 
   publish:

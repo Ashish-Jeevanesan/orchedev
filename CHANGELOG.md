@@ -8,12 +8,26 @@ All notable changes to OrcheDev are listed here. The format follows [Keep a Chan
 - **Desktop app for Windows and macOS.** A Tauri 2 (Rust) shell uses the system webview and runs the workbench server on a bundled Node.js runtime. It adds a tray (menu bar) menu, starts a single instance, shows a splash screen while the server starts, and keeps data in `~/OrcheDev`.
 - **Signed auto-updates from GitHub Releases.** The app checks at start, every 6 hours, and on demand. It asks before installing and restarts into the new version.
 - Release pipeline: `npm run release -- x.y.z` tags a version. GitHub Actions then builds the Windows (NSIS) and macOS (Apple Silicon DMG) installers and publishes the release with update metadata.
+- **Named terminals.** Every terminal has a name (Atlas, Orion, …). You choose it when you open the terminal, and can rename any terminal, including the two main ones, by double-clicking or right-clicking its tab. Agents delegate by name (`delegate_task` with toAgent "Orion"), each agent is told its own name, and `discover_peers` lists every terminal with its CLI, status and current work. Names survive restarts; tasks keep working across renames because each terminal also keeps a fixed id.
+- **Split work from the task box with @names.** Lines that start with `@Orion …` and `@Atlas …` become one task each, and any text before the first name is shared by all of them.
+- **Tab activity.** A tab pulses blue while its terminal is working. It turns sunset amber while the terminal waits for you (a permission prompt, a question, or a decision on a task), and its tooltip says why. Claude Code reports this through hooks OrcheDev adds to each Claude terminal; other CLIs are read from the screen.
+- **Plan usage meters** in the header:
+  - Claude: 5-hour and weekly use with reset times, from Claude Code's own status-line data. Your own status line keeps working.
+  - Codex: the same windows, from its session logs.
+  - Gemini: an estimate of today's requests against a daily limit you set in Settings.
+  - Each tab's tooltip also shows its context-window use.
+
+### Changed
+- The header's per-terminal status pills are replaced by the usage meters; terminal state is shown on the tabs.
 
 ### Fixed
 - Shutting down from the UI left the server process running, because open browser connections kept the HTTP server from closing.
 - MCP bridges now start with the same Node.js binary as the server instead of whatever `node` is on `PATH`.
 - Tasks assigned to Claude Code from the composer could never be picked up: the primary Claude terminal had no `claim_task` tool, but OrcheDev still typed the hand-over into it and re-announced it later, interrupting the conversation. The primary Claude terminal now both delegates and takes work. A terminal that can only delegate is no longer offered work, and delegating to one is refused.
 - A hand-over is typed again only if the agent never reacted to the first one.
+- A worker's result that arrives after its task timed out is now passed to the delegating terminal as a late report. Before, it was only stored on the task.
+- A task's time limit pauses while the worker is waiting for you (a permission prompt or a question), so a locked PC no longer times work out.
+- OrcheDev no longer types into a Claude terminal that its hooks report as busy or waiting.
 - The task inspector now says why a queued task hasn't been handed over yet (terminal busy, you were typing, a prompt is open, auto-run off, …) and when it was handed over.
 
 ## [0.2.0] - 2026-12-02

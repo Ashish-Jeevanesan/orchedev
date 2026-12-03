@@ -9,6 +9,7 @@ import { dialogService } from './dialog_service.js';
 import { getIcon, initIcons } from './icons.js';
 import { LayoutController } from './ui_motion.js';
 import { SessionsViewController } from './sessions_view.js';
+import { UsageView } from './usage_view.js';
 
 function extractAndClearToken() {
   const hash = window.location.hash;
@@ -103,6 +104,9 @@ class WorkbenchApp {
     });
     this.sessionsView.init();
 
+    this.usageView = new UsageView();
+    this.usageView.init();
+
     this.terminalView.init();
     await this.taskView.loadInitialTasks();
 
@@ -158,6 +162,10 @@ class WorkbenchApp {
           if (this.terminalView && typeof this.terminalView.updatePeerStatuses === 'function') {
             this.terminalView.updatePeerStatuses(msg.payload);
           }
+        } else if (msg.type === 'agent_activity') {
+          this.terminalView.updateActivity(msg.payload);
+        } else if (msg.type === 'usage_status') {
+          this._applyUsage(msg.payload);
         } else if (msg.type === 'dispatch_status') {
           this._applyQueueStatus(msg.payload);
         } else if (msg.type === 'settings_changed') {
@@ -238,6 +246,13 @@ class WorkbenchApp {
           help: s.agentApprovalLocked
             ? 'This setting is fixed by how the workbench was started.'
             : 'Tasks you create in the New Task box always show the approval sheet.'
+        },
+        {
+          name: 'geminiDailyLimit',
+          label: 'Gemini requests per day (for the usage estimate)',
+          type: 'text',
+          value: String(s.geminiDailyLimit || 1000),
+          help: 'Gemini CLI does not report your remaining quota, so OrcheDev estimates it from the requests made since midnight Pacific time against this limit.'
         }
       ]
     });
@@ -246,7 +261,10 @@ class WorkbenchApp {
       const res = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
-        body: JSON.stringify({ agentApproval: values.agentApproval })
+        body: JSON.stringify({
+          agentApproval: values.agentApproval,
+          ...(String(values.geminiDailyLimit || '').trim() ? { geminiDailyLimit: Number(String(values.geminiDailyLimit).trim()) } : {})
+        })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to save settings');
@@ -303,6 +321,8 @@ class WorkbenchApp {
         this.terminalView.updateProcessStatuses(data.terminals);
       }
       if (data.settings) this.settings = data.settings;
+      if (data.activity) this.terminalView.updateActivity(data.activity);
+      if (data.usage) this._applyUsage(data.usage);
       await this.refreshQueue();
       if (typeof data.geminiSleepMode === 'boolean') {
         this._setSleepModeUi(data.geminiSleepMode);
@@ -502,6 +522,12 @@ class WorkbenchApp {
         }
       });
     }
+  }
+
+  _applyUsage(snapshot) {
+    if (!this.usageView) return;
+    this.usageView.update(snapshot);
+    this.terminalView.setContextUsage(snapshot && snapshot.context);
   }
 
   _setSleepModeUi(enabled) {

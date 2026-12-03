@@ -496,9 +496,56 @@ export class TaskViewController {
     }
   }
 
+  /**
+   * "@Orion do X" / "@Atlas do Y" lines become one task per named terminal. Text before the
+   * first mention is shared context and goes to every one of them.
+   * Returns [] when the text has no line starting with a known @name.
+   */
+  splitByMentions(text) {
+    const names = (this.agentTargets || [])
+      .map(a => ({ id: a.id, name: String(a.label || a.id) }))
+      .sort((a, b) => b.name.length - a.name.length);
+    const matchLine = (line) => {
+      const m = line.match(/^\s*@(.+)$/);
+      if (!m) return null;
+      const rest = m[1];
+      for (const a of names) {
+        for (const candidate of [a.name, a.id]) {
+          if (rest.toLowerCase().startsWith(candidate.toLowerCase())) {
+            const after = rest.slice(candidate.length);
+            if (after === '' || /^[\s:,.-]/.test(after)) {
+              return { agent: a, body: after.replace(/^[\s:,-]+/, '') };
+            }
+          }
+        }
+      }
+      return null;
+    };
+    const segments = [];
+    const preamble = [];
+    for (const line of String(text || '').split(/\r?\n/)) {
+      const hit = matchLine(line);
+      if (hit) {
+        segments.push({ agentId: hit.agent.id, name: hit.agent.name, lines: hit.body ? [hit.body] : [] });
+      } else if (segments.length) {
+        segments[segments.length - 1].lines.push(line);
+      } else {
+        preamble.push(line);
+      }
+    }
+    const shared = preamble.join('\n').trim();
+    return segments
+      .map(s => ({ agentId: s.agentId, name: s.name, prompt: [shared, s.lines.join('\n').trim()].filter(Boolean).join('\n\n') }))
+      .filter(s => s.prompt);
+  }
+
   async submitTask() {
     const rawPrompt = this.promptInput.value || '';
     const cleanPrompt = rawPrompt.trim();
+    const mentionTasks = this.splitByMentions(cleanPrompt);
+    if (mentionTasks.length > 0) {
+      return this._submitMentionTasks(cleanPrompt, mentionTasks);
+    }
 
     if (!cleanPrompt) {
       this._showValidation('Please enter a task prompt before dispatching.');
@@ -552,13 +599,49 @@ export class TaskViewController {
     }
   }
 
+  async _submitMentionTasks(rawPrompt, items) {
+    this._clearValidation();
+    this.dispatchBtn.disabled = true;
+    this.dispatchBtn.textContent = 'Submitting...';
+    const created = [];
+    try {
+      for (const item of items) {
+        const correlationId = `CORR_${Date.now()}_${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+        const res = await fetch('/api/tasks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+          body: JSON.stringify({ correlationId, targetAgent: item.agentId, prompt: item.prompt, cwd: this.projectCwd, requiresApproval: true })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(`${item.name}: ${data.error || 'Failed to dispatch task'}`);
+        if (data.task) {
+          this.upsertTask(data.task);
+          created.push(data.task);
+        }
+      }
+      this._savePromptHistory(rawPrompt);
+      this.promptInput.value = '';
+      this._adjustTextareaHeight();
+      this.onToast(`${created.length} tasks created for ${items.map(i => i.name).join(', ')} — awaiting approval`, 'info');
+      if (created.length) {
+        this.selectTask(created[0].correlationId);
+        this.openApprovalModal(created[0]);
+      }
+    } catch (err) {
+      this.onToast(`Dispatch failed: ${err.message}${created.length ? ` (${created.length} task(s) were created)` : ''}`, 'error');
+    } finally {
+      this.dispatchBtn.disabled = false;
+      this.dispatchBtn.innerHTML = `<span class="btn-icon">${getIcon('send', 12)}</span> Dispatch Task`;
+    }
+  }
+
   /** Friendly label for an agent id (uses open terminal labels when known). */
   _agentLabel(agentId) {
     if (!agentId) return '';
     const known = (this.agentTargets || []).find(a => a.id === agentId);
     if (known) return known.label;
-    if (agentId === 'gemini') return 'Gemini CLI';
-    if (agentId === 'claude') return 'Claude Code';
+    if (agentId === 'gemini') return 'Gemini';
+    if (agentId === 'claude') return 'Claude';
     if (agentId === 'user') return 'User';
     return agentId;
   }
@@ -579,7 +662,13 @@ export class TaskViewController {
     const previous = this.agentSelector.value || 'gemini';
     const signature = agents.map(a => `${a.id}|${a.label}|${a.mcpStatus}`).join(';');
     if (signature === this._agentSignature) return;
+    const namesChanged = this._agentSignature !== undefined;
     this._agentSignature = signature;
+    // Terminal names appear on task cards and in the inspector; refresh them after a rename
+    if (namesChanged && this.listContainer) {
+      this.renderList();
+      if (this.selectedTaskId && !this._isEditingDetail()) this.renderDetail();
+    }
 
     this.agentSelector.innerHTML = '';
     for (const a of agents) {
