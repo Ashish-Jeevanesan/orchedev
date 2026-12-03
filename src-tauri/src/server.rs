@@ -35,20 +35,38 @@ struct Ready {
 pub fn data_dir(app: &AppHandle) -> PathBuf {
     if let Ok(p) = std::env::var("ORCHEDEV_HOME") {
         if !p.trim().is_empty() {
-            return PathBuf::from(p);
+            return plain_path(PathBuf::from(p));
         }
     }
     let home = app
         .path()
         .home_dir()
         .unwrap_or_else(|_| std::env::temp_dir());
-    home.join("OrcheDev")
+    plain_path(home).join("OrcheDev")
+}
+
+/// Windows APIs (and Tauri's resource_dir) can return "verbatim" paths such as
+/// `\\?\C:\Users\...`. Node.js cannot start a script from such a path (it fails with
+/// `EISDIR: illegal operation on a directory, lstat 'C:'`), so turn them back into
+/// ordinary paths before handing them to the server.
+pub fn plain_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            return PathBuf::from(rest);
+        }
+    }
+    p
 }
 
 fn node_binary() -> PathBuf {
     // Tauri places `externalBin` sidecars next to the main executable.
     let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = plain_path(exe.parent().map(Path::to_path_buf).unwrap_or_default());
     if cfg!(windows) {
         dir.join("node.exe")
     } else {
@@ -59,13 +77,13 @@ fn node_binary() -> PathBuf {
 fn app_dir(app: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("ORCHEDEV_APP_DIR") {
         // Development override: run the server straight from a source checkout.
-        return Ok(PathBuf::from(p));
+        return Ok(plain_path(PathBuf::from(p)));
     }
     let res = app
         .path()
         .resource_dir()
         .map_err(|e| format!("resource folder not found: {e}"))?;
-    Ok(res.join("app"))
+    Ok(plain_path(res).join("app"))
 }
 
 /// GUI apps on macOS start with a minimal PATH; borrow the login shell's so the agent
@@ -127,7 +145,7 @@ fn start_inner(app: &AppHandle) -> Result<(), String> {
         return Err(format!("server files missing: {}", launcher.display()));
     }
     let node = match std::env::var("ORCHEDEV_NODE") {
-        Ok(p) if !p.is_empty() => PathBuf::from(p),
+        Ok(p) if !p.is_empty() => plain_path(PathBuf::from(p)),
         _ => node_binary(),
     };
 
@@ -299,4 +317,26 @@ fn kill_tree(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn strips_verbatim_drive_prefix() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\Users\a\OrcheDev\app")), PathBuf::from(r"C:\Users\a\OrcheDev\app"));
+    }
+
+    #[test]
+    fn strips_verbatim_unc_prefix() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\server\share\x")), PathBuf::from(r"\\server\share\x"));
+    }
+
+    #[test]
+    fn leaves_normal_paths_alone() {
+        assert_eq!(plain_path(PathBuf::from("/home/a/OrcheDev")), PathBuf::from("/home/a/OrcheDev"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\Volume{abc}\x")), PathBuf::from(r"\\?\Volume{abc}\x"));
+    }
 }

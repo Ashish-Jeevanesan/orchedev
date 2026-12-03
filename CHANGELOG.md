@@ -2,6 +2,11 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - Unreleased
+
+### Fixed
+- The Windows desktop app failed to start, showing `EISDIR: illegal operation on a directory, lstat 'C:'`. Windows gave the app its install folder as a `\\?\C:\…` path, which Node.js cannot start a script from. The app now converts such paths to ordinary paths before starting the server.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
