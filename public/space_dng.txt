@@ -12,4 +12,4 @@ Entering the Space to Note Bugs and mark resolved.
 10. Gemini shows 100% used but quota shows 23% used ..why is this difference ? [FIXED]
 11. Sessions should bring the sessions from each cli when clicked and load the one which is selected .. which we can also manually do by running /resume in the terminal. [FIXED]
 12. Task after being REjected also running the timer as if it is running ... along with other tasks[FIXED]
-13. 
+13. Timer to show in max unit as hrs then min then sec as the record is happening .. today it shows like 6000 sec.. 
