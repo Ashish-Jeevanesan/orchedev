@@ -13,3 +13,5 @@ Entering the Space to Note Bugs and mark resolved.
 11. Sessions should bring the sessions from each cli when clicked and load the one which is selected .. which we can also manually do by running /resume in the terminal. [FIXED]
 12. Task after being REjected also running the timer as if it is running ... along with other tasks[FIXED]
 13. Timer to show in max unit as hrs then min then sec as the record is happening .. today it shows like 6000 sec.. 
+14. Clicking the Notification for approvals doesn't bring OrcheDev and it helps if the window popsup the yellow like usual windows apps when needs an attention. 
+15. 
