@@ -2,6 +2,25 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Approval notifications.** When a task needs your approval, or Gemini is waiting on a permission prompt, the desktop app shows a Windows or macOS notification. If OrcheDev is not in front, the taskbar icon flashes or the Dock icon bounces. In a browser you can turn on browser notifications in Settings.
+- **Light and dark mode switch.** A button in the header switches between System, Light and Dark. Your choice is remembered.
+- **Memory limit.** OrcheDev keeps itself and its terminals under 70% of your computer's RAM (you can change this in Settings). Near the limit a banner warns you. At the limit, new terminals and queued tasks wait, and the banner offers to restart the terminal using the most memory. Running agents are never stopped.
+- **Check for updates in the app.** The desktop app now checks for a new release every hour and when you come back to it, shows an "Update available" button in the header, and has **Check for updates** in Settings. It always asks before installing, and asks again if agents are still working.
+
+### Changed
+- The desktop log (`desktop.log`) now starts every line with the local date and time, and it also rotates at 5 MB while the app runs, not only at launch.
+
+### Fixed
+- Claude conversations were not saved to OrcheDev's session history in project folders whose path contains `_`, `.` or other symbols (Gemini conversations were). They are now saved for every Claude terminal.
+- The usage meters in the header froze. They now refresh on their own, after reconnecting and when you come back to the window, and a window that has reset shows 0% instead of its old number.
+- Gemini's safe permission prompts were only sometimes approved automatically. They are now read reliably, for every Gemini terminal and for tasks from anyone, with the same safety rules as before.
+- Gemini's report never reached Claude when Claude had handed part of its own task to Gemini, so both agents sat idle. Reports are now delivered as soon as the agent waiting for them finishes its turn.
+- After a Claude turn was interrupted, OrcheDev kept treating Claude as busy for up to 10 minutes and held its queued tasks. Claude now counts as free once its terminal has been quiet for 45 seconds.
+- A task timed out while its agent waited for work it had handed to another agent. Its time limit now pauses while it only waits for that sub-task, and runs again when the sub-task finishes or the agent works on something else in the meantime.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added
