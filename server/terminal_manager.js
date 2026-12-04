@@ -91,6 +91,8 @@ export class TerminalManager {
     this._outputWatch = new Map(); // id -> { buffer: '', timer: null, lastDataAt: 0 }
     this._quietListeners = new Map(); // id -> Set<(bufferSnapshot: string) => void>
     this._globalExitListeners = new Set();
+    this._instanceCreatedListeners = new Set();
+    this._anyOutputListeners = new Set();
     this._geminiServerNamesWritten = new Set();
     for (const [id, def] of Object.entries(PRIMARY_TERMINALS)) {
       const profile = this.profileStore.get(def.profileId);
@@ -266,6 +268,33 @@ export class TerminalManager {
     this._quietListeners.get(id).add(listener);
   }
 
+  resetOutputWatch(id) {
+    const w = this._outputWatch.get(id);
+    if (w) {
+      if (w.timer) clearTimeout(w.timer);
+      w.timer = null;
+      w.buffer = '';
+    }
+  }
+
+  onInstanceCreated(listener) {
+    if (typeof listener === 'function') {
+      this._instanceCreatedListeners.add(listener);
+    }
+  }
+
+  _notifyInstanceCreated(instance) {
+    for (const fn of this._instanceCreatedListeners) {
+      try { fn(instance); } catch (e) {}
+    }
+  }
+
+  onAnyOutput(listener) {
+    if (typeof listener === 'function') {
+      this._anyOutputListeners.add(listener);
+    }
+  }
+
   // True if no PTY output has been received for this terminal in the last quietMs.
   // Used to avoid injecting synthetic input while the agent is mid-output.
   isIdle(id, quietMs = 500) {
@@ -275,6 +304,10 @@ export class TerminalManager {
   }
 
   _feedOutputWatch(id, chunk) {
+    for (const fn of this._anyOutputListeners) {
+      try { fn(id, chunk); } catch (e) {}
+    }
+
     const listeners = this._quietListeners.get(id);
     if (!this._outputWatch.has(id)) {
       this._outputWatch.set(id, { buffer: '', timer: null, lastDataAt: 0 });
@@ -389,6 +422,7 @@ export class TerminalManager {
       profileId: profile.id,
       integration: profile.integration
     });
+    this._notifyInstanceCreated(instance);
     return instance;
   }
 
@@ -759,7 +793,10 @@ export class TerminalManager {
     // terminal treats itself as a child of that outer session instead of starting its
     // own --session-id/--resume-able conversation.
     const spawnEnv = { ...process.env };
-    for (const key of ['WORKBENCH_TOKEN', 'WORKBENCH_PORT', 'WORKBENCH_AGENT_ID', 'WORKBENCH_PROJECT_CWD', 'WORKBENCH_MCP_BRIDGE']) {
+    // ORCHEDEV_DESKTOP is set by the desktop shell for this server only; a server
+    // started from inside a terminal (npm start, tests) must not think it is the desktop app
+    // and print ORCHEDEV_NOTIFY lines or switch off browser notifications.
+    for (const key of ['WORKBENCH_TOKEN', 'WORKBENCH_PORT', 'WORKBENCH_AGENT_ID', 'WORKBENCH_PROJECT_CWD', 'WORKBENCH_MCP_BRIDGE', 'ORCHEDEV_DESKTOP']) {
       delete spawnEnv[key];
     }
     for (const key of Object.keys(spawnEnv)) {
@@ -1131,6 +1168,17 @@ export class TerminalManager {
       cliSessionId: term.cliSessionId || null,
       ...this._instanceMeta(id)
     };
+  }
+
+  /** Map of terminal id -> root process PID for all currently running terminals. */
+  getActivePids() {
+    const pids = new Map();
+    for (const [id, term] of this.terminals.entries()) {
+      if (term.status === 'RUNNING' && typeof term.pid === 'number') {
+        pids.set(id, term.pid);
+      }
+    }
+    return pids;
   }
 
   /** Status map keyed by terminal id, in creation order (primary sessions first). */

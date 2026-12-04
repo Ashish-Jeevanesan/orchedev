@@ -62,19 +62,27 @@ export class UsageView {
       const p = providers[key];
       const windows = (p.windows || []).filter(w => w.pct !== null && w.pct !== undefined);
       if (windows.length === 0) return '';
-      const worst = Math.max(...windows.map(w => w.pct));
+      const worst = Math.max(...windows.map(w => (w.reset ? 0 : w.pct)));
       const tip = [
         `${p.label} plan usage${p.estimate ? ' (estimate)' : ''}`,
-        ...windows.map(w => `${w.label}: ${Math.round(w.pct)}% used${w.used !== undefined ? ` (${w.used} of ${w.limit} requests)` : ''}${w.resetsAt ? `, ${formatReset(w.resetsAt)}` : ''}`),
+        ...windows.map(w => {
+          if (w.reset) {
+            return `${w.label}: 0% used (reset, waiting for new data)`;
+          }
+          return `${w.label}: ${Math.round(w.pct)}% used${w.used !== undefined ? ` (${w.used} of ${w.limit} requests)` : ''}${w.resetsAt ? `, ${formatReset(w.resetsAt)}` : ''}`;
+        }),
         p.source ? `Source: ${p.source}` : '',
         p.updatedAt ? `Updated ${new Date(p.updatedAt).toLocaleTimeString()}` : ''
       ].filter(Boolean).join('\n');
-      const meters = windows.map(w => `
-        <span class="usage-meter usage-${level(w.pct)}">
+      const meters = windows.map((w) => {
+        const pctVal = w.reset ? 0 : w.pct;
+        return `
+        <span class="usage-meter usage-${level(pctVal)}">
           <span class="usage-window">${esc(w.label)}</span>
-          <span class="usage-bar" aria-hidden="true"><span class="usage-fill" style="width:${Math.max(2, Math.min(100, w.pct))}%"></span></span>
-          <span class="usage-pct">${p.estimate ? '~' : ''}${Math.round(w.pct)}%</span>
-        </span>`).join('');
+          <span class="usage-bar" aria-hidden="true"><span class="usage-fill" style="width:${Math.max(2, Math.min(100, pctVal))}%"></span></span>
+          <span class="usage-pct">${p.estimate ? '~' : ''}${Math.round(pctVal)}%</span>
+        </span>`;
+      }).join('');
       return `<div class="pill usage-pill usage-${level(worst)}" data-provider="${esc(key)}" title="${esc(tip)}" role="img" aria-label="${esc(tip.replace(/\n/g, '. '))}">
         <span class="pill-label">${esc(p.label)}</span>${meters}
       </div>`;

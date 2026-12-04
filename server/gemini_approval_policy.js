@@ -31,13 +31,19 @@ const UNTRUSTED_MARKERS = [
 ];
 
 // Gemini's prompt is a raw PTY snapshot, so it carries ANSI color/cursor-movement
-// escape sequences (e.g. "\u001b[38;2;255;255;255m", "\u001b[121X"). Those sequences
-// use ';' as a parameter separator and letters as final bytes, so left unstripped they
-// corrupt both command extraction (trailing escape bytes get appended to the "command")
-// and the chaining/piping veto below (a color code's embedded ';' falsely reads as
-// command chaining). Stripped once, at the top of evaluate(), before anything else runs.
-function stripAnsi(text) {
-  return String(text).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+// escape sequences and control characters. Stripped once, at the top of evaluate().
+export function stripAnsi(text) {
+  return String(text)
+    // 1. replace cursor-forward \x1b[(\d*)C with that many spaces (default 1)
+    .replace(/\x1b\[(\d*)C/g, (_, n) => ' '.repeat(n ? parseInt(n, 10) : 1))
+    // 2. remove OSC \x1b][\s\S]*?(?:\x07|\x1b\\)
+    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '')
+    // 3. remove CSI with private and intermediate bytes \x1b\[[0-?]*[ -/]*[@-~]
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    // 4. remove other ESC two-byte sequences \x1b[@-Z\\-_]
+    .replace(/\x1b[@-Z\\-_]/g, '')
+    // 5. remove remaining C0 control characters except \n, \r and \t
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
 }
 
 // Broad, Claude-Code-like "read-only, side-effect-free" categories. Matched against
@@ -98,30 +104,82 @@ const SENSITIVE_FILE_PATTERNS = [
   /\.ya?ml$/i
 ];
 
-function isShellApprovalPrompt(promptText) {
-  return /Allow execution of/i.test(promptText) && /Allow once/i.test(promptText);
+// How Gemini CLI (@google/gemini-cli, bundle/interactiveCli-*.js, ToolConfirmationMessage)
+// draws a confirmation, top to bottom, usually inside the tool group's own border:
+//
+//   shell ("exec"):  header line  "Shell <description>"          (tool display name + text)
+//                    body         ╭──────────────╮
+//                                 │ git status   │                 (the exact command, colorized)
+//                                 ╰──────────────╯
+//                    question     "Allow execution of [Shell]?"   then "1. Allow once" ...
+//   edit:            header line  "Edit <relpath>: <old> => <new>"  | "Edit Create <relpath>"
+//                                 | "WriteFile Writing to <relpath>"   (EditTool / WriteFileTool getDescription)
+//                    body         ╭── diff of the change ──╮ ... ╰──╯
+//                    question     "Apply this change?"            then "1. Allow once" ...
+//
+// Older builds printed "Target: <file>" for edits; that is still accepted.
+//
+// Everything is read from the text ABOVE the question of the newest prompt only. The body
+// box must sit directly above the question. The header is searched only above that box,
+// so text inside a diff or a command (which an agent controls) can never pose as the header.
+
+const BORDER_ONLY = /^[\s─━═┄┈╌╭╮╰╯┌┐└┘┏┓┗┛│┃║]*$/;
+
+function unbox(line) {
+  return line.replace(/^[\s│┃║]+/, '').replace(/[\s│┃║]+$/, '');
 }
 
-function isEditApprovalPrompt(promptText) {
-  return /Apply this change\?/i.test(promptText);
+/**
+ * Split the text above a question into the body box that sits directly above it and the
+ * header text above that box. Returns { body: string[]|null, header: string[] }.
+ */
+function splitPromptRegion(pre) {
+  const lines = pre.split(/\r?\n/);
+  let i = lines.length - 1;
+  while (i >= 0 && unbox(lines[i]) === '') i--; // blank lines between box and question
+  if (i < 0 || !/[╰└┗]/.test(lines[i]) || !BORDER_ONLY.test(lines[i])) {
+    return { body: null, header: lines };
+  }
+  const bottom = i;
+  let top = -1;
+  for (let j = bottom - 1; j >= 0; j--) {
+    if (/[╭┌┏]/.test(lines[j]) && BORDER_ONLY.test(lines[j])) { top = j; break; }
+  }
+  if (top === -1) return { body: null, header: lines };
+  const body = lines.slice(top + 1, bottom).map(unbox).filter(l => l !== '');
+  return { body, header: lines.slice(0, top) };
 }
 
-function isSkillActivationPrompt(promptText) {
-  return /Activate Skill/i.test(promptText) && /Do you want to proceed\?/i.test(promptText);
+function lastHeaderMatch(headerLines, regex) {
+  for (let i = headerLines.length - 1; i >= 0; i--) {
+    const m = unbox(headerLines[i]).match(regex);
+    if (m) return m;
+  }
+  return null;
 }
 
-// Gemini's prompt renders the requested command in a box above the Yes/No menu, e.g.
-// "Shell  Get-ChildItem -Path "...""; this is a best-effort extraction, not a parser --
-// if it can't confidently find the command, evaluate() escalates rather than guessing.
-function extractRequestedCommand(promptText) {
-  const match = promptText.match(/Shell\s{1,4}(.+)/i);
-  return match ? match[1].trim() : null;
+/** The command of the newest shell prompt, or { error } when it cannot be read safely. */
+function extractRequestedCommand(pre) {
+  const { body, header } = splitPromptRegion(pre);
+  if (body) {
+    // One line only: a wrapped, multi-line or truncated ("... hidden ...") command may hold
+    // text we cannot see, so it always goes to the human.
+    if (body.length !== 1) return { error: 'multi-line-command' };
+    return { command: body[0].trim() };
+  }
+  // No body box (older builds): "Shell <command>" on the header line. \b keeps a window
+  // title such as "Windows PowerShell 5.1" from matching.
+  const m = lastHeaderMatch(header, /\b(?:Shell|run_shell_command)\s{1,4}(.+)$/);
+  return m ? { command: m[1].trim() } : { error: 'command-not-parsed' };
 }
 
-// Edit confirmations print "Target: <fileName>" alongside the diff.
-function extractEditTarget(promptText) {
-  const match = promptText.match(/Target:\s*([^\n\r]+)/i);
-  return match ? match[1].trim() : null;
+/** The target file of the newest edit prompt, or null. */
+function extractEditTarget(pre) {
+  const { header } = splitPromptRegion(pre);
+  const m = lastHeaderMatch(header, /\b(?:Edit|WriteFile)\s{1,4}(?:Create\s+|Writing to\s+|No file changes to\s+)?(.+?)(?::\s.*)?$/);
+  if (m) return m[1].trim().replace(/^["']|["']$/g, '');
+  const legacy = lastHeaderMatch(header, /Target:\s*["']?([^"']+)["']?$/i);
+  return legacy ? legacy[1].trim() : null;
 }
 
 function extractSkillName(promptText) {
@@ -148,14 +206,14 @@ function fileMatchesExpected(fileName, expectedFiles) {
 // below -- the untrusted-input-marker check and DANGEROUS_PATTERNS veto above are NOT
 // affected by it and stay in force unconditionally. It never applies to edit or skill
 // prompts, only shell execution prompts.
-function evaluateShellPrompt(promptText, sleepMode = false) {
-  if (containsUntrustedMarker(promptText)) {
+function evaluateShellPrompt(region, sleepMode = false) {
+  if (containsUntrustedMarker(region.all)) {
     return { isPrompt: true, decision: 'ESCALATE', reason: 'untrusted-input-marker' };
   }
 
-  const command = extractRequestedCommand(promptText);
+  const { command, error } = extractRequestedCommand(region.pre);
   if (!command) {
-    return { isPrompt: true, decision: 'ESCALATE', reason: 'command-not-parsed' };
+    return { isPrompt: true, decision: 'ESCALATE', reason: error || 'command-not-parsed' };
   }
 
   if (hasChainingOrPiping(command) || DANGEROUS_PATTERNS.some((p) => p.test(command))) {
@@ -174,12 +232,12 @@ function evaluateShellPrompt(promptText, sleepMode = false) {
   return { isPrompt: true, decision: 'ESCALATE', reason: 'no-safe-category-match', command };
 }
 
-function evaluateEditPrompt(promptText, context) {
-  if (containsUntrustedMarker(promptText)) {
+function evaluateEditPrompt(region, context) {
+  if (containsUntrustedMarker(region.all)) {
     return { isPrompt: true, decision: 'ESCALATE', reason: 'untrusted-input-marker' };
   }
 
-  const fileName = extractEditTarget(promptText);
+  const fileName = extractEditTarget(region.pre);
   if (!fileName) {
     return { isPrompt: true, decision: 'ESCALATE', reason: 'edit-target-not-parsed' };
   }
@@ -188,20 +246,20 @@ function evaluateEditPrompt(promptText, context) {
     return { isPrompt: true, decision: 'ESCALATE', reason: 'sensitive-file', command: fileName };
   }
 
-  const claimedTasks = (context && context.claimedClaudeDelegatedTasks) || [];
+  const claimedTasks = (context && (context.claimedDelegatedTasks || context.claimedClaudeDelegatedTasks)) || [];
   for (const task of claimedTasks) {
     const matchedEntry = fileMatchesExpected(fileName, task.expectedFiles);
     if (matchedEntry) {
       return {
         isPrompt: true,
         decision: 'AUTO_APPROVE',
-        reason: `claude-delegated-task:${task.correlationId}`,
+        reason: `delegated-task:${task.correlationId}`,
         command: fileName
       };
     }
   }
 
-  return { isPrompt: true, decision: 'ESCALATE', reason: 'no-matching-claude-delegated-task', command: fileName };
+  return { isPrompt: true, decision: 'ESCALATE', reason: 'no-matching-delegated-task', command: fileName };
 }
 
 function evaluateSkillActivationPrompt(promptText) {
@@ -222,25 +280,54 @@ function evaluateSkillActivationPrompt(promptText) {
 /**
  * @param {string} promptText - a quiet-output snapshot of the Gemini terminal's raw
  *   PTY output (may include ANSI escape sequences).
- * @param {{claimedClaudeDelegatedTasks?: Array<{correlationId: string, expectedFiles: string[]}>, sleepMode?: boolean}} [context]
- *   - claimedClaudeDelegatedTasks: currently CLAIMED/RUNNING tasks where fromAgent === 'claude'
- *     and toAgent === 'gemini', used only to scope edit-prompt auto-approval to files Claude
- *     already declared.
+ * @param {{claimedDelegatedTasks?: Array<{correlationId: string, expectedFiles: string[]}>, claimedClaudeDelegatedTasks?: Array<{correlationId: string, expectedFiles: string[]}>, sleepMode?: boolean}} [context]
+ *   - claimedDelegatedTasks: currently CLAIMED/RUNNING tasks delegated to this terminal,
+ *     used to scope edit-prompt auto-approval to files declared in expectedFiles.
  *   - sleepMode: user-controlled toggle that widens shell-prompt auto-approval beyond
  *     SAFE_CATEGORIES to any command that isn't dangerous/untrusted. Has no effect on edit
  *     or skill-activation prompts.
  * @returns {{isPrompt: boolean, decision?: 'AUTO_APPROVE'|'ESCALATE', reason?: string, command?: string}}
  */
 export function evaluate(promptText, context = {}) {
-  promptText = stripAnsi(promptText);
-  if (isEditApprovalPrompt(promptText)) {
-    return evaluateEditPrompt(promptText, context);
+  const stripped = stripAnsi(promptText);
+
+  // The snapshot is a rolling window of recent output, so it can still hold prompts that
+  // were already answered. Only the newest prompt counts: the one whose question appears
+  // last. Its region runs from the end of the previous question (or at most 4000 chars
+  // back) to the end of the snapshot.
+  const QUESTIONS = [
+    { type: 'edit', re: /Apply this change\?/g },
+    { type: 'shell', re: /Allow execution of/g },
+    { type: 'skill', re: /Activate Skill/g }
+  ];
+  const hits = [];
+  for (const q of QUESTIONS) {
+    for (const m of stripped.matchAll(q.re)) hits.push({ type: q.type, idx: m.index, end: m.index + m[0].length });
   }
-  if (isShellApprovalPrompt(promptText)) {
-    return evaluateShellPrompt(promptText, !!context.sleepMode);
+  if (hits.length === 0) return { isPrompt: false };
+  hits.sort((a, b) => a.idx - b.idx);
+  const latest = hits[hits.length - 1];
+  const previous = hits.length > 1 ? hits[hits.length - 2] : null;
+  const start = Math.max(previous ? previous.end : 0, latest.idx - 4000);
+  const pre = stripped.slice(start, latest.idx);
+  const post = stripped.slice(latest.idx);
+  const region = { pre, post, all: pre + post };
+
+  if (latest.type === 'edit') {
+    if (!/Allow once/i.test(post)) return { isPrompt: false };
+    return evaluateEditPrompt(region, context);
   }
-  if (isSkillActivationPrompt(promptText)) {
-    return evaluateSkillActivationPrompt(promptText);
+  if (latest.type === 'shell') {
+    if (!/Allow once/i.test(post)) return { isPrompt: false };
+    // MCP tool calls ask "Allow execution of MCP tool ..."; they are not shell commands.
+    if (/^Allow execution of\s+MCP tool/i.test(post)) {
+      return { isPrompt: true, decision: 'ESCALATE', reason: 'mcp-tool' };
+    }
+    return evaluateShellPrompt(region, !!context.sleepMode);
+  }
+  if (latest.type === 'skill') {
+    if (!/Do you want to proceed\?/i.test(post) && !/Allow once/i.test(post)) return { isPrompt: false };
+    return evaluateSkillActivationPrompt(post);
   }
   return { isPrompt: false };
 }

@@ -39,10 +39,11 @@ function fmtDuration(ms) {
 }
 
 export class WorkDispatcher {
-  constructor({ intercom, terminalManager, store, broadcast = null, options = {} }) {
+  constructor({ intercom, terminalManager, store, resourceGuard = null, broadcast = null, options = {} }) {
     this.intercom = intercom;
     this.terminals = terminalManager;
     this.store = store;
+    this.resourceGuard = resourceGuard;
     this.broadcast = broadcast;
     this.opts = { ...DEFAULT_DISPATCH, ...options };
     this.timer = null;
@@ -282,8 +283,10 @@ export class WorkDispatcher {
       }
       const inst = this.terminals.getInstance(d.terminalId);
       if (inst.autoPickup === false) continue;
-      // Advice answers go to a worker that is mid-task by design; reports wait until the parent is free.
-      const blocker = this.idleBlocker(d.terminalId, { allowWhileWorking: d.kind === 'advice_answer' || d.kind === 'advice_request' });
+      // Every outbox message is for a terminal that is mid-task by design: advice goes to a
+      // worker on its task, and a report goes to a parent whose own task is waiting for it
+      // (blocking on that task would deadlock). The other checks still wait for its turn to end.
+      const blocker = this.idleBlocker(d.terminalId, { allowWhileWorking: true });
       if (blocker) continue;
 
       await this._inject(d.terminalId, d.message);
@@ -306,6 +309,7 @@ export class WorkDispatcher {
   }
 
   async _wakeIdleWorkers() {
+    if (this.resourceGuard && this.resourceGuard.isCapped) return;
     const now = Date.now();
     for (const inst of this.terminals.listAgentInstances()) {
       if (inst.autoPickup === false) continue;

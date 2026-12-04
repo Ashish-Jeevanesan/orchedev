@@ -34,9 +34,11 @@
     "test:pnp": "node tests/test_plug_and_play_terminals.js",
     "test:queue": "node tests/test_work_queue.js",
     "test:workspaces": "node tests/test_workspaces.js",
-    "test:all": "node tests/run_all_tests.js && node tests/ui_integration_tests.js && node tests/test_tab_switch_regression.js && node tests/test_working_directory.js && node tests/test_single_character_echo.js && node tests/test_terminal_restart_cwd.js && node tests/test_mcp_bridge_lifecycle.js && node tests/test_plug_and_play_terminals.js && node tests/test_work_queue.js && node tests/test_activity_usage.js && node tests/test_named_agents.js && node tests/acceptance/run_acceptance_audit.js && node --test utils/date-utils.test.js && node tests/test_workspaces.js",
+    "test:all": "node tests/run_all_tests.js && node tests/ui_integration_tests.js && node tests/test_tab_switch_regression.js && node tests/test_working_directory.js && node tests/test_single_character_echo.js && node tests/test_terminal_restart_cwd.js && node tests/test_mcp_bridge_lifecycle.js && node tests/test_plug_and_play_terminals.js && node tests/test_work_queue.js && node tests/test_activity_usage.js && node tests/test_named_agents.js && node tests/acceptance/run_acceptance_audit.js && node --test utils/date-utils.test.js && node tests/test_workspaces.js && node tests/test_approval_and_usage_fixes.js && node tests/test_theme_resources_mirror_updates.js",
     "test:activity": "node tests/test_activity_usage.js",
-    "test:names": "node tests/test_named_agents.js"
+    "test:names": "node tests/test_named_agents.js",
+    "test:fixes": "node tests/test_approval_and_usage_fixes.js",
+    "test:theme_resources": "node tests/test_theme_resources_mirror_updates.js"
   },
   "dependencies": {
     "@homebridge/node-pty-prebuilt-multiarch": "^0.14.1",

@@ -19,9 +19,16 @@ import { TaskCoordinatorService } from './task_coordinator_service.js';
 import { IntercomService, TaskSecurityError } from './intercom_service.js';
 import { WorkspaceAuthorizationService } from './workspace_authorization.js';
 import { logger } from './logger.js';
+import { OsNotifier } from './os_notifier.js';
+import { ResourceGuard } from './resource_guard.js';
 import { evaluate as evaluateGeminiApprovalPrompt } from './gemini_approval_policy.js';
 import { TranscriptMirror } from './transcript_mirror.js';
 import { fileURLToPath as __toPath } from 'url';
+
+// The desktop shell passes its own version; npm start falls back to package.json.
+const APP_VERSION = process.env.ORCHEDEV_VERSION || (() => {
+  try { return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version; } catch (e) { return null; }
+})();
 const __serverDir = path.dirname(__toPath(import.meta.url));
 
 function openFolderPicker() {
@@ -122,12 +129,9 @@ export class WorkbenchServer {
     this.sessionPairings = new SessionPairings({ cwd });
     this.transcriptMirror = new TranscriptMirror({ cwd });
     this.terminalManager.onGlobalExit((id) => {
+      this._mirrorTerminal(id);
+      this._releaseAgentPeer(id, 'Terminal process exited');
       this._recordSessionPairing();
-      const status = this.terminalManager.getStatus(id);
-      if (status?.cliSessionId) {
-        if (id === 'claude') this.transcriptMirror.mirrorClaude(status.cliSessionId, this.currentProjectCwd);
-        if (id === 'gemini') this.transcriptMirror.mirrorGemini(status.cliSessionId, this.currentProjectCwd);
-      }
     });
     this.coordinatorService = null;
     this.workspaceAuth = new WorkspaceAuthorizationService({ baseCwd: cwd });
@@ -137,10 +141,12 @@ export class WorkbenchServer {
     this.allocatedPort = null;
     this._geminiMcpHealthInterval = null;
     this._lastApprovalSnapshot = null;
-    // Set when a Gemini permission prompt is escalated (not auto-approved) so Claude's
-    // get_delegation_status / get_inbox polls can see *why* Gemini looks stuck instead
-    // of the delegate_to_gemini call just timing out silently (see BUGS.md BUG-001).
-    this._geminiApprovalBlock = null;
+    // Per-terminal state for Gemini permission prompts: terminalId -> block
+    this._geminiApprovalBlocks = new Map();
+    this._geminiCooldowns = new Map(); // terminalId -> { command, at }
+    this._watchedGeminiTerminals = new Set();
+    this._watchedClaudeTerminals = new Set();
+    this._debounceMirrorTimers = new Map();
     // "Sleep Mode": a human-operated toggle (header button, /api/gemini/sleep-mode) that
     // widens Gemini's shell-prompt auto-approval beyond gemini_approval_policy.js's
     // SAFE_CATEGORIES allowlist -- for unattended stretches (e.g. overnight) where no one
@@ -148,6 +154,19 @@ export class WorkbenchServer {
     // DANGEROUS_PATTERNS vetoes in that policy are never affected by this flag. Off by
     // default on every process start; never persisted across restarts.
     this._geminiSleepMode = false;
+
+    this.osNotifier = new OsNotifier({ desktop: process.env.ORCHEDEV_DESKTOP === '1' });
+    this.resourceGuard = null;
+    this.availableUpdate = null;
+  }
+
+  get _geminiApprovalBlock() {
+    return this._geminiApprovalBlocks.get('gemini') || null;
+  }
+
+  set _geminiApprovalBlock(val) {
+    if (val) this._geminiApprovalBlocks.set('gemini', val);
+    else this._geminiApprovalBlocks.delete('gemini');
   }
 
   async start() {
@@ -167,11 +186,21 @@ export class WorkbenchServer {
       activeWorkspaceId: this.activeWorkspaceId
     });
 
+    this.resourceGuard = new ResourceGuard({
+      serverPid: process.pid,
+      terminalManager: this.terminalManager,
+      intercom: this.intercomService,
+      store: this.store,
+      broadcast: (type, payload) => this.broadcastEvent(type, payload)
+    });
+    this.resourceGuard.start();
+
     if (this.dispatchOptions) {
       this.dispatcher = new WorkDispatcher({
         intercom: this.intercomService,
         terminalManager: this.terminalManager,
         store: this.store,
+        resourceGuard: this.resourceGuard,
         broadcast: (type, payload) => this.broadcastEvent(type, payload),
         options: typeof this.dispatchOptions === 'object' ? this.dispatchOptions : {}
       });
@@ -182,15 +211,24 @@ export class WorkbenchServer {
       terminalManager: this.terminalManager,
       intercom: this.intercomService,
       broadcast: (type, payload) => this.broadcastEvent(type, payload),
-      extraWaiting: (id) => (id === 'gemini' && this._geminiApprovalBlock)
-        ? `Waiting for you to answer a permission prompt${this._geminiApprovalBlock.command ? `: ${this._geminiApprovalBlock.command}` : ''}`
-        : null
+      extraWaiting: (id) => {
+        const blk = this._geminiApprovalBlocks.get(id);
+        return blk ? `Waiting for you to answer a permission prompt${blk.command ? `: ${blk.command}` : ''}` : null;
+      }
     });
     this.activity.start();
     if (this.dispatcher) this.dispatcher.activity = this.activity;
     // Execution time limits pause while the worker is waiting for you (prompt or question)
     this.intercomService.waitingOnHuman = (task) => {
       try { return this.activity.compute(task.toAgent).state === 'waiting'; } catch (e) { return false; }
+    };
+    // ...and while it only waits for work it delegated. "Busy" means the agent is really doing
+    // something (hooks or screen), not merely "on a task" while its terminal sits quiet.
+    this.intercomService.agentBusy = (id) => {
+      try {
+        const a = this.activity.compute(id);
+        return a.state === 'working' && a.source !== 'task';
+      } catch (e) { return false; }
     };
 
     this.usage = new UsageTracker({
@@ -240,24 +278,35 @@ export class WorkbenchServer {
           }
         }, 20000);
 
-        // Scoped, logged auto-approval for Gemini's own permission prompts -- see
-        // gemini_approval_policy.js for the rules. Never acts on anything flagged as
-        // carrying untrusted input; those are always left for the human.
-        this.terminalManager.onQuietOutput('gemini', (snapshot) => this._handleGeminiApprovalPrompt(snapshot));
+        // Scoped, logged auto-approval for Gemini's own permission prompts across all gemini instances,
+        // and transcript mirroring for both Claude and Gemini terminals.
+        for (const inst of this.terminalManager.instances.values()) {
+          if (inst.integration === 'gemini') {
+            this._watchGeminiTerminal(inst.id);
+          }
+          if (inst.integration === 'claude') {
+            this._watchClaudeTerminal(inst.id);
+          }
+        }
+        this.terminalManager.onInstanceCreated((inst) => {
+          if (inst.integration === 'gemini') {
+            this._watchGeminiTerminal(inst.id);
+          }
+          if (inst.integration === 'claude') {
+            this._watchClaudeTerminal(inst.id);
+          }
+        });
 
-        // Mirroring on quiet output for cross-device synchronization
-        this.terminalManager.onQuietOutput('claude', () => {
-          const status = this.terminalManager.getStatus('claude');
-          if (status?.cliSessionId) {
-            this.transcriptMirror.mirrorClaude(status.cliSessionId, this.currentProjectCwd);
-          }
-        });
-        this.terminalManager.onQuietOutput('gemini', () => {
-          const status = this.terminalManager.getStatus('gemini');
-          if (status?.cliSessionId) {
-            this.transcriptMirror.mirrorGemini(status.cliSessionId, this.currentProjectCwd);
-          }
-        });
+        // 10s debounced mirror trigger on any terminal output (ensures mid-turn and chunked output are mirrored)
+        this.terminalManager.onAnyOutput((id) => this._scheduleDebouncedMirror(id));
+
+        // Immediate mirror when a task completes
+        if (this.intercomService?.events) {
+          this.intercomService.events.on('task_completed', ({ task }) => {
+            if (task?.fromAgent) this._mirrorTerminal(task.fromAgent);
+            if (task?.toAgent) this._mirrorTerminal(task.toAgent);
+          });
+        }
 
         resolve({
           port: this.allocatedPort,
@@ -277,6 +326,31 @@ export class WorkbenchServer {
       }
     }
 
+    if (this.osNotifier) {
+      try {
+        if (type === 'approval_requested' && payload?.task) {
+          const task = payload.task;
+          const targetInst = this.terminalManager?.getInstance(task.toAgent);
+          const toName = targetInst ? (targetInst.name || targetInst.label || task.toAgent) : task.toAgent;
+          const firstLine = String(task.instructions || '').trim().split(/\r?\n/)[0] || 'Approval required';
+          this.osNotifier.notify({
+            tag: task.correlationId,
+            title: `Approval needed: task for ${toName}`,
+            body: firstLine
+          });
+        } else if (type === 'gemini_approval' && payload?.decision === 'ESCALATED') {
+          const termId = payload.terminalId || 'gemini';
+          const termInst = this.terminalManager?.getInstance(termId);
+          const termName = termInst ? (termInst.name || termInst.label || termId) : termId;
+          const desc = payload.command || payload.reason || 'Permission prompt needs review';
+          this.osNotifier.notify({
+            tag: `gemini-approval:${termId}:${payload.command || payload.reason || ''}`,
+            title: `${termName} is waiting for approval`,
+            body: desc
+          });
+        }
+      } catch (e) {}
+    }
   }
 
   // Note: queued-task wake-ups for every worker terminal (Gemini included) are handled by
@@ -357,83 +431,139 @@ export class WorkbenchServer {
     return merged;
   }
 
-  _handleGeminiApprovalPrompt(snapshot) {
+  _watchGeminiTerminal(id) {
+    if (this._watchedGeminiTerminals.has(id)) return;
+    this._watchedGeminiTerminals.add(id);
+    this.terminalManager.onQuietOutput(id, (snapshot) => this._handleGeminiApprovalPrompt(id, snapshot));
+    // Transcripts can be many MB: mirror through the per-terminal debounce, not on every quiet event.
+    this.terminalManager.onQuietOutput(id, () => this._scheduleDebouncedMirror(id));
+  }
+
+  _watchClaudeTerminal(id) {
+    if (this._watchedClaudeTerminals.has(id)) return;
+    this._watchedClaudeTerminals.add(id);
+    this.terminalManager.onQuietOutput(id, () => this._scheduleDebouncedMirror(id));
+  }
+
+  _scheduleDebouncedMirror(id) {
+    if (!id || this._debounceMirrorTimers.has(id)) return;
+    const timer = setTimeout(() => {
+      this._debounceMirrorTimers.delete(id);
+      this._mirrorTerminal(id);
+    }, 10000);
+    timer.unref?.();
+    this._debounceMirrorTimers.set(id, timer);
+  }
+
+  _mirrorTerminal(id) {
+    if (!id) return;
+    const status = this.terminalManager.getStatus(id);
+    if (!status?.cliSessionId) return;
+    const inst = this.terminalManager.getInstance(id);
+    const integration = inst?.integration || (id.startsWith('claude') ? 'claude' : id.startsWith('gemini') ? 'gemini' : null);
+    if (integration === 'claude') {
+      this.transcriptMirror.mirrorClaude(status.cliSessionId, this.currentProjectCwd);
+    } else if (integration === 'gemini') {
+      this.transcriptMirror.mirrorGemini(status.cliSessionId, this.currentProjectCwd);
+    }
+    this._recordSessionPairing();
+  }
+
+  _handleGeminiApprovalPrompt(terminalIdOrSnapshot, maybeSnapshot) {
+    const terminalId = typeof maybeSnapshot === 'string' ? terminalIdOrSnapshot : 'gemini';
+    const snapshot = typeof maybeSnapshot === 'string' ? maybeSnapshot : terminalIdOrSnapshot;
+
     try {
-      const claimedClaudeDelegatedTasks = this.intercomService
+      const claimedDelegatedTasks = this.intercomService
         ? this.intercomService.getAllDelegations().filter(
-            (t) => t.toAgent === 'gemini' && t.fromAgent === 'claude' &&
+            (t) => t.toAgent === terminalId &&
                    (t.state === 'CLAIMED' || t.state === 'RUNNING')
           )
         : [];
 
       const result = evaluateGeminiApprovalPrompt(snapshot, {
-        claimedClaudeDelegatedTasks,
+        claimedDelegatedTasks,
+        claimedClaudeDelegatedTasks: claimedDelegatedTasks,
         sleepMode: this._geminiSleepMode
       });
 
       if (!result.isPrompt) {
         // Gemini's output has moved past any recognized prompt -- if we had it marked
         // as blocked, the human must have answered it directly in the terminal.
-        if (this._geminiApprovalBlock) {
-          logger.info('GEMINI_APPROVAL:RESOLVED', 'Gemini approval prompt no longer present; clearing block', {
-            correlationId: this._geminiApprovalBlock.correlationId
+        if (this._geminiApprovalBlocks.has(terminalId)) {
+          const blk = this._geminiApprovalBlocks.get(terminalId);
+          logger.info('GEMINI_APPROVAL:RESOLVED', `Gemini approval prompt for ${terminalId} no longer present; clearing block`, {
+            terminalId,
+            correlationId: blk?.correlationId
           });
-          this._geminiApprovalBlock = null;
+          this._geminiApprovalBlocks.delete(terminalId);
         }
         return;
       }
 
       if (result.decision === 'AUTO_APPROVE') {
-        if (this._lastApprovalSnapshot === snapshot) return; // cheap guard against re-firing on an unchanged buffer
-        this._lastApprovalSnapshot = snapshot;
-        this._geminiApprovalBlock = null;
-        this.terminalManager.write('gemini', '1\r');
-        logger.info('GEMINI_APPROVAL:AUTO_APPROVED', `Auto-approved Gemini permission prompt (category: ${result.reason})`, {
+        const now = Date.now();
+        const cd = this._geminiCooldowns.get(terminalId);
+        if (cd && cd.command === result.command && (now - cd.at) < 1500) {
+          return;
+        }
+        this._geminiCooldowns.set(terminalId, { command: result.command, at: now });
+        this._geminiApprovalBlocks.delete(terminalId);
+        this.terminalManager.write(terminalId, '1\r');
+        this.terminalManager.resetOutputWatch(terminalId);
+        logger.info('GEMINI_APPROVAL:AUTO_APPROVED', `Auto-approved Gemini permission prompt for ${terminalId} (category: ${result.reason})`, {
+          terminalId,
           command: result.command,
           reason: result.reason,
           sleepMode: this._geminiSleepMode
         });
         this.broadcastEvent('gemini_approval', {
+          terminalId,
           decision: 'AUTO_APPROVED',
           command: result.command,
           reason: result.reason,
           sleepMode: this._geminiSleepMode,
-          timestamp: Date.now()
+          timestamp: now
         });
       } else {
         // Escalated: the human decides, never Claude. Record it against whichever task
         // is currently claimed/running so Claude's status polls can see it and wait for
         // the user, instead of the delegate_to_gemini call just timing out silently.
-        const activeTask = claimedClaudeDelegatedTasks[0] || null;
-        const alreadyBlockedOnSame = this._geminiApprovalBlock &&
-          this._geminiApprovalBlock.command === result.command &&
-          this._geminiApprovalBlock.reason === result.reason;
+        const activeTask = claimedDelegatedTasks[0] || null;
+        const currentBlock = this._geminiApprovalBlocks.get(terminalId);
+        const alreadyBlockedOnSame = currentBlock &&
+          currentBlock.command === result.command &&
+          currentBlock.reason === result.reason;
 
-        this._geminiApprovalBlock = {
+        const block = {
           correlationId: activeTask ? activeTask.correlationId : null,
           command: result.command || null,
           reason: result.reason,
-          since: alreadyBlockedOnSame ? this._geminiApprovalBlock.since : Date.now()
+          since: alreadyBlockedOnSame ? currentBlock.since : Date.now()
         };
+        this._geminiApprovalBlocks.set(terminalId, block);
 
-        logger.info('GEMINI_APPROVAL:ESCALATED', `Left Gemini permission prompt for human review (${result.reason})`, {
+        logger.info('GEMINI_APPROVAL:ESCALATED', `Left Gemini permission prompt for ${terminalId} for human review (${result.reason})`, {
+          terminalId,
           command: result.command || null,
           reason: result.reason,
-          correlationId: this._geminiApprovalBlock.correlationId
+          correlationId: block.correlationId
         });
 
         if (!alreadyBlockedOnSame) {
           this.broadcastEvent('gemini_approval', {
+            terminalId,
             decision: 'ESCALATED',
             command: result.command || null,
             reason: result.reason,
-            correlationId: this._geminiApprovalBlock.correlationId,
+            correlationId: block.correlationId,
+            sleepMode: this._geminiSleepMode,
             timestamp: Date.now()
           });
         }
       }
     } catch (err) {
-      logger.warn('GEMINI_APPROVAL:HANDLER_ERROR', `Approval prompt handler error: ${err.message}`);
+      logger.warn('GEMINI_APPROVAL:HANDLER_ERROR', `Approval prompt handler error for ${terminalId}: ${err.message}`);
     }
   }
 
@@ -452,6 +582,18 @@ export class WorkbenchServer {
     } catch (e) {
       logger.warn('INTERCOM:PEER_RELEASE_WARN', `Could not release MCP peer '${agentId}': ${e.message}`);
     }
+  }
+
+  /** The desktop shell found a new release (ORCHEDEV_UPDATE_AVAILABLE on our stdin). */
+  setAvailableUpdate(info) {
+    if (!info || typeof info.version !== 'string') return;
+    this.availableUpdate = {
+      version: info.version.slice(0, 40),
+      currentVersion: typeof info.currentVersion === 'string' ? info.currentVersion.slice(0, 40) : APP_VERSION,
+      notes: typeof info.notes === 'string' ? info.notes.slice(0, 2000) : ''
+    };
+    logger.info('UPDATE:AVAILABLE', `OrcheDev ${this.availableUpdate.version} is available`);
+    this.broadcastEvent('update_status', this.availableUpdate);
   }
 
   getAgentApproval() {
@@ -494,7 +636,8 @@ export class WorkbenchServer {
       agentApprovalLocked: !!this.agentApprovalOverride,
       dbPath: this.store.dbPath,
       persistent: !this.store.isMemory,
-      geminiDailyLimit: Number(this.store.getSetting('usage.geminiDailyLimit', 1000)) || 1000
+      geminiDailyLimit: Number(this.store.getSetting('usage.geminiDailyLimit', 1000)) || 1000,
+      maxRamPct: this.resourceGuard ? this.resourceGuard.getCapPct() : 70
     };
   }
 
@@ -605,6 +748,9 @@ export class WorkbenchServer {
               if (authTimer) clearTimeout(authTimer);
               this.eventSockets.add(ws);
               ws.send(JSON.stringify({ type: 'auth_success', persistence: 'SESSION_ONLY' }));
+              if (this.usage) {
+                ws.send(JSON.stringify({ type: 'usage_status', payload: this.usage.snapshot() }));
+              }
             } else {
               ws.close(4003, 'Invalid token');
             }
@@ -787,7 +933,10 @@ export class WorkbenchServer {
         settings: this.getSettings(),
         geminiSleepMode: this._geminiSleepMode,
         activity: this.activity ? this.activity.tick() : {},
-        usage: this.usage ? this.usage.snapshot() : null
+        usage: this.usage ? this.usage.snapshot() : null,
+        desktop: process.env.ORCHEDEV_DESKTOP === '1',
+        version: APP_VERSION,
+        availableUpdate: this.availableUpdate
       }));
     }
 
@@ -1270,6 +1419,16 @@ export class WorkbenchServer {
         return res.end(JSON.stringify({ error: 'No workspace open', code: 'ERR_NO_WORKSPACE' }));
       }
 
+      // Over the memory limit no NEW terminal starts. A restart of a running terminal frees
+      // memory, so it stays allowed (it is the banner's suggested fix).
+      if (action === 'start' && this.resourceGuard?.isCapped && this.terminalManager.getStatus(termId)?.status !== 'RUNNING') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          error: `${this.resourceGuard.describe()} Close or restart a terminal first.`,
+          code: 'ERR_RAM_CAP'
+        }));
+      }
+
       try {
         logger.info('API:TERMINAL_ACTION_REQUEST', `Terminal ${termId} action requested: ${action}`, {
           terminalId: termId,
@@ -1576,6 +1735,42 @@ export class WorkbenchServer {
       return this._json(res, 200, this.usage ? this.usage.snapshot() : { providers: {}, context: {} });
     }
 
+    if (pathname === '/api/system/resources' && req.method === 'GET') {
+      return this._json(res, 200, this.resourceGuard ? this.resourceGuard.getStats() : { totalBytes: 0, usedBytes: 0, pct: 0, capPct: 70, isCapped: false });
+    }
+
+    if (pathname === '/api/desktop/check-updates' && req.method === 'POST') {
+      const isDesktop = process.env.ORCHEDEV_DESKTOP === '1';
+      if (isDesktop) {
+        try { process.stdout.write('ORCHEDEV_CHECK_UPDATES\n'); } catch (e) {}
+        return this._json(res, 200, { ok: true, desktop: true });
+      }
+      return this._json(res, 200, { ok: false, desktop: false, error: 'Check for updates is only available in the desktop application' });
+    }
+
+    // Install the update the desktop shell found (it reports it on our stdin, see
+    // setAvailableUpdate). Installing restarts every terminal, so while agents are on tasks
+    // it needs force:true; the UI asks a second time with the task count.
+    if (pathname === '/api/desktop/install-update' && req.method === 'POST') {
+      if (process.env.ORCHEDEV_DESKTOP !== '1') {
+        return this._json(res, 404, { error: 'Update installation is only available in the desktop application' });
+      }
+      let data = {};
+      try { data = JSON.parse(await this._readBody(req, res, 1024) || '{}'); } catch (e) {}
+      const busy = this.intercomService
+        ? this.intercomService.getAllDelegations().filter(t => t.state === 'CLAIMED' || t.state === 'RUNNING')
+        : [];
+      if (busy.length > 0 && data.force !== true) {
+        return this._json(res, 409, { error: 'ERR_TASKS_RUNNING', runningTasks: busy.length });
+      }
+      try { process.stdout.write('ORCHEDEV_INSTALL_UPDATE\n'); } catch (e) {}
+      return this._json(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/desktop/updates' && req.method === 'GET') {
+      return this._json(res, 200, this.availableUpdate || { version: null });
+    }
+
     if (pathname === '/api/settings' && req.method === 'GET') {
       return this._json(res, 200, this.getSettings());
     }
@@ -1596,6 +1791,14 @@ export class WorkbenchServer {
           }
           this.store.setSetting('usage.geminiDailyLimit', n);
           this.usage?.scan();
+        }
+        if (data.maxRamPct !== undefined) {
+          const n = Math.round(Number(data.maxRamPct));
+          if (!Number.isFinite(n) || n < 50 || n > 90) {
+            return this._json(res, 400, { error: 'maxRamPct must be a whole number between 50 and 90' });
+          }
+          this.store.setSetting('resources.maxRamPct', n);
+          this.resourceGuard?.poll();
         }
         const settings = this.getSettings();
         this.broadcastEvent('settings_changed', settings);
@@ -2451,12 +2654,18 @@ export class WorkbenchServer {
       this._geminiMcpHealthInterval = null;
     }
 
+    for (const timer of this._debounceMirrorTimers.values()) {
+      clearTimeout(timer);
+    }
+    this._debounceMirrorTimers.clear();
+
     for (const ws of this.eventSockets) {
       try { ws.close(); } catch (e) {}
     }
     this.eventSockets.clear();
 
     if (this.dispatcher) this.dispatcher.stop();
+    this.resourceGuard?.stop();
     this.activity?.stop();
     this.usage?.stop();
     await this.terminalManager.shutdownAll();

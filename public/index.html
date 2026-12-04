@@ -5,6 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <title>OrcheDev — Agent Workbench</title>
+  <script>
+    (function() {
+      try {
+        const theme = localStorage.getItem('orchedev.theme');
+        if (theme === 'light' || theme === 'dark') {
+          document.documentElement.dataset.theme = theme;
+        }
+      } catch (e) {}
+    })();
+  </script>
   <link rel="icon" type="image/svg+xml" href="/img/orchedev-icon.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="/img/favicon-32.png">
   <link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
@@ -43,6 +53,11 @@
     </div>
 
     <div class="header-center system-pills" role="status" aria-live="polite">
+      <button class="pill pill-warning" id="pill-update-available" style="display:none;" title="Click to install update" aria-label="Update available">
+        <span class="pill-dot"></span>
+        <span class="pill-label">Update</span>
+        <span class="pill-val" id="val-update-version">v0.0.0</span>
+      </button>
       <div class="usage-pills" id="usage-pills" aria-label="Plan usage"></div>
       <button class="pill pill-warning" id="pill-approvals" style="display:none;" title="Review pending delegations">
         <span class="pill-dot blink"></span>
@@ -58,11 +73,17 @@
       </div>
       <button class="icon-btn" id="btn-gemini-sleep-mode" aria-pressed="false" title="Sleep Mode: when ON, Gemini's own shell-execution prompts are auto-approved without waiting for you (file edits and untrusted or dangerous commands still escalate). Every approval is logged."><span class="btn-icon" id="icon-sleep-mode"></span> <span id="sleep-mode-label">Sleep Mode: OFF</span></button>
       <button class="icon-btn" id="btn-open-sessions" title="Browse and resume past Claude / Gemini CLI sessions" aria-label="Session history">Sessions</button>
+      <button class="icon-btn" id="btn-theme-toggle" title="Theme: System (click to cycle)" aria-label="Appearance: System"></button>
       <button class="icon-btn" id="btn-settings" title="Workbench settings" aria-label="Settings"></button>
       <button class="icon-btn" id="btn-toggle-inspector" title="Show or hide the task inspector (Ctrl+I)" aria-label="Toggle task inspector" aria-pressed="true"></button>
       <button class="icon-btn icon-btn-danger" id="btn-shutdown" title="Terminate all processes and close the workbench" aria-label="Shutdown workbench">Shutdown</button>
     </div>
   </header>
+
+  <div class="banner banner-warning" id="ram-cap-banner" style="display:none;" role="alert">
+    <span class="banner-icon" id="icon-ram-cap-banner"></span>
+    <span class="banner-text" id="ram-cap-banner-text"></span>
+  </div>
 
   <!-- ─────────────────────────── Main layout ─────────────────────────── -->
   <main class="workbench-layout" id="workbench-layout">

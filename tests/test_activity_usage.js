@@ -3,6 +3,7 @@
 // plan-usage meters (Claude status line relay, Codex session logs, Gemini estimate).
 // Uses an "echo agent" terminal and the real hook relay script; no AI model usage.
 
+import { AgentActivity } from '../server/agent_activity.js';
 import { WorkbenchServer } from '../server/server.js';
 import { TerminalManager } from '../server/terminal_manager.js';
 import { UsageTracker, _test as usageInternals } from '../server/usage_tracker.js';
@@ -276,6 +277,89 @@ async function run() {
   ic.completeTask({ agentId: 'gemini', sessionId: 's_g', correlationId: t5.correlationId, summary: 'again' });
   assert(enqueued.filter(d => d.kind === 'late_report').length === 1, 'Only one late report per task');
   ic.shutdown?.();
+
+  // ── Part 7: a task's time limit pauses while it waits for work it delegated (BUG-004) ──
+  console.log('\n[Part 7] Waiting for a delegated sub-task pauses the delegator\'s time limit');
+  {
+    const ws7 = path.join(tmp, 'ws7');
+    fs.mkdirSync(ws7, { recursive: true });
+    const store7 = new WorkStore({ dbPath: ':memory:' });
+    const ic7 = new IntercomService({ cwd: ws7, store: store7, executionTimeoutMs: 300, eventBroadcaster: () => {} });
+    ic7.registerAgent({ agentId: 'claude', sessionId: 's_c7', pid: 1, cwd: ws7 });
+    ic7.registerAgent({ agentId: 'gemini', sessionId: 's_g7', pid: 2, cwd: ws7 });
+    let claudeBusy = false;
+    ic7.agentBusy = (id) => id === 'claude' && claudeBusy;
+    const approve = (t) => { if (t.state === 'APPROVAL_REQUESTED') ic7.approveDelegation({ correlationId: t.correlationId }); };
+    const state = (t) => ic7.getDelegation(t.correlationId).state;
+
+    // You give Claude a task; Claude starts it, then hands part of it to Gemini
+    const parent = ic7.createDelegation({ fromAgent: 'user', toAgent: 'claude', instructions: 'Coordinate', cwd: ws7, requiresApproval: false, executionTimeoutMs: 300 });
+    approve(parent);
+    ic7.claimTask({ agentId: 'claude', sessionId: 's_c7', correlationId: parent.correlationId, cwd: ws7 });
+    await sleep(20);
+    const sub = ic7.createDelegation({ fromAgent: 'claude', toAgent: 'gemini', instructions: 'Long analysis', cwd: ws7, requiresApproval: false, executionTimeoutMs: 5000 });
+    approve(sub);
+    assert(ic7.getOpenSubtasks(ic7.getDelegation(parent.correlationId)).length === 1, 'The hand-off is recognised as a sub-task of the running task');
+    ic7.claimTask({ agentId: 'gemini', sessionId: 's_g7', correlationId: sub.correlationId, cwd: ws7 });
+    ic7._checkLifecycleTimeouts();
+    await sleep(500); // longer than the parent's 300 ms budget
+    ic7._checkLifecycleTimeouts();
+    assert(['CLAIMED', 'RUNNING'].includes(state(parent)), 'The delegator does not time out while it only waits for the sub-task');
+    assert(ic7.getDelegation(parent.correlationId).pauseReason === 'subtasks', 'The pause is recorded as waiting for delegated work');
+
+    // Claude works on something else in parallel: its clock runs again
+    claudeBusy = true;
+    ic7._checkLifecycleTimeouts();
+    const pausedAfterFirstWait = ic7.getDelegation(parent.correlationId).pausedMs;
+    assert(pausedAfterFirstWait >= 450, 'The waiting time is added to the paused time');
+    await sleep(400);
+    ic7._checkLifecycleTimeouts();
+    assert(state(parent) === 'TIMED_OUT', 'Time spent working in parallel still counts against the limit');
+
+    // A second delegator, this time blocked in a waiting delegate call: always paused
+    const p2 = ic7.createDelegation({ fromAgent: 'user', toAgent: 'claude', instructions: 'Coordinate again', cwd: ws7, requiresApproval: false, executionTimeoutMs: 300 });
+    approve(p2);
+    ic7.claimTask({ agentId: 'claude', sessionId: 's_c7', correlationId: p2.correlationId, cwd: ws7 });
+    await sleep(20);
+    const s2 = ic7.createDelegation({ fromAgent: 'claude', toAgent: 'gemini', instructions: 'Inline job', cwd: ws7, requiresApproval: false, executionTimeoutMs: 5000 });
+    approve(s2);
+    const origInline = ic7.isAwaitedInline.bind(ic7);
+    ic7.isAwaitedInline = (t) => t.correlationId === s2.correlationId || origInline(t);
+    claudeBusy = true; // the spinner of a waiting tool call looks busy, but it is only waiting
+    ic7._checkLifecycleTimeouts();
+    await sleep(450);
+    ic7._checkLifecycleTimeouts();
+    assert(['CLAIMED', 'RUNNING'].includes(state(p2)), 'A delegator blocked in a waiting delegate call is paused even though its spinner is moving');
+
+    // Once the sub-task finishes, the clock runs again
+    ic7.claimTask({ agentId: 'gemini', sessionId: 's_g7', correlationId: s2.correlationId, cwd: ws7 });
+    ic7.completeTask({ agentId: 'gemini', sessionId: 's_g7', correlationId: s2.correlationId, summary: 'done' });
+    ic7._checkLifecycleTimeouts();
+    assert(ic7.getDelegation(p2.correlationId).humanWaitSince === null, 'The clock resumes when the sub-task is finished');
+    await sleep(400);
+    ic7._checkLifecycleTimeouts();
+    assert(state(p2) === 'TIMED_OUT', 'After the sub-task the limit applies normally again');
+    ic7.shutdown?.();
+  }
+
+  // ── Part 6: an interrupted Claude turn (no Stop hook) must not block the queue ──
+  console.log('\n[Part 6] A "working" hook the terminal disproves does not block new work');
+  {
+    let clock = 1_000_000;
+    const term = { status: 'RUNNING', lastOutputAt: clock, lastUserInputAt: clock };
+    const fakeTm = { getActivity: () => term, getScreenTail: () => '', listInstances: () => [{ id: 'claude' }] };
+    const aa = new AgentActivity({ terminalManager: fakeTm, intercom: null, now: () => clock });
+    aa.recordHook('claude', { event: 'UserPromptSubmit' });
+    assert(aa.hookBlocker('claude') === 'agent is working', 'Right after a prompt the agent counts as working');
+    clock += 30_000; term.lastOutputAt = clock - 500;
+    assert(aa.hookBlocker('claude') === 'agent is working', 'Still working while the spinner keeps redrawing');
+    clock += 60_000; // turn interrupted: no Stop hook and the screen goes quiet
+    assert(aa.hookBlocker('claude') === null, 'A silent terminal clears a stale "working" hook');
+    assert(aa.compute('claude').state === 'idle', 'The tab shows idle again');
+    aa.recordHook('claude', { event: 'Notification', notificationType: 'permission_prompt', message: 'Needs your permission' });
+    clock += 120_000;
+    assert(/waiting/.test(aa.hookBlocker('claude') || ''), 'A quiet terminal waiting for permission still counts as waiting');
+  }
 
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log('\n===============================================================');

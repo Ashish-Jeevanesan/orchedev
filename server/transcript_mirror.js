@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { execSync } from 'child_process';
-import { claudeProjectDirName } from './cli_session_registry.js';
+import { claudeProjectDirName, resolveClaudeProjectDir } from './cli_session_registry.js';
 import { logger } from './logger.js';
 
 export class TranscriptMirror {
@@ -26,7 +26,7 @@ export class TranscriptMirror {
   mirrorClaude(cliSessionId, projectCwd = null) {
     if (!cliSessionId) return false;
     const targetCwd = projectCwd || this.cwd;
-    const sourceDir = path.join(os.homedir(), '.claude', 'projects', claudeProjectDirName(targetCwd));
+    const sourceDir = resolveClaudeProjectDir(targetCwd);
     const sourceFile = path.join(sourceDir, `${cliSessionId}.jsonl`);
 
     if (!fs.existsSync(sourceFile)) {
@@ -62,7 +62,7 @@ export class TranscriptMirror {
   restoreClaude(cliSessionId, projectCwd = null) {
     if (!cliSessionId) return { exists: false, restored: false };
     const targetCwd = projectCwd || this.cwd;
-    const localDir = path.join(os.homedir(), '.claude', 'projects', claudeProjectDirName(targetCwd));
+    const localDir = resolveClaudeProjectDir(targetCwd);
     const localFile = path.join(localDir, `${cliSessionId}.jsonl`);
 
     // 1. Check if already present on this device

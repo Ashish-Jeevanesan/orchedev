@@ -18,6 +18,10 @@ const OUTPUT_WORKING_MS = 2500; // output this recent means the agent is busy
 const ECHO_WINDOW_MS = 1200;    // output this soon after a keystroke is just the echo
 const SCREEN_TAIL_CHARS = 700;  // only the bottom of the screen counts for prompts
 const HOOK_STALE_MS = 10 * 60 * 1000;
+// Claude Code sends no Stop hook when a turn is interrupted (Esc) or a request dies, so a
+// "working" hook can outlive the work. A working agent keeps redrawing its spinner and timer,
+// so a terminal that has been silent this long is not working, whatever the last hook said.
+const HOOK_WORKING_QUIET_MS = 45 * 1000;
 
 export class AgentActivity {
   constructor({ terminalManager, intercom, broadcast = null, extraWaiting = null, now = () => Date.now() }) {
@@ -108,8 +112,8 @@ export class AgentActivity {
     const recentOutput = act.lastOutputAt && now - act.lastOutputAt < OUTPUT_WORKING_MS
       && (act.lastOutputAt - (act.lastUserInputAt || 0)) > ECHO_WINDOW_MS;
 
-    const hook = this.hooks.get(id);
-    if (hook && now - hook.at < HOOK_STALE_MS) {
+    const hook = this._liveHook(id);
+    if (hook) {
       // Hooks are authoritative, except that typing after a question means you answered it
       if (hook.state === 'waiting' && act.lastUserInputAt > hook.at && recentOutput) {
         return { state: 'working', reason: `Working${onTask}`, task: task?.correlationId || null, source: 'hook' };
@@ -159,10 +163,27 @@ export class AgentActivity {
     return snap;
   }
 
+  /** The last hook for a terminal, or null when it is too old or a "working" hook the screen disproves. */
+  _liveHook(id) {
+    const hook = this.hooks.get(id);
+    if (!hook) return null;
+    const now = this.now();
+    if (now - hook.at >= HOOK_STALE_MS) return null;
+    if (hook.state === 'working' && now - hook.at >= HOOK_WORKING_QUIET_MS) {
+      const act = this.terminals.getActivity(id);
+      const lastOutput = act?.lastOutputAt || 0;
+      if (now - lastOutput >= HOOK_WORKING_QUIET_MS) {
+        this.hooks.delete(id); // interrupted turn: fall back to the screen until the next hook
+        return null;
+      }
+    }
+    return hook;
+  }
+
   /** Busy/waiting according to hooks; used by the dispatcher to avoid typing into a busy agent. */
   hookBlocker(id) {
-    const hook = this.hooks.get(id);
-    if (!hook || this.now() - hook.at >= HOOK_STALE_MS) return null;
+    const hook = this._liveHook(id);
+    if (!hook) return null;
     if (hook.state === 'working') return 'agent is working';
     if (hook.state === 'waiting') return `agent is waiting for you (${hook.reason})`;
     return null;

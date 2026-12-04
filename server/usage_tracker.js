@@ -12,6 +12,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { logger } from './logger.js';
 
 const GEMINI_DEFAULT_DAILY_LIMIT = 1000;
 const SCAN_INTERVAL_MS = 60 * 1000;
@@ -58,6 +59,8 @@ export class UsageTracker {
     this.context = {};
     this.timer = null;
     this._lastKey = '';
+    this._geminiFileCache = new Map();
+    this._loggedErrors = new Set();
   }
 
   start() {
@@ -103,8 +106,24 @@ export class UsageTracker {
   }
 
   scan() {
-    try { this._scanCodex(); } catch (e) {}
-    try { this._scanGemini(); } catch (e) {}
+    try {
+      this._scanCodex();
+    } catch (e) {
+      const msg = `Codex scan error: ${e.message}`;
+      if (!this._loggedErrors.has(msg)) {
+        this._loggedErrors.add(msg);
+        logger.warn('USAGE:CODEX_SCAN_ERROR', msg);
+      }
+    }
+    try {
+      this._scanGemini();
+    } catch (e) {
+      const msg = `Gemini scan error: ${e.message}`;
+      if (!this._loggedErrors.has(msg)) {
+        this._loggedErrors.add(msg);
+        logger.warn('USAGE:GEMINI_SCAN_ERROR', msg);
+      }
+    }
     this._emit();
   }
 
@@ -118,7 +137,10 @@ export class UsageTracker {
         if (e.isDirectory()) {
           if (depth < maxDepth) walk(p, depth + 1);
         } else if (predicate(e.name, p)) {
-          try { found.push({ p, m: fs.statSync(p).mtimeMs }); } catch (err) {}
+          try {
+            const st = fs.statSync(p);
+            found.push({ p, m: st.mtimeMs, size: st.size });
+          } catch (err) {}
         }
       }
     };
@@ -167,17 +189,55 @@ export class UsageTracker {
     let requests = 0;
     let tokens = 0;
     for (const f of files) {
+      const cached = this._geminiFileCache.get(f.p);
+      if (cached && cached.mtimeMs === f.m && cached.size === f.size) {
+        const dayCounts = cached.countsByDay[today];
+        if (dayCounts) {
+          requests += dayCounts.requests;
+          tokens += dayCounts.tokens;
+        }
+        continue;
+      }
+
       let text = '';
-      try { text = fs.readFileSync(f.p, 'utf8'); } catch (e) { continue; }
+      try {
+        text = fs.readFileSync(f.p, 'utf8');
+      } catch (e) {
+        if (e.code === 'EBUSY' || e.code === 'EPERM') {
+          // File is currently being written by Gemini CLI; skip without error
+          continue;
+        }
+        const errMsg = `Gemini log file read error (${f.p}): ${e.message}`;
+        if (!this._loggedErrors.has(errMsg)) {
+          this._loggedErrors.add(errMsg);
+          logger.warn('USAGE:GEMINI_FILE_ERROR', errMsg);
+        }
+        continue;
+      }
+
+      const countsByDay = {};
       for (const line of text.split(/\r?\n/)) {
         if (!line.includes('"type":"gemini"')) continue;
         let rec;
         try { rec = JSON.parse(line); } catch (e) { continue; }
         if (rec.type !== 'gemini' || !rec.timestamp) continue;
-        if (pacificDay(Date.parse(rec.timestamp)) !== today) continue;
-        requests++;
-        tokens += Number(rec.tokens && rec.tokens.total) || 0;
+        const d = pacificDay(Date.parse(rec.timestamp));
+        if (!countsByDay[d]) countsByDay[d] = { requests: 0, tokens: 0 };
+        countsByDay[d].requests++;
+        countsByDay[d].tokens += Number(rec.tokens && rec.tokens.total) || 0;
       }
+
+      this._geminiFileCache.set(f.p, { mtimeMs: f.m, size: f.size, countsByDay });
+      const dayCounts = countsByDay[today];
+      if (dayCounts) {
+        requests += dayCounts.requests;
+        tokens += dayCounts.tokens;
+      }
+    }
+    // Forget files that dropped out of the 26-hour window, so the cache stays small
+    const current = new Set(files.map(f => f.p));
+    for (const p of this._geminiFileCache.keys()) {
+      if (!current.has(p)) this._geminiFileCache.delete(p);
     }
     if (requests === 0 && !this.providers.gemini) return;
     const limit = Number(this.getSetting('usage.geminiDailyLimit')) || GEMINI_DEFAULT_DAILY_LIMIT;
@@ -205,12 +265,35 @@ export class UsageTracker {
   }
 
   snapshot() {
-    return { providers: this.providers, context: this.context };
+    const now = this.now();
+    const providers = {};
+    for (const [pKey, provider] of Object.entries(this.providers)) {
+      if (!provider || !Array.isArray(provider.windows)) {
+        providers[pKey] = provider;
+        continue;
+      }
+      const windows = provider.windows.map((w) => {
+        if (w.resetsAt && w.resetsAt <= now) {
+          return { ...w, pct: 0, reset: true };
+        }
+        return { ...w };
+      });
+      providers[pKey] = { ...provider, windows };
+    }
+    return { providers, context: this.context };
   }
 
   _emit() {
     const snap = this.snapshot();
-    const key = JSON.stringify({ p: Object.fromEntries(Object.entries(snap.providers).map(([k, v]) => [k, v.windows])), c: snap.context });
+    const key = JSON.stringify({
+      p: Object.fromEntries(
+        Object.entries(snap.providers).map(([k, v]) => [
+          k,
+          { windows: v.windows, updatedAt: v.updatedAt }
+        ])
+      ),
+      c: snap.context
+    });
     if (key === this._lastKey) return;
     this._lastKey = key;
     if (this.broadcast) this.broadcast('usage_status', snap);

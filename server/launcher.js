@@ -165,6 +165,22 @@ async function runDesktopMode(server, port, sessionToken) {
   process.on('SIGTERM', () => server.shutdown());
   process.stdin.on('end', () => server.shutdown());
   process.stdin.on('error', () => server.shutdown());
+  // The shell also sends us lines (the web UI has no Tauri IPC, so this is how desktop
+  // events reach it): ORCHEDEV_UPDATE_AVAILABLE {"version",...}
+  let pending = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    pending += chunk;
+    let nl;
+    while ((nl = pending.indexOf('\n')) !== -1) {
+      const line = pending.slice(0, nl).trim();
+      pending = pending.slice(nl + 1);
+      if (line.startsWith('ORCHEDEV_UPDATE_AVAILABLE ')) {
+        try { server.setAvailableUpdate(JSON.parse(line.slice('ORCHEDEV_UPDATE_AVAILABLE '.length))); } catch (e) {}
+      }
+    }
+    if (pending.length > 65536) pending = ''; // never buffer without bound
+  });
   process.stdin.resume();
 
   // Must stay the last line written before the shell navigates; it is not logged by the shell.

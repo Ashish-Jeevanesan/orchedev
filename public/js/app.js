@@ -11,6 +11,8 @@ import { LayoutController } from './ui_motion.js';
 import { SessionsViewController } from './sessions_view.js';
 import { UsageView } from './usage_view.js';
 import { WorkspacesViewController } from './workspaces_view.js';
+import { NotificationService } from './notification_service.js';
+import { ThemeService } from './theme_service.js';
 
 function extractAndClearToken() {
   const hash = window.location.hash;
@@ -132,9 +134,35 @@ class WorkbenchApp {
 
     this.terminalView.init();
 
+    this.themeService = new ThemeService({
+      onChange: (mode, effective) => this._updateThemeButton(mode, effective)
+    });
+    this.themeService.apply();
+
+    this.notificationService = new NotificationService({
+      onOpenApproval: (task) => {
+        if (task) {
+          this.taskView?.upsertTask(task);
+          this.taskView?.openApprovalModal(task);
+        }
+      },
+      onFocusTerminal: (terminalId) => {
+        if (terminalId && this.terminalView) {
+          this.terminalView.switchTab?.(terminalId);
+        }
+      }
+    });
+
     this._connectEventsWs();
     await this._verifySession();
     this._bindGlobalActions();
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        this.refreshUsage();
+      }
+    });
+    setInterval(() => this.refreshUsage(), 60000);
   }
 
   _connectEventsWs() {
@@ -150,6 +178,10 @@ class WorkbenchApp {
         this.statusEl.className = 'connection-status connected';
         this.statusEl.querySelector('.status-text').textContent = 'Connected';
       }
+      if (this._wsEverConnected) {
+        this.refreshUsage();
+      }
+      this._wsEverConnected = true;
     };
 
     ws.onmessage = (event) => {
@@ -163,6 +195,13 @@ class WorkbenchApp {
           if (payload.task) {
             this.taskView.upsertTask(payload.task);
             this.taskView.openApprovalModal(payload.task);
+            const targetProfile = this.terminalView?.profiles?.find?.(p => p.id === payload.task.toAgent);
+            const toName = targetProfile?.name || payload.task.toAgent;
+            this.notificationService.notifyApprovalRequest({
+              correlationId: payload.correlationId || payload.task.correlationId,
+              task: payload.task,
+              toAgentName: toName
+            });
           }
         } else if (msg.type === 'approval_decision') {
           const payload = msg.payload;
@@ -192,6 +231,10 @@ class WorkbenchApp {
           this._applyQueueStatus(msg.payload);
         } else if (msg.type === 'settings_changed') {
           this.settings = msg.payload;
+        } else if (msg.type === 'resource_status') {
+          this._applyResourceStatus(msg.payload);
+        } else if (msg.type === 'update_status') {
+          this._applyUpdateStatus(msg.payload);
         } else if (msg.type === 'terminal_profiles') {
           if (msg.payload && Array.isArray(msg.payload.profiles)) {
             this.terminalView.setProfiles(msg.payload.profiles);
@@ -227,6 +270,13 @@ class WorkbenchApp {
               ? `Auto-approved Gemini prompt (${payload.reason})${sleepTag}: ${payload.command || ''}`
               : `Gemini permission prompt needs your review (${payload.reason}): ${payload.command || ''}`
           });
+          if (payload.decision === 'ESCALATED') {
+            this.notificationService.notifyEscalatedPrompt({
+              terminalId: payload.terminalId || 'gemini',
+              command: payload.command,
+              reason: payload.reason
+            });
+          }
         } else if (msg.type === 'gemini_sleep_mode_changed') {
           const enabled = !!(msg.payload && msg.payload.enabled);
           this._setSleepModeUi(enabled);
@@ -291,17 +341,70 @@ class WorkbenchApp {
           type: 'text',
           value: String(s.geminiDailyLimit || 1000),
           help: 'Gemini CLI does not report your remaining quota, so OrcheDev estimates it from the requests made since midnight Pacific time against this limit.'
-        }
+        },
+        {
+          name: 'maxRamPct',
+          label: 'Memory limit (% of RAM)',
+          type: 'select',
+          value: String(s.maxRamPct || 70),
+          options: [50, 60, 70, 80, 90].map(n => ({ value: String(n), label: `${n}%${n === 70 ? ' (default)' : ''}` })),
+          help: 'Above this, OrcheDev pauses new terminals and queued tasks until memory frees up. Running agents are never stopped.'
+        },
+        // The desktop app always shows approvals as system notifications (server/os_notifier.js);
+        // in a browser they need the browser's permission, so the choice is offered there only.
+        // The dialog has no checkbox type, hence a select.
+        ...(this.notificationService.desktop ? [] : [{
+          name: 'notifyApprovals',
+          label: 'System notifications for approvals',
+          type: 'select',
+          value: this.notificationService.isEnabled() ? 'on' : 'off',
+          options: [
+            { value: 'on', label: 'Show when OrcheDev is in the background' },
+            { value: 'off', label: 'Off' }
+          ],
+          help: 'Your browser asks for permission the first time.'
+        }]),
+        ...(this.notificationService.desktop ? [{
+          name: 'desktopUpdates',
+          label: `Updates (OrcheDev v${this.appVersion || '?'})`,
+          type: 'select',
+          value: 'idle',
+          options: [
+            { value: 'idle', label: `Installed: v${this.appVersion || '?'}` },
+            { value: 'check', label: 'Check for updates now' }
+          ],
+          help: 'OrcheDev also checks every hour and when you come back to it, and always asks before installing.'
+        }] : [])
       ]
     });
     if (!values) return;
+    if (values.desktopUpdates === 'check') {
+      try {
+        const checkRes = await fetch('/api/desktop/check-updates', {
+          method: 'POST',
+          headers: { 'X-Session-Token': this.token }
+        });
+        const checkData = await checkRes.json();
+        if (checkData.ok) {
+          this.activityView.toast('Checking for updates...', 'info');
+        } else {
+          this.activityView.toast(checkData.error || 'Update check failed', 'warning');
+        }
+      } catch (err) {
+        this.activityView.toast(`Update check error: ${err.message}`, 'error');
+      }
+    }
+    if (values.notifyApprovals !== undefined) {
+      this.notificationService.setEnabled(values.notifyApprovals === 'on');
+    }
     try {
       const res = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
         body: JSON.stringify({
           agentApproval: values.agentApproval,
-          ...(String(values.geminiDailyLimit || '').trim() ? { geminiDailyLimit: Number(String(values.geminiDailyLimit).trim()) } : {})
+          ...(String(values.geminiDailyLimit || '').trim() ? { geminiDailyLimit: Number(String(values.geminiDailyLimit).trim()) } : {}),
+          ...(String(values.maxRamPct || '').trim() ? { maxRamPct: Number(String(values.maxRamPct).trim()) } : {})
         })
       });
       const data = await res.json();
@@ -376,6 +479,15 @@ class WorkbenchApp {
       await this.refreshQueue();
       if (typeof data.geminiSleepMode === 'boolean') {
         this._setSleepModeUi(data.geminiSleepMode);
+      }
+      if (typeof data.desktop === 'boolean') {
+        this.notificationService.desktop = data.desktop;
+      }
+      this.notificationService.bindFirstClickPermission();
+
+      this.appVersion = data.version || null;
+      if (data.availableUpdate) {
+        this._applyUpdateStatus(data.availableUpdate);
       }
 
       // Query active peers for initial MCP bridge health indicators
@@ -504,6 +616,15 @@ class WorkbenchApp {
     // 5. Settings
     document.getElementById('btn-settings')?.addEventListener('click', () => this.openSettings());
 
+    // Theme toggle button
+    const themeBtn = document.getElementById('btn-theme-toggle');
+    if (themeBtn) {
+      this._updateThemeButton(this.themeService.get(), this.themeService.effective());
+      themeBtn.addEventListener('click', () => {
+        this.themeService.cycle();
+      });
+    }
+
     // 6. Shutdown Button
     const shutdownBtn = document.getElementById('btn-shutdown');
     if (shutdownBtn) {
@@ -525,8 +646,8 @@ class WorkbenchApp {
             document.body.innerHTML = `
               <div style="display:flex; height:100vh; align-items:center; justify-content:center; flex-direction:column; gap:16px;">
                 <h2>Workbench Shutdown Complete</h2>
-                <p style="color:#8392a5;">All terminal sessions, managed processes, and server listeners were cleanly terminated.</p>
-                <p style="color:#546274;">You may close this window.</p>
+                <p style="color:var(--text-muted);">All terminal sessions, managed processes, and server listeners were cleanly terminated.</p>
+                <p style="color:var(--text-dim);">You may close this window.</p>
               </div>
             `;
           } catch (e) {
@@ -572,6 +693,146 @@ class WorkbenchApp {
         }
       });
     }
+
+    // 7. Update Available Pill
+    const updatePill = document.getElementById('pill-update-available');
+    if (updatePill) {
+      updatePill.addEventListener('click', async () => {
+        if (!this.availableUpdate) return;
+        const confirmed = await dialogService.confirm({
+          title: 'Install Update',
+          message: `Install OrcheDev v${this.availableUpdate.version} and restart? Your terminals will close. Queued work is kept.`,
+          confirmText: 'Install & Restart',
+          cancelText: 'Later',
+          icon: 'download'
+        });
+        if (confirmed) {
+          try {
+            const post = (force) => fetch('/api/desktop/install-update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+              body: JSON.stringify({ force })
+            });
+            let res = await post(false);
+            if (res.status === 409) {
+              // Agents are mid-task: installing restarts their terminals.
+              const info = await res.json().catch(() => ({}));
+              const n = info.runningTasks || 1;
+              const really = await dialogService.confirm({
+                title: 'Agents are working',
+                message: `${n} task${n === 1 ? ' is' : 's are'} running. Installing now stops ${n === 1 ? 'it' : 'them'}; the queue is kept. Install anyway?`,
+                confirmText: 'Install anyway',
+                cancelText: 'Wait',
+                icon: 'download'
+              });
+              if (!really) return;
+              res = await post(true);
+            }
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            this.activityView.toast('Downloading the update; OrcheDev restarts when it is installed...', 'info');
+          } catch (e) {
+            this.activityView.toast(`Failed to install update: ${e.message}`, 'error');
+          }
+        }
+      });
+    }
+  }
+
+  _updateThemeButton(mode, effective) {
+    const btn = document.getElementById('btn-theme-toggle');
+    if (!btn) return;
+    const iconName = mode === 'light' ? 'sun' : mode === 'dark' ? 'moon' : 'monitor';
+    const label = `Appearance: ${mode.charAt(0).toUpperCase() + mode.slice(1)} (click to cycle)`;
+    btn.innerHTML = getIcon(iconName, 16);
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+
+  _applyUpdateStatus(payload) {
+    this.availableUpdate = payload && payload.version ? payload : null;
+    const pill = document.getElementById('pill-update-available');
+    if (!pill) return;
+    if (this.availableUpdate) {
+      pill.style.display = 'inline-flex';
+      const valEl = document.getElementById('val-update-version');
+      if (valEl) valEl.textContent = `v${this.availableUpdate.version}`;
+      pill.title = `Update available: v${this.availableUpdate.version} (click to install)`;
+    } else {
+      pill.style.display = 'none';
+    }
+  }
+
+  _applyResourceStatus(payload) {
+    const banner = document.getElementById('ram-cap-banner');
+    if (!banner) return;
+    this.resourceStatus = payload || null;
+    const state = payload && (payload.state || (payload.isCapped ? 'over' : 'ok'));
+    if (!payload || state === 'ok') {
+      banner.style.display = 'none';
+      return;
+    }
+    const gb = (b) => (Number(b || 0) / 1024 ** 3).toFixed(1);
+    banner.style.display = 'flex';
+    banner.classList.toggle('banner-danger', state === 'over');
+    const textEl = document.getElementById('ram-cap-banner-text');
+    if (textEl) {
+      textEl.textContent = `Memory: ${gb(payload.usedBytes)} GB of the ${gb(payload.limitBytes)} GB limit (${payload.capPct}% of RAM).`
+        + (state === 'over' ? ' New terminals and queued tasks are paused.' : ' Close to the limit.')
+        + (payload.top ? ` Largest: ${payload.top.name} (${gb(payload.top.bytes)} GB).` : '');
+    }
+    const iconEl = document.getElementById('icon-ram-cap-banner');
+    if (iconEl && !iconEl.hasChildNodes()) {
+      iconEl.innerHTML = getIcon('alert-triangle', 16);
+    }
+    // Restart the biggest terminal: the user's call, never automatic, and not while it works.
+    let btn = document.getElementById('btn-ram-restart');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'btn-ram-restart';
+      btn.className = 'btn btn-sm btn-secondary banner-action';
+      btn.addEventListener('click', () => this._restartLargestTerminal());
+      banner.appendChild(btn);
+    }
+    const top = payload.top;
+    btn.hidden = !top;
+    if (top) {
+      btn.textContent = `Restart ${top.name}`;
+      btn.disabled = !!top.busy;
+      btn.title = top.busy ? `${top.name} is working on a task` : `Restart ${top.name} to free its memory`;
+    }
+  }
+
+  async _restartLargestTerminal() {
+    const top = this.resourceStatus && this.resourceStatus.top;
+    if (!top || top.busy) return;
+    const ok = await dialogService.confirm({
+      title: `Restart ${top.name}?`,
+      message: `This closes ${top.name}'s current session and starts it again to free memory. Its queued work is kept.`,
+      confirmText: 'Restart',
+      cancelText: 'Cancel'
+    });
+    if (!ok) return;
+    try {
+      const res = await fetch(`/api/terminals/${encodeURIComponent(top.id)}/restart`, {
+        method: 'POST',
+        headers: { 'X-Session-Token': this.token }
+      });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+      this.activityView.toast(`Restarted ${top.name}`, 'success');
+    } catch (e) {
+      this.activityView.toast(`Could not restart ${top.name}: ${e.message}`, 'error');
+    }
+  }
+
+  async refreshUsage() {
+    try {
+      const res = await fetch('/api/usage', {
+        headers: { 'X-Session-Token': this.token }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      this._applyUsage(data);
+    } catch (e) {}
   }
 
   _applyUsage(snapshot) {

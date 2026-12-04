@@ -7,7 +7,7 @@
 
 /* ───────────────────────────── 1. Tokens ───────────────────────────── */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
 
   /* Light appearance */
   --bg-app: #f5f5f7;
@@ -104,7 +104,8 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg-main: #0b0d13;
     --bg-app: #0b0d13;
     --bg-surface: #13151b;
@@ -150,6 +151,54 @@
     --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.3);
     --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.55), 0 10px 24px rgba(0, 0, 0, 0.35);
   }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-main: #0b0d13;
+  --bg-app: #0b0d13;
+  --bg-surface: #13151b;
+  --bg-elevated: #1b1d24;
+  --bg-sunken: #0f1116;
+  --bg-input: #1b1d24;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-pressed: rgba(255, 255, 255, 0.09);
+  --bg-selected: rgba(10, 132, 255, 0.16);
+
+  --text-main: #f5f5f7;
+  --text-secondary: #d1d1d6;
+  --text-muted: #a1a1a6;
+  --text-dim: #6e6e73;
+
+  --border-color: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --border-focus: #0a84ff;
+  --separator: rgba(255, 255, 255, 0.06);
+
+  --accent: #0a84ff;
+  --accent-hover: #409cff;
+  --accent-pressed: #0071e3;
+  --accent-soft: rgba(10, 132, 255, 0.16);
+  --success: #30d158;
+  --success-soft: rgba(48, 209, 88, 0.14);
+  --warning: #ff9f0a;
+  --warning-soft: rgba(255, 159, 10, 0.15);
+  --danger: #ff453a;
+  --danger-soft: rgba(255, 69, 58, 0.15);
+  --info: #64d2ff;
+  --info-soft: rgba(100, 210, 255, 0.13);
+  --neutral-soft: rgba(142, 142, 147, 0.16);
+  --border-focus-ring: rgba(10, 132, 255, 0.45);
+
+  --material-bar: rgba(19, 21, 27, 0.74);
+  --material-sheet: rgba(27, 29, 36, 0.86);
+  --material-popover: rgba(32, 34, 42, 0.92);
+  --material-edge: rgba(255, 255, 255, 0.07);
+  --scrim: rgba(0, 0, 0, 0.5);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.55), 0 10px 24px rgba(0, 0, 0, 0.35);
 }
 
 /* ───────────────────────────── 2. Base ───────────────────────────── */
@@ -600,10 +649,15 @@ kbd {
 }
 
 @media (prefers-color-scheme: dark) {
-  .filter-btn.active,
-  .filter-chip.active {
+  :root:not([data-theme="light"]) .filter-btn.active,
+  :root:not([data-theme="light"]) .filter-chip.active {
     background: rgba(255, 255, 255, 0.12);
   }
+}
+
+:root[data-theme="dark"] .filter-btn.active,
+:root[data-theme="dark"] .filter-chip.active {
+  background: rgba(255, 255, 255, 0.12);
 }
 
 .filter-count {
@@ -2452,6 +2506,40 @@ body.is-resizing .term-instance-container {
   font-size: 12px;
   color: var(--danger);
   background: var(--danger-soft);
+}
+
+/* System Banners */
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--border-color);
+  z-index: 10;
+}
+
+.banner-warning {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-bottom-color: color-mix(in srgb, var(--warning) 30%, transparent);
+}
+
+.banner-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.banner-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-bottom-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.banner-action {
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 /* ───────────────────────────── 11. Toasts ───────────────────────────── */

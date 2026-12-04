@@ -230,7 +230,7 @@ export class DialogService {
             <button class="btn-close" id="btn-dialog-close" title="Close (Esc)">&times;</button>
           </div>
           <div class="modal-body">
-            <p class="dialog-message" style="${type === 'error' ? 'color: #fca5a5;' : ''}">${this._escape(message)}</p>
+            <p class="dialog-message" style="${type === 'error' ? 'color: var(--color-danger);' : ''}">${this._escape(message)}</p>
           </div>
           <div class="modal-footer">
             <button class="btn btn-sm btn-primary" id="btn-dialog-confirm">${this._escape(confirmText)}</button>

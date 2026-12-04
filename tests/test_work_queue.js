@@ -371,6 +371,18 @@ async function partTwoDispatcher(tmpRoot) {
     const missing = await api('POST', '/api/intercom/delegate/wait', { correlationId: 'CORR_missing' });
     assert(missing.status === 404, 'Polling an unknown task returns 404');
 
+    // BUG-003: a parent that is itself on a task must still get its sub-task's report
+    const own = await workerMcp2.call('delegate_task', { toAgent: parent.id, instructions: 'Sixth job: parent has its own task' });
+    const id6 = (own.content[0].text.match(/CORR_[A-Za-z0-9_]+/) || [])[0];
+    await parentMcp2.call('claim_task', { correlationId: id6 });
+    assert(server.intercomService.getActiveTask(parent.id)?.correlationId === id6, 'Parent is working on a task of its own');
+    const sub = await parentMcp2.call('delegate_task', { toAgent: worker.id, instructions: 'Seventh job: sub-task for the busy parent' });
+    const id7 = (sub.content[0].text.match(/CORR_[A-Za-z0-9_]+/) || [])[0];
+    await workerMcp2.call('claim_task', { correlationId: id7 });
+    await workerMcp2.call('report_task_completion', { correlationId: id7, summary: 'Sub-task result 7' });
+    const subReported = await waitFor(() => parentTerm2.output.includes(`for task ${id7}:`) && parentTerm2.output.includes('Sub-task result 7'), 15000);
+    assert(subReported, 'Sub-task report reaches a parent that is mid-task (no deadlock)');
+
   } catch (e) {
     console.error('Unexpected error:', e);
     failed++;

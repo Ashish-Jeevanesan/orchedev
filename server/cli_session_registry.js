@@ -14,11 +14,49 @@ import os from 'os';
 import { execFile } from 'child_process';
 import { logger } from './logger.js';
 
-// Claude Code derives its per-project transcript folder name by replacing every
-// `:`, `\`, `/` and space in the absolute cwd with `-` (confirmed against this very
-// workbench's own project folder on disk).
+// Claude Code derives its per-project transcript folder name by replacing non-alphanumeric
+// characters or [:\\/ _] with '-'. On Windows, 'D:\Ashish_P\AI-Tools\custom-OCT' maps to
+// 'D--Ashish-P-AI-Tools-custom-OCT' (replacing both path separators and underscores).
 export function claudeProjectDirName(cwd) {
-  return cwd.replace(/[:\\/ ]/g, '-');
+  return String(cwd || '').replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+/**
+ * Resolves the actual directory under ~/.claude/projects/ corresponding to cwd.
+ * Checks both computed candidates and existing entries whose names normalize to cwd.
+ */
+export function resolveClaudeProjectDir(cwd, baseProjectsDir = path.join(os.homedir(), '.claude', 'projects')) {
+  if (!cwd) return baseProjectsDir;
+
+  const candidates = [
+    String(cwd).replace(/[^a-zA-Z0-9]/g, '-'),
+    String(cwd).replace(/[:\\/ _]/g, '-'),
+    String(cwd).replace(/[:\\/ ]/g, '-')
+  ];
+
+  for (const name of candidates) {
+    const p = path.join(baseProjectsDir, name);
+    if (fs.existsSync(p)) return p;
+  }
+
+  // Scan entries in baseProjectsDir for any existing directory matching normalized cwd
+  try {
+    if (fs.existsSync(baseProjectsDir)) {
+      const targetNorm = String(cwd).replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
+      const entries = fs.readdirSync(baseProjectsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          const entryNorm = entry.name.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
+          if (entryNorm === targetNorm) {
+            return path.join(baseProjectsDir, entry.name);
+          }
+        }
+      }
+    }
+  } catch (e) {}
+
+  // Fallback to primary candidate
+  return path.join(baseProjectsDir, candidates[0]);
 }
 
 // Best-effort extraction of a human-readable title from a Claude transcript: the first
@@ -100,8 +138,10 @@ export class CliSessionRegistry {
       };
 
       // 1. Scan local home directory
-      const localDirPath = path.join(os.homedir(), '.claude', 'projects', claudeProjectDirName(this.cwd));
+      const localDirPath = resolveClaudeProjectDir(this.cwd);
       scanDir(localDirPath);
+      const legacyPath = path.join(os.homedir(), '.claude', 'projects', this.cwd.replace(/[:\\/ ]/g, '-'));
+      if (legacyPath !== localDirPath) scanDir(legacyPath);
 
       // 2. Scan mirrored sessions directory
       const mirrorDirPath = path.join(this.cwd, '.workbench_cli_sessions', 'claude');

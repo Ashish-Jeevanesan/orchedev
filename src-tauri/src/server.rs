@@ -15,6 +15,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use crate::AppState;
 
 const READY_PREFIX: &str = "ORCHEDEV_READY ";
+const NOTIFY_PREFIX: &str = "ORCHEDEV_NOTIFY ";
 const READY_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -28,6 +29,14 @@ pub struct ServerHandle {
 struct Ready {
     port: u16,
     token: String,
+}
+
+#[derive(Deserialize)]
+struct NotifyPayload {
+    #[allow(dead_code)]
+    tag: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
 }
 
 /// Where OrcheDev keeps its state (queue database, profiles, logs) and the default
@@ -107,15 +116,28 @@ fn login_shell_path() -> Option<String> {
     }
 }
 
-fn open_log(data: &Path) -> Option<File> {
+struct LogState {
+    file: Option<File>,
+    dir: PathBuf,
+    bytes_written: u64,
+}
+
+fn open_log_state(data: &Path) -> LogState {
     let dir = data.join("logs");
-    fs::create_dir_all(&dir).ok()?;
+    let _ = fs::create_dir_all(&dir);
     let path = dir.join("desktop.log");
-    // Keep the log from growing without bound.
+    // Keep the log from growing without bound. Rotate desktop.log.1 -> desktop.log.2
+    // first so the previous session's log is preserved rather than overwritten.
     if fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
-        let _ = fs::rename(&path, dir.join("desktop.log.1"));
+        let log1 = dir.join("desktop.log.1");
+        if log1.exists() {
+            let _ = fs::rename(&log1, dir.join("desktop.log.2"));
+        }
+        let _ = fs::rename(&path, &log1);
     }
-    OpenOptions::new().create(true).append(true).open(path).ok()
+    let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    let bytes_written = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+    LogState { file, dir, bytes_written }
 }
 
 fn fail(app: &AppHandle, message: String) {
@@ -185,13 +207,14 @@ fn start_inner(app: &AppHandle) -> Result<(), String> {
         });
     }
 
-    let log = Arc::new(Mutex::new(open_log(&data)));
+    let log = Arc::new(Mutex::new(open_log_state(&data)));
     pipe_to_log(stderr, log.clone(), "[server:err] ");
 
     // Read stdout until the ready line, then keep logging the rest.
     let (tx, rx) = std::sync::mpsc::channel::<Ready>();
     {
         let log = log.clone();
+        let app_handle = app.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -200,6 +223,20 @@ fn start_inner(app: &AppHandle) -> Result<(), String> {
                         let _ = tx.send(r);
                         continue; // never write the session token to the log
                     }
+                }
+                if let Some(json) = line.strip_prefix(NOTIFY_PREFIX) {
+                    handle_notify(&app_handle, json);
+                    continue; // do not write notify lines to the log
+                }
+                // "Check for updates" in the web UI: a manual check, so it also reports
+                // "up to date" and errors.
+                if line.trim() == "ORCHEDEV_CHECK_UPDATES" {
+                    crate::updates::check_in_background(app_handle.clone(), true);
+                    continue;
+                }
+                if line.trim() == "ORCHEDEV_INSTALL_UPDATE" {
+                    crate::updates::install_pending(app_handle.clone());
+                    continue;
                 }
                 write_log(&log, "[server] ", &line);
             }
@@ -230,13 +267,44 @@ fn start_inner(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn write_log(log: &Arc<Mutex<Option<File>>>, prefix: &str, line: &str) {
-    if let Some(f) = log.lock().unwrap().as_mut() {
-        let _ = writeln!(f, "{prefix}{line}");
+pub(crate) fn format_log_line(prefix: &str, line: &str) -> String {
+    // Local time with its UTC offset, e.g. 2026-12-04T15:02:03.123+05:30
+    let ts = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+    format!("[{ts}] {prefix}{line}\n")
+}
+
+fn write_log(log: &Arc<Mutex<LogState>>, prefix: &str, line: &str) {
+    let mut state = log.lock().unwrap();
+    let formatted = format_log_line(prefix, line);
+    let bytes_len = formatted.len() as u64;
+
+    if let Some(f) = state.file.as_mut() {
+        let _ = f.write_all(formatted.as_bytes());
+        let _ = f.flush();
+        state.bytes_written += bytes_len;
+    }
+
+    if state.bytes_written >= 5 * 1024 * 1024 {
+        rotate_runtime_log(&mut state);
     }
 }
 
-fn pipe_to_log<R: Read + Send + 'static>(src: R, log: Arc<Mutex<Option<File>>>, prefix: &'static str) {
+fn rotate_runtime_log(state: &mut LogState) {
+    state.file = None;
+    let path = state.dir.join("desktop.log");
+    let log1 = state.dir.join("desktop.log.1");
+    let log2 = state.dir.join("desktop.log.2");
+    if log1.exists() {
+        let _ = fs::rename(&log1, &log2);
+    }
+    if path.exists() {
+        let _ = fs::rename(&path, &log1);
+    }
+    state.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    state.bytes_written = state.file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+}
+
+fn pipe_to_log<R: Read + Send + 'static>(src: R, log: Arc<Mutex<LogState>>, prefix: &'static str) {
     std::thread::spawn(move || {
         for line in BufReader::new(src).lines().map_while(Result::ok) {
             write_log(&log, prefix, &line);
@@ -319,6 +387,48 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Send one line to the server on its stdin (the web UI has no Tauri IPC; the server
+/// relays it). launcher.js reads these lines in desktop mode. Never panics.
+pub fn send_to_server(app: &AppHandle, line: &str) {
+    let state = app.state::<AppState>();
+    let child = match state.server.lock() {
+        Ok(guard) => guard.as_ref().map(|h| h.child.clone()),
+        Err(_) => None,
+    };
+    if let Some(child) = child {
+        if let Ok(mut c) = child.lock() {
+            if let Some(stdin) = c.stdin.as_mut() {
+                let _ = writeln!(stdin, "{line}");
+                let _ = stdin.flush();
+            }
+        }
+    }
+}
+
+fn handle_notify(app: &AppHandle, json: &str) {
+    use tauri_plugin_notification::NotificationExt;
+
+    if let Ok(p) = serde_json::from_str::<NotifyPayload>(json) {
+        let title = p.title.unwrap_or_default();
+        let body = p.body.unwrap_or_default();
+        let mut builder = app.notification().builder();
+        if !title.is_empty() {
+            builder = builder.title(&title);
+        }
+        if !body.is_empty() {
+            builder = builder.body(&body);
+        }
+        let _ = builder.show();
+
+        if let Some(window) = app.get_webview_window("main") {
+            let is_focused = window.is_focused().unwrap_or(false);
+            if !is_focused {
+                let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::plain_path;
@@ -338,5 +448,42 @@ mod tests {
     fn leaves_normal_paths_alone() {
         assert_eq!(plain_path(PathBuf::from("/home/a/OrcheDev")), PathBuf::from("/home/a/OrcheDev"));
         assert_eq!(plain_path(PathBuf::from(r"\\?\Volume{abc}\x")), PathBuf::from(r"\\?\Volume{abc}\x"));
+    }
+
+    #[test]
+    fn formats_iso_timestamp_in_log_line() {
+        let line = super::format_log_line("[server] ", "Ready on port 1234");
+        assert!(line.starts_with('['));
+        assert!(line.ends_with("] [server] Ready on port 1234\n"));
+        // [YYYY-MM-DDTHH:MM:SS.mmm+HH:MM]: local time with its offset
+        assert_eq!(&line[11..12], "T");
+        assert_eq!(&line[20..21], ".");
+        assert!(&line[24..25] == "+" || &line[24..25] == "-", "offset sign in {line}");
+        assert_eq!(&line[30..31], "]");
+    }
+
+    #[test]
+    fn log_rotation_preserves_previous_generations() {
+        let temp_dir = std::env::temp_dir().join(format!("orchedev_test_log_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let path = temp_dir.join("logs").join("desktop.log");
+        let log1 = temp_dir.join("logs").join("desktop.log.1");
+        let log2 = temp_dir.join("logs").join("desktop.log.2");
+
+        let _ = super::open_log_state(&temp_dir);
+        // Write data exceeding 5MB or trigger rotation
+        std::fs::write(&path, vec![b'a'; 6 * 1024 * 1024]).unwrap();
+
+        // Second startup rotation rotates desktop.log -> desktop.log.1
+        let _ = super::open_log_state(&temp_dir);
+        assert!(log1.exists(), "desktop.log.1 should exist after rotation");
+
+        // Third startup rotation rotates desktop.log.1 -> desktop.log.2
+        std::fs::write(&path, vec![b'b'; 6 * 1024 * 1024]).unwrap();
+        let _ = super::open_log_state(&temp_dir);
+        assert!(log2.exists(), "desktop.log.2 should exist after second rotation");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

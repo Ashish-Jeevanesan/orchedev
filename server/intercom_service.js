@@ -16,6 +16,31 @@ import { WorkspaceAuthorizationService } from './workspace_authorization.js';
 // How long after its last poll an inline (wait=true) delegate caller still counts as waiting
 const INLINE_WAIT_GRACE_MS = 2 * 60 * 1000;
 
+export function canonicalizePath(p, cache = null) {
+  if (!p) return null;
+  const raw = String(p);
+  if (cache && cache.has(raw)) return cache.get(raw);
+
+  let resolved;
+  try {
+    resolved = fs.realpathSync.native(raw);
+  } catch (e) {
+    resolved = path.resolve(raw);
+  }
+
+  // Strip trailing separators (e.g. C:\foo\ -> C:\foo), keeping root intact
+  if (resolved.length > 1 && (resolved.endsWith('/') || resolved.endsWith('\\'))) {
+    resolved = resolved.replace(/[/\\]+$/, '');
+  }
+
+  if (process.platform === 'win32') {
+    resolved = resolved.toLowerCase();
+  }
+
+  if (cache) cache.set(raw, resolved);
+  return resolved;
+}
+
 export class TaskStateError extends Error {
   constructor(message, code = 'ERR_INVALID_TRANSITION', details = {}) {
     super(message);
@@ -191,6 +216,7 @@ export class IntercomService {
     this.events.setMaxListeners(50);
     this.adviceWaiters = new Map();               // correlationId -> Set<{ resolve, timer }>
     this.nextQueueSeq = 1;
+    this._canonicalPathCache = new Map();
 
     // Clean up any orphaned temporary files left by abnormal crashes
     this._cleanOrphanedTempFiles();
@@ -1687,13 +1713,24 @@ export class IntercomService {
         // Nor does time the worker spends waiting for the human (a permission prompt or a
         // question on its screen): a locked PC must not time the task out.
         const waitingOnHuman = this.waitingOnHuman ? !!this.waitingOnHuman(task) : false;
-        if (waitingOnHuman) {
-          if (!task.humanWaitSince) task.humanWaitSince = now;
+        // Nor does time it spends waiting for work it handed off: a task that delegated to
+        // another agent is paused while that sub-task is open and this agent is not busy with
+        // something else in parallel (or is blocked in a waiting delegate call).
+        const waitingOnSubtasks = !waitingOnHuman && this._isWaitingOnSubtasks(task);
+        if (waitingOnHuman || waitingOnSubtasks) {
+          const reason = waitingOnHuman ? 'human' : 'subtasks';
+          if (!task.humanWaitSince) {
+            task.humanWaitSince = now;
+            logger.info('INTERCOM:CLOCK_PAUSED', `Time limit for ${task.correlationId} paused: ${reason === 'human' ? 'waiting for you' : 'waiting for delegated work'}`, { correlationId: task.correlationId, reason });
+          }
+          task.pauseReason = reason;
           continue;
         }
         if (task.humanWaitSince) {
           task.pausedMs = (task.pausedMs || 0) + (now - task.humanWaitSince);
+          logger.info('INTERCOM:CLOCK_RESUMED', `Time limit for ${task.correlationId} resumed after ${Math.round((now - task.humanWaitSince) / 1000)}s paused (${task.pauseReason || 'human'})`, { correlationId: task.correlationId });
           task.humanWaitSince = null;
+          task.pauseReason = null;
         }
         const budget = task.executionTimeoutMs || this.timeouts.executionTimeoutMs;
         const elapsed = now - (task.startedAt || task.claimTime || task.createdAt) - (task.pausedMs || 0);
@@ -1730,6 +1767,35 @@ export class IntercomService {
    * request is parked in waitForCompletion right now, or an inline (polling) waiter has
    * checked in recently. Results for such tasks are delivered inline, not typed in.
    */
+  /** Open tasks that this task's worker delegated while working on it. */
+  getOpenSubtasks(task) {
+    const worker = task.toAgent;
+    const since = task.startedAt || task.claimTime || task.createdAt || 0;
+    const out = [];
+    for (const t of this.delegations.values()) {
+      if (t.correlationId === task.correlationId || t.fromAgent !== worker) continue;
+      if (TERMINAL_STATES.has(t.state)) continue;
+      if ((t.createdAt || 0) < since) continue;
+      out.push(t);
+    }
+    return out;
+  }
+
+  /**
+   * True when the task's worker is only waiting for work it delegated: a sub-task is open and
+   * the worker is either blocked in a waiting delegate call for it, or not busy otherwise.
+   * agentBusy(id) is set by the server from live terminal activity; without it, any open
+   * sub-task counts as waiting.
+   */
+  _isWaitingOnSubtasks(task) {
+    const subs = this.getOpenSubtasks(task);
+    if (subs.length === 0) return false;
+    if (subs.some(t => this.isAwaitedInline(t))) return true;
+    let busy = false;
+    try { busy = this.agentBusy ? !!this.agentBusy(task.toAgent) : false; } catch (e) { busy = false; }
+    return !busy;
+  }
+
   isAwaitedInline(task) {
     if (!task) return false;
     if (this.pendingResolutions.has(task.correlationId)) return true;
@@ -1859,11 +1925,12 @@ export class IntercomService {
 
   getInbox(agentId, cwd = null) {
     const claimable = [];
-    const targetCwd = cwd ? path.resolve(cwd).toLowerCase() : null;
+    const targetCwd = cwd ? canonicalizePath(cwd, this._canonicalPathCache) : null;
 
     for (const task of this.delegations.values()) {
       if (task.toAgent === agentId && (task.state === DelegationState.QUEUED_FOR_CLAIM || task.state === 'QUEUED')) {
-        if (!targetCwd || path.resolve(task.cwd).toLowerCase() === targetCwd) {
+        const taskCwd = canonicalizePath(task.cwd, this._canonicalPathCache);
+        if (!targetCwd || taskCwd === targetCwd) {
           claimable.push(task);
         }
       }
