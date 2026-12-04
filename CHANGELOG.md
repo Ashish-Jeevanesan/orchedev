@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-04
 
 ### Added
 - **Approval notifications.** When a task needs your approval, or Gemini is waiting on a permission prompt, the desktop app shows a Windows or macOS notification. If OrcheDev is not in front, the taskbar icon flashes or the Dock icon bounces. In a browser you can turn on browser notifications in Settings.
