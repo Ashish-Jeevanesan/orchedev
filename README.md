@@ -16,7 +16,9 @@ AI coding agents are powerful, but coordinating several of them safely is hard. 
 - **Any terminal:** Claude Code, Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or your own command, as many as you need.
 - **Durable work queue:** tasks one agent sends to another are stored on disk and survive restarts.
 - **Saved workspaces:** save a project folder with its open terminals, then reopen it later to get the same terminals and its task history back.
-- **Human control:** approve delegations, pause auto-run per terminal, answer native CLI permission prompts yourself.
+- **Human control:** approve delegations, pause auto-run per terminal, answer native CLI permission prompts yourself. Approvals also show up as Windows or macOS notifications.
+- **Stays within limits:** OrcheDev keeps itself and its terminals under a memory limit (70% of RAM by default) and pauses new work instead of slowing your computer down.
+- **Light or dark:** follow the system, or pick Light or Dark from the header.
 - **Independent review:** the delegating agent gets a report and can inspect the worker's changes.
 - **Local-first:** the server binds to loopback only, uses a per-session token, and keeps all data on your machine.
 
@@ -39,7 +41,9 @@ OrcheDev also ships as a standalone desktop app. It is a small Rust shell built 
 
 - **Install:** download `OrcheDev_x.y.z_x64-setup.exe` (Windows) or `OrcheDev_x.y.z_aarch64.dmg` (Apple Silicon Macs) from [Releases](https://github.com/Ashish-Jeevanesan/orchedev/releases/latest).
 - **Data:** the queue database, profiles and logs live in `~/OrcheDev` (`%USERPROFILE%\OrcheDev` on Windows). That folder is also the default project folder; use **Browse…** to work in another one. Set `ORCHEDEV_HOME` to use a different folder.
-- **Updates:** the app checks for a new release about 20 seconds after it starts and every 6 hours after that. It asks before installing. You can also use **Check for Updates…** in the tray (menu bar) icon. Updates are signed, and the app refuses an update whose signature doesn't match.
+- **Updates:** the app checks for a new release about 20 seconds after it starts, every hour after that, and when you come back to it. It shows **Update available** in the header and asks before installing (and again if agents are still working). You can also use **Check for updates** in Settings or **Check for Updates…** in the tray (menu bar) icon. Updates are signed, and the app refuses an update whose signature doesn't match.
+- **Notifications:** approvals that need you show as Windows toasts or macOS notifications, and the taskbar or Dock icon asks for attention when OrcheDev is in the background.
+- **Logs:** `~/OrcheDev/logs/desktop.log` has a local timestamp on every line and rotates at 5 MB.
 - **Closing the window** stops the workbench and its terminals. Queued work is kept for the next start.
 
 The builds are not code-signed yet, so the first launch shows a warning:

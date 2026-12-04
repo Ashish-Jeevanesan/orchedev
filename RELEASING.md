@@ -60,9 +60,9 @@ Never force-push, never move or delete an existing tag, and never edit a publish
 
 - The desktop app checks `releases/latest/download/latest.json`:
   - 20 seconds after it starts,
-  - every 6 hours,
-  - whenever the user picks **Check for Updates…** from the tray or menu-bar icon.
-- When a newer version is listed, the app shows the notes and asks the user. It then downloads the installer, verifies its signature against the public key built into the app, installs it and restarts. Settings, workspaces and tasks in `~/OrcheDev` are kept.
+  - every hour, and when the window regains focus more than an hour after the last check,
+  - whenever the user picks **Check for updates** in Settings, or **Check for Updates…** from the tray or menu-bar icon.
+- When a newer version is listed, the header shows **Update available** and the app shows the notes and asks the user (once per version for automatic checks; asking again if agents are mid-task). It then downloads the installer, verifies its signature against the public key built into the app, installs it and restarts. Settings, workspaces and tasks in `~/OrcheDev` are kept.
 - `latest.json` and the `.sig` files are only produced when the repository has the signing secret. One-time setup in GitHub → Settings → Secrets and variables → Actions:
   - `TAURI_SIGNING_PRIVATE_KEY`: the full contents of the private updater key file. That file stays on the maintainer's machine and is never committed.
   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: the key's password. Leave it empty if the key has none.
