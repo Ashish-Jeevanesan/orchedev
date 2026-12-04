@@ -1,0 +1,15 @@
+Entering the Space to Note Bugs and mark resolved.
+
+1. Usage not getting refreshed [FIXED]
+2. Approvals needs to come on as notification in windows and mac [FIXED]
+3. Need to check why auto approvals doesn't work all the time [FIXED]
+4. Timeout while terminals working .. don't keep any process running .. just keep pinging the working terminal in every 10s to check if finished and keep a running a timer and have a button disable for manual control on each terminal to claim task or get report from queue if it is working for more than 3 mins then stop the polling and let the user claim manually, This 3 min limit is configurable by the user upto 60 mins.. so for 60 mins orchedev can't go timeout rather it can just keep going untill the work is finished .. [FIXED]
+5. Dark and Light mode Switch not available . [FIXED]
+6. Application should have a RAM usage cap and limit itself from consuming more than 70% of the total ram .. [FIXED]
+7. Gemini to Claude reverse conversation is not being recorded but forward is recorded.. [FIXED]
+8. Need auto update once i push new release in github and also check for updates option in the app.[FIXED]
+9. Need timestamps in desktop log file [FIXED]
+10. Gemini shows 100% used but quota shows 23% used ..why is this difference ? [FIXED]
+11. Sessions should bring the sessions from each cli when clicked and load the one which is selected .. which we can also manually do by running /resume in the terminal. [FIXED]
+12. Task after being REjected also running the timer as if it is running ... along with other tasks[FIXED]
+13. 
