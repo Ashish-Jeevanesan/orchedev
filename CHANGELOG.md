@@ -5,15 +5,19 @@ All notable changes to OrcheDev are listed here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
-- **Keep the computer awake while agents work.** OrcheDev now automatically prevents your computer from entering idle sleep while agent terminals are actively working or waiting on queued tasks (enabled by default in Settings). A subtle indicator in the header shows when sleep prevention is active, and releases cleanly after 60 seconds of continuous idle time without preventing display sleep, lock, or manual sleep.
-- **Pick up the next task by hand.** A **Pick up next** button in the terminal header types the oldest waiting task into an idle terminal, even with Auto-run off or after automatic wake-ups gave up. The task inspector has **Hand to <terminal> now** for a specific queued task. OrcheDev still won't type while the terminal is working or a permission prompt is on screen.
+- **Your computer stays awake while agents work.** While an agent is working, or has queued work it is about to run, OrcheDev stops your computer from going to sleep on its own. The screen can still turn off or lock, and closing the lid or choosing Sleep still works. A header icon shows when it's on, and you can turn it off in Settings.
+- **Pick up next.** If a terminal sits idle with tasks waiting, click **Pick up next** in its header to hand it the oldest one, even with Auto-run off. The task inspector has **Hand to <terminal> now** for a specific task. OrcheDev still won't type while the terminal is busy or showing a permission prompt.
+- **Resume Codex sessions.** The Sessions list now includes past OpenAI Codex sessions too.
+
+### Changed
+- **Gemini leaves your settings alone.** OrcheDev no longer edits `~/.gemini/settings.json`. It connects Gemini through its own small extension in `~/.gemini/extensions/orchedev-workbench`, which it removes when it closes. On first start it removes the old OrcheDev entries from your settings file and leaves everything else as it is.
 
 ### Fixed
-- **Terminal scroll decoupling while agents work.** Terminals no longer yank the scroll position back to the bottom when incoming output, timers, or thinking spinners arrive while you are scrolled up reading history. A "↓ New output" pill appears when new output arrives offscreen, and clicking it, pressing End, or scrolling back to the bottom resumes auto-following.
-- **Gemini settings isolation.** Gemini CLI terminals now load OrcheDev MCP configuration via an isolated extension in `~/.gemini/extensions/orchedev-workbench` instead of modifying your global `~/.gemini/settings.json`, eliminating file write conflicts and recurring self-heal loops while keeping personal settings completely untouched.
-- **Session resuming and OpenAI Codex discovery.** Resuming a session from history now targets the selected agent's terminal rather than hardcoding default terminal IDs, and allows resuming into busy terminals with confirmation. OpenAI Codex CLI session transcripts are now discovered and resumable from the Sessions dialog, and automated test sessions are filtered out from the list.
-- **Frozen timers on rejected and unstarted tasks.** Rejecting a task during human review (or cancelling / expiring a task before it starts) now immediately freezes its duration at the time of rejection or cancellation rather than continuously ticking upward against current time.
-- **Gemini usage meter accuracy.** The Gemini usage meter in the header now reads the exact quota percentage directly from Gemini CLI's footer (reported by Google for your account) whenever a Gemini terminal is open. When running without an open Gemini terminal, the daily estimate now deduplicates streamed response rewrites and excludes temporary test folders.
+- **Scrolling up while an agent works.** Terminals no longer jump back to the bottom every time an agent writes or its spinner updates. A **New output** button appears while you're scrolled up; click it, press End or start typing to go back down.
+- **Resuming a session.** Picking a session in the Sessions list now resumes exactly that session, in the terminal you choose, instead of always restarting the default Claude and Gemini terminals together. If that terminal is busy, OrcheDev asks first. Test sessions no longer clutter the list.
+- **Rejected tasks' timers.** A task you reject (or one cancelled before it started) now stops its timer instead of counting up forever.
+- **Gemini tools disappearing.** New Gemini terminals no longer start without OrcheDev's tools because Gemini had removed them from its settings.
+- **Gemini usage meter.** The Gemini meter no longer shows close to 100% when you have used far less. With a Gemini terminal open, it shows the same figure Gemini reports for your account.
 
 ## [0.5.0] - 2026-12-04
 
