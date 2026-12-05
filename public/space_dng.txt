@@ -1,0 +1,83 @@
+Entering the Space to Note Bugs and mark resolved.
+
+1. Usage not getting refreshed [FIXED]
+2. Approvals needs to come on as notification in windows and mac [FIXED]
+3. Need to check why auto approvals doesn't work all the time [FIXED]
+4. Timeout while terminals working .. don't keep any process running .. just keep pinging the working terminal in every 10s to check if finished and keep a running a timer and have a button disable for manual control on each terminal to claim task or get report from queue if it is working for more than 3 mins then stop the polling and let the user claim manually, This 3 min limit is configurable by the user upto 60 mins.. so for 60 mins orchedev can't go timeout rather it can just keep going untill the work is finished .. [FIXED]
+5. Dark and Light mode Switch not available . [FIXED]
+6. Application should have a RAM usage cap and limit itself from consuming more than 70% of the total ram .. [FIXED]
+7. Gemini to Claude reverse conversation is not being recorded but forward is recorded.. [FIXED]
+8. Need auto update once i push new release in github and also check for updates option in the app.[FIXED]
+9. Need timestamps in desktop log file [FIXED]
+10. Gemini shows 100% used but quota shows 23% used ..why is this difference ? [FIXED]
+11. Sessions should bring the sessions from each cli when clicked and load the one which is selected .. which we can also manually do by running /resume in the terminal. [FIXED]
+12. Task after being REjected also running the timer as if it is running ... along with other tasks[FIXED]
+13. Timer to show in max unit as hrs then min then sec as the record is happening .. today it shows like 6000 sec.. 
+14. Clicking the Notification for approvals doesn't bring OrcheDev and it helps if the window popsup the yellow like usual windows apps when needs an attention. 
+15. Fix the heavy CLI memeory consumptions: check the prompt
+
+
+
+
+
+
+
+
+
+** Prompt for BUG-15 **
+Implement a memory cap for Gemini CLI terminals that OrcheDev starts.
+
+Background (measured 2026-12-04, Windows, 63 GB RAM, Gemini CLI 0.72.0):
+- Atlas (Gemini) used 2,225 MB; Apollo (Claude Code) 323 MB; OrcheDev server 143 MB.
+- Cause: at startup Gemini CLI relaunches itself as a child Node process with
+  --max-old-space-size = 50% of RAM (32,484 MB here). With that ceiling V8 rarely
+  collects garbage, so memory keeps growing. There are two Node processes per Gemini terminal.
+- Gemini 0.72 skips the relaunch when env GEMINI_CLI_NO_RELAUNCH is set, and has a setting
+  advanced.autoConfigureMemory. Confirm both in node_modules/@google/gemini-cli/bundle/gemini.js.
+
+Goal: every Gemini terminal OrcheDev starts runs as ONE Node process with a heap ceiling
+(default 4096 MB, configurable). Gemini sessions outside OrcheDev must be unaffected.
+
+Requirements:
+1. Read before changing: check what else the relaunch does (env, DNS order, sandbox, stdin).
+   If skipping it loses something we need, set that in our spawn instead. Report findings.
+2. Per terminal, not global: set GEMINI_CLI_NO_RELAUNCH=true only in the env of Gemini
+   terminals spawned by server/terminal_manager.js (primary, gemini-N, restarts, resumes).
+   Do NOT edit ~/.gemini/settings.json for this.
+3. Pass --max-old-space-size=<MB> as a Node argument before gemini.js, NOT via NODE_OPTIONS.
+   NODE_OPTIONS would leak into commands the agent runs. If Gemini is launched another way
+   (shim or custom profile), leave the relaunch on and log
+   TERMINAL:GEMINI_MEMORY_CAP_SKIPPED with the reason. Never break the launch.
+4. Setting geminiMaxHeapMb: default 4096; options 2048/4096/6144/8192/"Off (Gemini decides)".
+   Show it in Settings (public/js/app.js, next to "Memory limit") as "Gemini memory per terminal",
+   help: "Caps each Gemini terminal so it frees memory as it goes. Raise it if a very long
+   Gemini session stops with an out-of-memory error. Applies when a Gemini terminal next starts."
+   Off = today's behaviour.
+5. If a capped Gemini exits with a V8 heap error ("JavaScript heap out of memory" /
+   "Reached heap limit"), show a clear message on the tab and in Activity (terminal, cap,
+   "raise it in Settings"). No auto-restart loop.
+6. Log TERMINAL:GEMINI_MEMORY_CAP on spawn with terminal id and cap (or "off").
+
+Tests (new tests/test_gemini_memory.js, add to package.json test:all and scripts/release.mjs TEST_GATE):
+- the cap arg comes before the script, GEMINI_CLI_NO_RELAUNCH is set, and no NODE_OPTIONS is added;
+- gemini-2 gets the same;
+- "Off" adds neither;
+- a setting change applies to the next spawn;
+- Claude/Codex/shell terminals are untouched;
+- ~/.gemini/settings.json is unchanged;
+- the OOM message appears for a fake heap-limit error.
+Then run all offline suites (activity, work queue, named agents, plug-and-play, workspaces); all must pass.
+
+Measure (required): on my Windows machine, record every OrcheDev process's working-set MB
+(Get-Process + parent/child tree) at idle, during a long Gemini read-only task, and 5 min
+after, before and after the change. Give me a before/after table and confirm one Gemini
+Node process instead of two.
+
+Docs:
+- CHANGELOG.md under ## [Unreleased] → Changed, with the measured numbers.
+- README Settings section.
+- The website "Easy on your computer" card, if the saving is large.
+- If you find a bug along the way, record it in BUGS.md as the next BUG-NNN.
+
+Don't commit, push or release unless I ask (then follow RELEASING.md). Don't touch global
+Gemini/Claude config files. Don't change how Claude Code is launched.
