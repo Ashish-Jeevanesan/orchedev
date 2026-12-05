@@ -1,6 +1,6 @@
 [package]
 name = "orchedev"
-version = "0.5.0"
+version = "0.6.0"
 description = "OrcheDev desktop app"
 authors = ["Ashish Jeevanesan"]
 edition = "2021"

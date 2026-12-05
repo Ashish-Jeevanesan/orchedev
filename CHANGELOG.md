@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-05
 
 ### Added
 - **Your computer stays awake while agents work.** While an agent is working, or has queued work it is about to run, OrcheDev stops your computer from going to sleep on its own. The screen can still turn off or lock, and closing the lid or choosing Sleep still works. A header icon shows when it's on, and you can turn it off in Settings.
