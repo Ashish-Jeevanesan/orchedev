@@ -4,6 +4,7 @@
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -12,7 +13,7 @@ import { ProfileValidationError, slugify } from './terminal_profiles.js';
 import { WorkStore } from './work_store.js';
 import { WorkDispatcher } from './work_dispatcher.js';
 import { AgentActivity } from './agent_activity.js';
-import { UsageTracker } from './usage_tracker.js';
+import { UsageTracker, parseGeminiFooterQuota } from './usage_tracker.js';
 import { CliSessionRegistry } from './cli_session_registry.js';
 import { SessionPairings } from './session_pairings.js';
 import { TaskCoordinatorService } from './task_coordinator_service.js';
@@ -21,6 +22,7 @@ import { WorkspaceAuthorizationService } from './workspace_authorization.js';
 import { logger } from './logger.js';
 import { OsNotifier } from './os_notifier.js';
 import { ResourceGuard } from './resource_guard.js';
+import { KeepAwakeService } from './keep_awake.js';
 import { evaluate as evaluateGeminiApprovalPrompt } from './gemini_approval_policy.js';
 import { TranscriptMirror } from './transcript_mirror.js';
 import { fileURLToPath as __toPath } from 'url';
@@ -94,9 +96,11 @@ export class WorkbenchServer {
     resumeInterrupted = true,
     dispatch = true,
     usageScan = true,
-    blankStart = false
+    blankStart = false,
+    homeDir = null
   }) {
     this.cwd = cwd;
+    this.homeDir = homeDir || os.homedir();
     this.usageScanning = usageScan; // scan ~/.codex and ~/.gemini for plan usage
     this.port = port;
     this.blankStart = !!blankStart;
@@ -124,8 +128,8 @@ export class WorkbenchServer {
     this.dispatchOptions = dispatch;
     this.dispatcher = null;
 
-    this.terminalManager = new TerminalManager({ cwd, profileStorePath, store: this.store });
-    this.cliSessionRegistry = new CliSessionRegistry({ cwd });
+    this.terminalManager = new TerminalManager({ cwd, profileStorePath, store: this.store, homeDir: this.homeDir });
+    this.cliSessionRegistry = new CliSessionRegistry({ cwd, homeDir: this.homeDir });
     this.sessionPairings = new SessionPairings({ cwd });
     this.transcriptMirror = new TranscriptMirror({ cwd });
     this.terminalManager.onGlobalExit((id) => {
@@ -157,6 +161,7 @@ export class WorkbenchServer {
 
     this.osNotifier = new OsNotifier({ desktop: process.env.ORCHEDEV_DESKTOP === '1' });
     this.resourceGuard = null;
+    this.keepAwakeService = null;
     this.availableUpdate = null;
   }
 
@@ -237,6 +242,15 @@ export class WorkbenchServer {
     });
     if (this.usageScanning !== false) this.usage.start();
 
+    this.keepAwakeService = new KeepAwakeService({
+      store: this.store,
+      intercom: this.intercomService,
+      terminalManager: this.terminalManager,
+      activity: this.activity,
+      broadcast: (type, payload) => this.broadcastEvent(type, payload)
+    });
+    this.keepAwakeService.start();
+
     this.server = http.createServer((req, res) => this._handleHttp(req, res));
 
     // Create distinct WebSocket servers for terminals and events
@@ -263,20 +277,6 @@ export class WorkbenchServer {
           }
         }
         console.log(`[WorkbenchServer] Listening strictly on 127.0.0.1:${this.allocatedPort}`);
-
-        // Recurring self-heal check: Gemini CLI's own settings-persistence occasionally
-        // rewrites the whole ~/.gemini/settings.json file from its own in-memory state,
-        // silently dropping our hand-injected 'mcpServers.workbench' entry even while the
-        // terminal keeps running -- see the comment on
-        // TerminalManager.ensureGeminiMcpSettingsAlive() for how this was confirmed. This
-        // re-injects it if it ever goes missing, so the human never has to notice an
-        // MCP:OFFLINE badge and manually restart the terminal to recover.
-        this._geminiMcpHealthInterval = setInterval(() => {
-          const repaired = this.terminalManager.ensureGeminiMcpSettingsAlive();
-          if (repaired) {
-            this.broadcastEvent('gemini_mcp_self_healed', { timestamp: Date.now() });
-          }
-        }, 20000);
 
         // Scoped, logged auto-approval for Gemini's own permission prompts across all gemini instances,
         // and transcript mirroring for both Claude and Gemini terminals.
@@ -435,6 +435,10 @@ export class WorkbenchServer {
     if (this._watchedGeminiTerminals.has(id)) return;
     this._watchedGeminiTerminals.add(id);
     this.terminalManager.onQuietOutput(id, (snapshot) => this._handleGeminiApprovalPrompt(id, snapshot));
+    this.terminalManager.onQuietOutput(id, (snapshot) => {
+      const q = parseGeminiFooterQuota(snapshot);
+      if (q) this.usage?.recordGeminiQuota(id, q);
+    });
     // Transcripts can be many MB: mirror through the per-terminal debounce, not on every quiet event.
     this.terminalManager.onQuietOutput(id, () => this._scheduleDebouncedMirror(id));
   }
@@ -637,7 +641,13 @@ export class WorkbenchServer {
       dbPath: this.store.dbPath,
       persistent: !this.store.isMemory,
       geminiDailyLimit: Number(this.store.getSetting('usage.geminiDailyLimit', 1000)) || 1000,
-      maxRamPct: this.resourceGuard ? this.resourceGuard.getCapPct() : 70
+      maxRamPct: this.resourceGuard ? this.resourceGuard.getCapPct() : 70,
+      keepAwake: this.keepAwakeService ? this.keepAwakeService.getStatus() : {
+        enabled: this.store.getSetting('power.keepAwake', true) !== false,
+        held: false,
+        reason: null,
+        agents: []
+      }
     };
   }
 
@@ -1478,16 +1488,30 @@ export class WorkbenchServer {
 
     // 3b. CLI session history: Claude sessions are the primary unit; a Gemini session
     // Claude delegated to is merged under its paired Claude session rather than listed
-    // separately, and only appears on its own when it was genuinely used standalone.
+    // Lists all saved CLI conversation sessions for this project, and the available agent terminals
     if (pathname === '/api/sessions' && req.method === 'GET') {
       try {
-        const sessions = await this._buildMergedSessionList();
+        const sessions = await this.cliSessionRegistry.list();
+        const terminals = [];
+        for (const inst of this.terminalManager.instances.values()) {
+          if (inst.integration && inst.integration !== 'none') {
+            const st = this.terminalManager.getStatus(inst.id);
+            const activeTask = this.intercomService?.getActiveTask?.(inst.id);
+            terminals.push({
+              id: inst.id,
+              name: inst.name || inst.label || inst.id,
+              integration: inst.integration,
+              status: st?.status || 'STOPPED',
+              busy: !!activeTask
+            });
+          }
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ sessions }));
+        return res.end(JSON.stringify({ sessions, terminals }));
       } catch (err) {
         logger.warn('API:SESSIONS_LIST_ERROR', `Failed to build session list: ${err.message}`);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ sessions: [] }));
+        return res.end(JSON.stringify({ sessions: [], terminals: [] }));
       }
     }
 
@@ -1526,10 +1550,93 @@ export class WorkbenchServer {
         }
 
         const body = await this._readBody(req, res);
-        const { claudeSessionId, geminiSessionId } = JSON.parse(body || '{}');
+        const data = JSON.parse(body || '{}');
+
+        // New single-session resume format: { agent, sessionId, terminalId?, force? }
+        if (data.agent || data.sessionId) {
+          const agent = typeof data.agent === 'string' ? data.agent.trim().toLowerCase() : '';
+          const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+          const force = data.force === true;
+
+          if (!['claude', 'gemini', 'codex'].includes(agent)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: "agent must be 'claude', 'gemini', or 'codex'" }));
+          }
+
+          if (!sessionId || !/^[A-Za-z0-9._-]{1,128}$/.test(sessionId)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Valid sessionId is required' }));
+          }
+
+          let targetId = data.terminalId ? String(data.terminalId).trim() : null;
+          let targetInst = null;
+
+          if (targetId) {
+            targetInst = this.terminalManager.getInstance(targetId);
+            if (!targetInst || targetInst.integration !== agent) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: `Terminal '${targetId}' does not have integration '${agent}'` }));
+            }
+          } else {
+            // Find terminals with this integration
+            const matching = [];
+            for (const inst of this.terminalManager.instances.values()) {
+              if (inst.integration === agent) matching.push(inst);
+            }
+            if (matching.length === 0) {
+              res.writeHead(409, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: `Open a ${agent} terminal first`, code: 'ERR_NO_TERMINAL' }));
+            }
+            // Pick first free terminal, else first matching
+            const free = matching.find(inst => !this.intercomService?.getActiveTask?.(inst.id));
+            targetInst = free || matching[0];
+            targetId = targetInst.id;
+          }
+
+          const activeTask = this.intercomService?.getActiveTask?.(targetId);
+          if (activeTask && !force) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+              error: `Terminal '${targetInst.name || targetId}' is busy with a task`,
+              code: 'ERR_TERMINAL_BUSY',
+              terminalId: targetId
+            }));
+          }
+
+          logger.info('API:SESSION_RESUME_REQUEST', `Resuming ${agent} session ${sessionId} in terminal '${targetId}'`, { agent, sessionId, targetId, force });
+
+          if (agent === 'claude') {
+            const resClaude = this.transcriptMirror.restoreClaude(sessionId, this.currentProjectCwd);
+            if (!resClaude.exists) {
+              res.writeHead(404, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: `Claude session ${sessionId} transcript not found locally or in mirrored sessions` }));
+            }
+          } else if (agent === 'gemini') {
+            const resGemini = this.transcriptMirror.restoreGemini(sessionId, this.currentProjectCwd);
+            if (!resGemini.exists) {
+              res.writeHead(404, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: `Gemini session ${sessionId} chat not found locally or in mirrored sessions` }));
+            }
+          }
+
+          await this.terminalManager.restartTerminal(targetId, { resumeSessionId: sessionId });
+          this._recordSessionPairing();
+
+          this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({
+            ok: true,
+            terminalId: targetId,
+            agent,
+            status: this.terminalManager.getStatus(targetId)
+          }));
+        }
+
+        // Legacy paired resume: { claudeSessionId, geminiSessionId }
+        const { claudeSessionId, geminiSessionId } = data;
         if (!claudeSessionId && !geminiSessionId) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ error: 'claudeSessionId and/or geminiSessionId is required' }));
+          return res.end(JSON.stringify({ error: 'agent/sessionId or claudeSessionId/geminiSessionId is required' }));
         }
 
         logger.info('API:SESSION_RESUME_REQUEST', 'Resuming session', { claudeSessionId, geminiSessionId });
@@ -1739,6 +1846,16 @@ export class WorkbenchServer {
       return this._json(res, 200, this.resourceGuard ? this.resourceGuard.getStats() : { totalBytes: 0, usedBytes: 0, pct: 0, capPct: 70, isCapped: false });
     }
 
+    if (pathname === '/api/system/keep-awake' && req.method === 'GET') {
+      const st = this.keepAwakeService ? this.keepAwakeService.getStatus() : {
+        enabled: this.store.getSetting('power.keepAwake', true) !== false,
+        held: false,
+        reason: null,
+        agents: []
+      };
+      return this._json(res, 200, st);
+    }
+
     if (pathname === '/api/desktop/check-updates' && req.method === 'POST') {
       const isDesktop = process.env.ORCHEDEV_DESKTOP === '1';
       if (isDesktop) {
@@ -1800,6 +1917,11 @@ export class WorkbenchServer {
           this.store.setSetting('resources.maxRamPct', n);
           this.resourceGuard?.poll();
         }
+        if (data.keepAwake !== undefined) {
+          const val = !!data.keepAwake;
+          this.store.setSetting('power.keepAwake', val);
+          this.keepAwakeService?.setEnabled(val);
+        }
         const settings = this.getSettings();
         this.broadcastEvent('settings_changed', settings);
         return this._json(res, 200, settings);
@@ -1820,6 +1942,39 @@ export class WorkbenchServer {
       } catch (e) {
         if (e.message === 'Payload Too Large') return;
         return this._json(res, e.status || 400, { error: e.message });
+      }
+    }
+
+    const pickupMatch = pathname.match(/^\/api\/terminals\/([a-z0-9-]+)\/pickup$/);
+    if (pickupMatch && req.method === 'POST') {
+      const termId = pickupMatch[1];
+      if (!this.terminalManager.hasInstance(termId)) {
+        return this._json(res, 404, { ok: false, error: `Terminal '${termId}' not found`, code: 'ERR_NO_TERMINAL' });
+      }
+      try {
+        const bodyStr = await this._readBody(req, res, 4096);
+        const data = JSON.parse(bodyStr || '{}');
+        let correlationId = null;
+        if (data.correlationId !== undefined && data.correlationId !== null) {
+          if (typeof data.correlationId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(data.correlationId)) {
+            return this._json(res, 400, { ok: false, error: 'Invalid correlationId format', code: 'ERR_INVALID_PARAMETERS' });
+          }
+          correlationId = data.correlationId;
+        }
+
+        if (!this.dispatcher) {
+          return this._json(res, 409, { ok: false, reason: 'Work dispatcher is not enabled', code: 'ERR_DISPATCHER_DISABLED' });
+        }
+
+        const result = await this.dispatcher.pickUpNow(termId, { correlationId, requestedBy: 'user' });
+        if (!result.ok) {
+          const status = result.code === 'ERR_NO_TERMINAL' ? 404 : 409;
+          return this._json(res, status, { ok: false, code: result.code, reason: result.reason, error: result.reason });
+        }
+        return this._json(res, 200, { ok: true, correlationId: result.correlationId });
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return;
+        return this._json(res, 400, { ok: false, error: e.message, code: 'ERR_INVALID_PARAMETERS' });
       }
     }
 
@@ -2666,6 +2821,8 @@ export class WorkbenchServer {
 
     if (this.dispatcher) this.dispatcher.stop();
     this.resourceGuard?.stop();
+    this.keepAwakeService?.dispose();
+    this.keepAwakeService = null;
     this.activity?.stop();
     this.usage?.stop();
     await this.terminalManager.shutdownAll();

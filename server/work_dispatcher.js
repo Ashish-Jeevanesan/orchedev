@@ -39,17 +39,18 @@ function fmtDuration(ms) {
 }
 
 export class WorkDispatcher {
-  constructor({ intercom, terminalManager, store, resourceGuard = null, broadcast = null, options = {} }) {
+  constructor({ intercom, terminalManager = null, terminals = null, store, resourceGuard = null, broadcast = null, options = {}, opts = {} } = {}) {
     this.intercom = intercom;
-    this.terminals = terminalManager;
+    this.terminals = terminalManager || terminals;
     this.store = store;
     this.resourceGuard = resourceGuard;
     this.broadcast = broadcast;
-    this.opts = { ...DEFAULT_DISPATCH, ...options };
+    this.opts = { ...DEFAULT_DISPATCH, ...options, ...opts };
     this.timer = null;
     this.busy = new Set(); // terminal ids with an injection in flight
     this.enabled = true;
     this.activity = null; // AgentActivity, set by the server: agent hooks say when it is busy
+    this._lastPickupRequests = new Map(); // terminalId -> timestamp of last manual pick-up
 
     this._onTransition = (evt) => this._handleTransition(evt);
     this._onAdviceRequested = (evt) => this._handleAdviceRequested(evt);
@@ -228,33 +229,160 @@ export class WorkDispatcher {
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // Idle detection
+  // Idle detection & hard blockers
   // ──────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Evaluates mandatory blockers (stopped terminal, offline MCP, busy state, prompt guard).
+   * Used by both automatic wake and user-requested pickUpNow.
+   * Returns { reason, code } if blocked, or null if clear.
+   */
+  hardBlocker(terminalId, { allowWhileWorking = false } = {}) {
+    const inst = this.terminals.getInstance(terminalId);
+    if (!inst) return { reason: 'no such terminal', code: 'ERR_NO_TERMINAL' };
+    const isAgent = inst.integration && inst.integration !== 'none';
+    if (!isAgent || inst.role === 'delegator') {
+      return { reason: 'terminal cannot claim work (role: delegator)', code: 'ERR_NOT_WORKER' };
+    }
+    const act = this.terminals.getActivity(terminalId);
+    if (!act || act.status !== 'RUNNING') {
+      return { reason: 'terminal not running', code: 'ERR_TERMINAL_STOPPED' };
+    }
+    const peer = this.intercom.activePeers.get(terminalId);
+    if (!peer || peer.status === 'OFFLINE' || peer.status === 'UNREACHABLE') {
+      return { reason: 'MCP bridge not online', code: 'ERR_MCP_OFFLINE' };
+    }
+    if (!allowWhileWorking && this.intercom.getActiveTask(terminalId)) {
+      return { reason: 'working on a task', code: 'ERR_TERMINAL_BUSY' };
+    }
+    for (const t of this.intercom.delegations.values()) {
+      if (t.fromAgent === terminalId && !TERMINAL_STATES.has(t.state) && this.intercom.isAwaitedInline(t)) {
+        return { reason: 'waiting inside a delegate call', code: 'ERR_AWAITED_INLINE' };
+      }
+    }
+    if (this.busy.has(terminalId)) {
+      return { reason: 'injection in progress', code: 'ERR_INJECTION_IN_PROGRESS' };
+    }
+    const screen = this.terminals.getScreenTail(terminalId, 1500);
+    if (PROMPT_GUARD.test(screen)) {
+      return { reason: 'a prompt is waiting for the user', code: 'ERR_PROMPT_WAITING' };
+    }
+    return null;
+  }
 
   /** Returns null when the terminal is idle, otherwise a short reason. */
   idleBlocker(terminalId, { allowWhileWorking = false } = {}) {
-    const inst = this.terminals.getInstance(terminalId);
-    if (!inst) return 'no such terminal';
-    const act = this.terminals.getActivity(terminalId);
-    if (!act || act.status !== 'RUNNING') return 'terminal not running';
-    const peer = this.intercom.activePeers.get(terminalId);
-    if (!peer || peer.status === 'OFFLINE' || peer.status === 'UNREACHABLE') return 'MCP bridge not online';
-    if (!allowWhileWorking && this.intercom.getActiveTask(terminalId)) return 'working on a task';
-    for (const t of this.intercom.delegations.values()) {
-      if (t.fromAgent === terminalId && !TERMINAL_STATES.has(t.state) && this.intercom.isAwaitedInline(t)) {
-        return 'waiting inside a delegate call';
-      }
-    }
+    const hard = this.hardBlocker(terminalId, { allowWhileWorking });
+    if (hard) return hard.reason;
+
     const hookBusy = this.activity ? this.activity.hookBlocker(terminalId) : null;
     if (hookBusy) return hookBusy;
+
+    const act = this.terminals.getActivity(terminalId);
     const now = Date.now();
-    if (now - act.lastOutputAt < this.opts.outputQuietMs) return 'terminal is busy (recent output)';
-    if (now - act.lastUserInputAt < this.opts.userQuietMs) return 'user is typing';
-    if (now - act.lastInjectAt < this.opts.injectGapMs) return 'recently notified';
-    if (this.busy.has(terminalId)) return 'injection in progress';
-    const screen = this.terminals.getScreenTail(terminalId, 1500);
-    if (PROMPT_GUARD.test(screen)) return 'a prompt is waiting for the user';
+    if (act) {
+      if (now - act.lastOutputAt < this.opts.outputQuietMs) return 'terminal is busy (recent output)';
+      if (now - act.lastUserInputAt < this.opts.userQuietMs) return 'user is typing';
+      if (now - act.lastInjectAt < this.opts.injectGapMs) return 'recently notified';
+    }
     return null;
+  }
+
+  /**
+   * User-triggered pick-up: types the next claimable task into the terminal immediately,
+   * bypassing autoPickup=false, quiet guards, wakeRetryMs and maxWakeAttempts.
+   * Enforces hard blockers, debouncing (5 s), and prompt guard.
+   */
+  async pickUpNow(terminalId, { correlationId = null, requestedBy = 'user' } = {}) {
+    const inst = this.terminals.getInstance(terminalId);
+    if (!inst) {
+      return { ok: false, reason: 'Terminal not found', code: 'ERR_NO_TERMINAL' };
+    }
+
+    const hard = this.hardBlocker(terminalId, { allowWhileWorking: false });
+    if (hard) {
+      return { ok: false, reason: hard.reason, code: hard.code };
+    }
+
+    const now = Date.now();
+    const lastPickup = this._lastPickupRequests.get(terminalId) || 0;
+    if (now - lastPickup < 5000) {
+      return { ok: false, reason: 'Pick-up was already requested within the last 5 seconds', code: 'ERR_DEBOUNCED' };
+    }
+
+    const peer = this.intercom.activePeers.get(terminalId);
+    const claimable = this.intercom.getInbox(terminalId, peer?.cwd || null);
+    if (claimable.length === 0) {
+      return { ok: false, reason: 'No claimable tasks waiting in queue for this terminal', code: 'ERR_NOTHING_CLAIMABLE' };
+    }
+
+    let targetTask = null;
+    if (correlationId) {
+      const idx = claimable.findIndex(t => t.correlationId === correlationId);
+      if (idx === -1) {
+        const anyTask = this.intercom.getDelegation(correlationId);
+        if (!anyTask) {
+          return { ok: false, reason: `Task ${correlationId} not found`, code: 'ERR_TASK_NOT_FOUND' };
+        }
+        if (anyTask.toAgent !== terminalId) {
+          return { ok: false, reason: `Task ${correlationId} is assigned to ${anyTask.toAgent}, not ${terminalId}`, code: 'ERR_TARGET_MISMATCH' };
+        }
+        if (anyTask.state !== DelegationState.QUEUED_FOR_CLAIM) {
+          return { ok: false, reason: `Task ${correlationId} is in state ${anyTask.state}, not QUEUED_FOR_CLAIM`, code: 'ERR_TASK_NOT_CLAIMABLE' };
+        }
+        return { ok: false, reason: `Task ${correlationId} workspace does not match terminal workspace`, code: 'ERR_CWD_MISMATCH' };
+      }
+      targetTask = claimable[idx];
+    } else {
+      targetTask = claimable[0];
+    }
+
+    if (targetTask.lastWakeAt && now - targetTask.lastWakeAt < 5000) {
+      return { ok: false, reason: 'Pick-up was already requested within the last 5 seconds', code: 'ERR_DEBOUNCED' };
+    }
+
+    this._lastPickupRequests.set(terminalId, now);
+    // lastWakeAt stops auto-wake from re-typing right away. wakeCount is left alone:
+    // manual pick-ups must not use up the automatic wake attempts.
+    targetTask.lastWakeAt = now;
+
+    const termName = inst.name || inst.label || terminalId;
+    const summary = requestedBy === 'user'
+      ? `Pick-up requested by you: ${termName} -> ${targetTask.correlationId}`
+      : `Pick-up requested by ${requestedBy}: ${termName} -> ${targetTask.correlationId}`;
+
+    targetTask.stateHistory = targetTask.stateHistory || [];
+    targetTask.stateHistory.push({
+      from: targetTask.state,
+      to: targetTask.state,
+      timestamp: now,
+      reason: summary,
+      actor: requestedBy
+    });
+
+    this.intercom._persist();
+
+    const remaining = claimable.length - 1;
+    const msg = this.buildWakeMessage(targetTask, remaining);
+    await this._inject(terminalId, msg);
+
+    this.intercom._emitEvent({
+      eventType: 'PICKUP_REQUESTED',
+      correlationId: targetTask.correlationId,
+      agentId: requestedBy,
+      summary,
+      details: {
+        task: targetTask,
+        terminalId,
+        requestedBy
+      }
+    });
+
+    if (this.broadcast) {
+      this.broadcast('task_state_changed', { task: targetTask });
+    }
+
+    return { ok: true, correlationId: targetTask.correlationId };
   }
 
   // ──────────────────────────────────────────────────────────────────────────

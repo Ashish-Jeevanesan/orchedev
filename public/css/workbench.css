@@ -1548,6 +1548,7 @@ body.is-resizing .term-instance-container {
 .term-instance-container {
   width: 100%;
   height: 100%;
+  position: relative;
 }
 
 .term-instance-container .xterm {
@@ -1556,6 +1557,46 @@ body.is-resizing .term-instance-container {
 
 .term-instance-container .xterm-viewport {
   background: transparent !important;
+}
+
+.term-new-output-pill {
+  position: absolute;
+  bottom: 16px;
+  right: 24px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text, #ffffff);
+  background: var(--bg-surface-elevated, var(--bg-secondary, #252836));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
+  border-radius: 20px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  backdrop-filter: blur(8px);
+}
+
+.term-new-output-pill:hover {
+  background: var(--accent, #0a84ff);
+  color: #ffffff;
+  border-color: var(--accent, #0a84ff);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.term-new-output-pill:active {
+  transform: translateY(0);
+}
+
+.term-new-output-pill .pill-arrow {
+  font-size: 13px;
+  line-height: 1;
 }
 
 /* ───────────────────────────── Welcome Panel (Blank State) ───────────────────────────── */
@@ -2966,6 +3007,31 @@ body.no-transition *::after {
 #btn-gemini-sleep-mode.active:hover:not(:disabled) {
   background: var(--warning);
   color: var(--text-on-accent);
+}
+
+.btn-keep-awake {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--accent-soft, rgba(10, 132, 255, 0.15));
+  color: var(--accent, #0a84ff);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
+  border-radius: var(--radius-sm, 6px);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-keep-awake:hover {
+  background: var(--accent, #0a84ff);
+  color: #ffffff;
+}
+
+.btn-keep-awake .btn-icon {
+  font-size: 13px;
+  line-height: 1;
 }
 
 /* ──────────────────────────────────────────────────────────────────────────

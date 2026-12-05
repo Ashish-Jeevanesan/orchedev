@@ -1,5 +1,5 @@
 // public/js/sessions_view.js
-// Browse and resume past work sessions with pre-flight OneDrive hydration checks.
+// Browse and resume past CLI work sessions with pre-flight OneDrive hydration checks.
 
 import { dialogService } from './dialog_service.js';
 import { openLayer, closeLayer, isLayerOpen } from './ui_motion.js';
@@ -27,6 +27,7 @@ export class SessionsViewController {
     this.filterTabsEl = document.getElementById('sessions-filter-tabs');
     this.currentFilter = 'all';
     this.sessions = [];
+    this.terminals = [];
     this.isLoading = false;
     this.preflightCache = new Map(); // sessionId -> { status, unhydratedFiles, message }
   }
@@ -86,11 +87,19 @@ export class SessionsViewController {
       });
       const data = await res.json();
       this.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      this.terminals = Array.isArray(data.terminals) ? data.terminals : [];
+
+      // Check if Codex has any sessions; show/hide Codex filter tab
+      const hasCodex = this.sessions.some((s) => s.agent === 'codex');
+      const codexBtn = document.getElementById('btn-sessions-filter-codex');
+      if (codexBtn) codexBtn.style.display = hasCodex ? '' : 'none';
+
       this._render();
       // Run pre-flight hydration checks in background
       this._runBackgroundPreflights();
     } catch (err) {
       this.sessions = [];
+      this.terminals = [];
       this.listEl.innerHTML = `<div class="empty-state">Failed to load sessions: ${this._escape(err.message)}</div>`;
     } finally {
       this.isLoading = false;
@@ -99,9 +108,9 @@ export class SessionsViewController {
 
   async _runBackgroundPreflights() {
     for (const s of this.sessions) {
-      const targetId = s.claudeSessionId || s.geminiSessionId;
-      const targetAgent = s.claudeSessionId ? 'claude' : 'gemini';
-      if (!targetId || this.preflightCache.has(targetId)) continue;
+      const targetId = s.id;
+      const targetAgent = s.agent;
+      if (!targetId || targetAgent === 'codex' || this.preflightCache.has(targetId)) continue;
 
       try {
         const res = await fetch('/api/sessions/preflight', {
@@ -137,9 +146,7 @@ export class SessionsViewController {
 
   _matchesFilter(s) {
     if (this.currentFilter === 'all') return true;
-    if (this.currentFilter === 'claude') return !!s.claudeSessionId;
-    if (this.currentFilter === 'gemini') return !s.claudeSessionId && !!s.geminiSessionId;
-    return true;
+    return s.agent === this.currentFilter;
   }
 
   _render() {
@@ -156,32 +163,30 @@ export class SessionsViewController {
     }
 
     this.listEl.innerHTML = filtered.map((s) => {
-      const isStandaloneGemini = !s.claudeSessionId && !!s.geminiSessionId;
-      const badgeHtml = isStandaloneGemini
-        ? '<span class="session-agent-badge badge badge-sm badge-success">Gemini</span>'
-        : s.geminiSessionId
-          ? '<span class="session-agent-badge badge badge-sm badge-primary">Claude</span><span class="badge badge-xs badge-outline" title="This session also delegated work to Gemini">+Gemini</span>'
-          : '<span class="session-agent-badge badge badge-sm badge-primary">Claude</span>';
+      const badgeCls = s.agent === 'gemini' ? 'badge-success' : s.agent === 'codex' ? 'badge-warning' : 'badge-primary';
+      const agentLabel = s.agent ? (s.agent.charAt(0).toUpperCase() + s.agent.slice(1)) : 'CLI';
+      const badgeHtml = `<span class="session-agent-badge badge badge-sm ${badgeCls}">${this._escape(agentLabel)}</span>`;
 
-      const targetId = s.claudeSessionId || s.geminiSessionId;
-      const cached = this.preflightCache.get(targetId);
+      const cached = this.preflightCache.get(s.id);
       const isDehydrated = cached?.status === 'DEHYDRATED';
 
       const btnClass = isDehydrated ? 'btn btn-xs btn-warning btn-session-resume' : 'btn btn-xs btn-primary btn-session-resume';
       const btnLabel = isDehydrated ? '☁️ Download & Resume' : 'Resume';
+      const turnsHtml = typeof s.messageCount === 'number' && s.messageCount > 0
+        ? `<span class="badge badge-xs badge-outline">${s.messageCount} turns</span>`
+        : '';
 
       return `
       <div class="session-row">
         ${badgeHtml}
         <div class="session-row-main">
           <div class="session-title">${this._escape(s.title)}</div>
-          <div class="session-meta">${timeAgo(s.lastActiveAt)}</div>
+          <div class="session-meta">${timeAgo(s.lastActiveAt)} ${turnsHtml}</div>
         </div>
         <button class="${btnClass}"
-          data-session-id="${this._escape(targetId || '')}"
-          data-status="${this._escape(cached?.status || '')}"
-          data-claude-id="${this._escape(s.claudeSessionId || '')}"
-          data-gemini-id="${this._escape(s.geminiSessionId || '')}">${btnLabel}</button>
+          data-session-id="${this._escape(s.id)}"
+          data-agent="${this._escape(s.agent)}"
+          data-status="${this._escape(cached?.status || '')}">${btnLabel}</button>
       </div>
     `;
     }).join('');
@@ -192,89 +197,126 @@ export class SessionsViewController {
   }
 
   async _handleResumeClick(btn) {
-    const claudeId = btn.dataset.claudeId || null;
-    const geminiId = btn.dataset.geminiId || null;
-    const targetId = claudeId || geminiId;
-    const targetAgent = claudeId ? 'claude' : 'gemini';
+    const sessionId = btn.dataset.sessionId;
+    const agent = btn.dataset.agent;
+    if (!sessionId || !agent) return;
 
-    const cachedPreflight = this.preflightCache.get(targetId);
-    let status = cachedPreflight?.status;
-
-    // If preflight check hasn't run yet, perform it before resuming
-    if (!status) {
-      btn.disabled = true;
-      btn.textContent = 'Checking...';
-      try {
-        const res = await fetch('/api/sessions/preflight', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Session-Token': this.token
-          },
-          body: JSON.stringify({ sessionId: targetId, agent: targetAgent })
-        });
-        const data = await res.json();
-        status = data.status;
-        this.preflightCache.set(targetId, data);
-      } catch (err) {
-        status = 'MISSING';
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    if (status === 'MISSING') {
-      await dialogService.confirm({
-        title: 'Session History Not Available',
-        message: 'This session cannot be opened yet because its conversation history has not synced to this device from OneDrive. Please check your OneDrive connection and try again.',
-        confirmText: 'Dismiss',
-        cancelText: 'Close',
-        icon: 'alert-triangle'
-      });
+    // Check available terminals with this integration
+    const matching = this.terminals.filter((t) => t.integration === agent);
+    if (matching.length === 0) {
+      this.onToast(`Open a ${agent} terminal first to resume this session`, 'warning');
       return;
     }
 
-    if (status === 'DEHYDRATED') {
-      btn.disabled = true;
-      btn.innerHTML = 'Downloading...';
-      this.onToast('Downloading conversation history from OneDrive...', 'info');
+    let targetTerminal = matching[0];
+    if (matching.length > 1) {
+      const freeTerminal = matching.find((t) => !t.busy);
+      const chosenId = await dialogService.select({
+        title: 'Choose Destination Terminal',
+        message: `Select which ${agent} terminal should resume this session:`,
+        confirmText: 'Resume',
+        cancelText: 'Cancel',
+        defaultValue: (freeTerminal || matching[0]).id,
+        options: matching.map((t) => ({
+          value: t.id,
+          label: `${t.name}${t.busy ? ' (busy)' : ''}`
+        }))
+      });
+      if (!chosenId) return;
+      targetTerminal = matching.find((t) => t.id === chosenId) || matching[0];
+    }
 
-      try {
-        const res = await fetch('/api/sessions/preflight', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Session-Token': this.token
-          },
-          body: JSON.stringify({ sessionId: targetId, agent: targetAgent, hydrate: true })
-        });
-        const data = await res.json();
-        if (data.status === 'READY') {
-          this.preflightCache.set(targetId, data);
-          await this._resume(claudeId, geminiId);
-          return;
-        } else {
-          throw new Error(data.message || 'Download timed out');
+    let force = false;
+    if (targetTerminal.busy) {
+      const confirmRestart = await dialogService.confirm({
+        title: 'Terminal Busy',
+        message: `${targetTerminal.name} is currently working on a task. Resuming this session will restart the terminal. Proceed?`,
+        confirmText: 'Restart & Resume',
+        cancelText: 'Cancel',
+        icon: 'alert-triangle'
+      });
+      if (!confirmRestart) return;
+      force = true;
+    }
+
+    // Preflight hydration check for Claude / Gemini
+    if (agent === 'claude' || agent === 'gemini') {
+      const cached = this.preflightCache.get(sessionId);
+      let status = cached?.status;
+
+      // If preflight check hasn't run yet, perform it before resuming
+      if (!status) {
+        btn.disabled = true;
+        btn.textContent = 'Checking...';
+        try {
+          const res = await fetch('/api/sessions/preflight', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Session-Token': this.token
+            },
+            body: JSON.stringify({ sessionId, agent })
+          });
+          const data = await res.json();
+          status = data.status;
+          this.preflightCache.set(sessionId, data);
+        } catch (err) {
+          status = 'READY';
+        } finally {
+          btn.disabled = false;
         }
-      } catch (err) {
-        btn.disabled = false;
-        btn.innerHTML = '☁️ Download & Resume';
+      }
+
+      if (status === 'MISSING') {
         await dialogService.confirm({
-          title: 'Sync Incomplete',
+          title: 'Session History Not Available',
           message: 'This session cannot be opened yet because its conversation history has not synced to this device from OneDrive. Please check your OneDrive connection and try again.',
-          confirmText: 'Retry Download',
+          confirmText: 'Dismiss',
           cancelText: 'Close',
-          icon: 'cloud'
+          icon: 'alert-triangle'
         });
         return;
       }
+
+      if (status === 'DEHYDRATED') {
+        btn.disabled = true;
+        btn.innerHTML = 'Downloading...';
+        this.onToast('Downloading conversation history from OneDrive...', 'info');
+
+        try {
+          const res = await fetch('/api/sessions/preflight', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Session-Token': this.token
+            },
+            body: JSON.stringify({ sessionId, agent, hydrate: true })
+          });
+          const data = await res.json();
+          if (data.status === 'READY') {
+            this.preflightCache.set(sessionId, data);
+          } else {
+            throw new Error(data.message || 'Download timed out');
+          }
+        } catch (err) {
+          btn.disabled = false;
+          btn.innerHTML = '☁️ Download & Resume';
+          await dialogService.confirm({
+            title: 'Sync Incomplete',
+            message: 'This session cannot be opened yet because its conversation history has not synced to this device from OneDrive. Please check your OneDrive connection and try again.',
+            confirmText: 'Retry Download',
+            cancelText: 'Close',
+            icon: 'cloud'
+          });
+          return;
+        }
+      }
     }
 
-    // Status is READY
-    await this._resume(claudeId, geminiId);
+    await this._resume({ agent, sessionId, terminalId: targetTerminal.id, force });
   }
 
-  async _resume(claudeSessionId, geminiSessionId) {
+  async _resume({ agent, sessionId, terminalId, force = false }) {
     try {
       const res = await fetch('/api/sessions/resume', {
         method: 'POST',
@@ -282,19 +324,21 @@ export class SessionsViewController {
           'Content-Type': 'application/json',
           'X-Session-Token': this.token
         },
-        body: JSON.stringify({ claudeSessionId: claudeSessionId || undefined, geminiSessionId: geminiSessionId || undefined })
+        body: JSON.stringify({ agent, sessionId, terminalId, force })
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Resume failed');
+      if (!res.ok) {
+        if (data.code === 'ERR_NO_TERMINAL') {
+          this.onToast(data.error || `Open a ${agent} terminal first`, 'warning');
+          return;
+        }
+        throw new Error(data.error || 'Resume failed');
+      }
 
-      const label = claudeSessionId && geminiSessionId
-        ? 'Resumed Claude + Gemini session'
-        : claudeSessionId
-          ? 'Resumed Claude session'
-          : 'Resumed Gemini session';
-      this.onToast(label, 'info');
+      const agentName = agent ? (agent.charAt(0).toUpperCase() + agent.slice(1)) : 'CLI';
+      this.onToast(`Resumed ${agentName} session in ${data.terminalId || terminalId}`, 'info');
       this.close();
-      this.onResumed(claudeSessionId ? 'claude' : 'gemini');
+      this.onResumed(data.terminalId || terminalId);
     } catch (err) {
       this.onToast(`Resume failed: ${err.message}`, 'error');
     }

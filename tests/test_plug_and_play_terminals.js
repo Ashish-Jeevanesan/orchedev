@@ -202,12 +202,14 @@ async function run() {
     console.log('\n[Part 2] Per-instance launch configuration');
     // ──────────────────────────────────────────────────────────────────────
     const geminiSettingsPath = path.join(tmpRoot, 'home', '.gemini', 'settings.json');
-    const tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath, geminiSettingsPath });
+    const tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath, geminiSettingsPath, homeDir: path.join(tmpRoot, 'home') });
     tm.setWorkbenchConnection({ port: 65000, sessionToken: 'a'.repeat(48) });
 
     const g1 = tm.getTerminalConfig('gemini', tempWorkspace);
     assert(g1.env.GEMINI_CLI_TRUST_WORKSPACE === 'true', 'Primary Gemini gets session-scoped trust env var (MCP OFFLINE fix)');
     assert(g1.args.includes('--skip-trust') && g1.args.includes('workbench'), 'Primary Gemini keeps --skip-trust and workbench server');
+    const extPath = tm._geminiExtensionPath();
+    assert(fs.existsSync(extPath), 'Primary Gemini creates extension at ~/.gemini/extensions/orchedev-workbench/gemini-extension.json');
 
     const sessCfg = tm.getTerminalConfig('gemini', tempWorkspace, { sessionId: '11111111-2222-3333-4444-555555555555' });
     assert(sessCfg.args.includes('--session-id'), 'Gemini launch carries --session-id for session history');
@@ -230,13 +232,13 @@ async function run() {
 
     const gem2 = tm.createInstance({ profileId: 'gemini', label: 'Gemini helper' });
     const g2 = tm.getTerminalConfig(gem2.id, tempWorkspace);
-    const settings = JSON.parse(fs.readFileSync(geminiSettingsPath, 'utf8'));
     assert(gem2.id === 'gemini-2' && gem2.label === 'Gemini helper', 'gemini-2 created with custom label');
-    assert(settings.mcpServers.workbench && settings.mcpServers['workbench-gemini-2'], 'gemini and gemini-2 entries coexist in user-level settings');
+    const extContent = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    assert(extContent.mcpServers.workbench && extContent.mcpServers['workbench-gemini-2'], 'gemini and gemini-2 entries coexist in extension');
     assert(g2.args.includes('workbench-gemini-2') && !g2.args.includes('workbench'), 'gemini-2 only allows its own MCP server');
     assert(!fs.existsSync(path.join(tempWorkspace, '.gemini', 'settings.json')), 'Project folder not polluted with .gemini/settings.json');
 
-    // A stale project-level entry would shadow the user-level one; it must be neutralised
+    // A stale project-level entry would shadow the extension one; it must be neutralised
     fs.mkdirSync(path.join(tempWorkspace, '.gemini'), { recursive: true });
     fs.writeFileSync(path.join(tempWorkspace, '.gemini', 'settings.json'), JSON.stringify({ theme: 'x', mcpServers: { 'workbench-gemini-2': { command: 'stale' } } }));
     tm.getTerminalConfig(gem2.id, tempWorkspace);
@@ -244,17 +246,8 @@ async function run() {
     assert(projectAfter.theme === 'x' && !projectAfter.mcpServers, 'Stale project-level override removed, other project settings kept');
 
     tm._cleanupTerminalConfig('gemini-2', null, tempWorkspace);
-    const afterCleanup = JSON.parse(fs.readFileSync(geminiSettingsPath, 'utf8'));
-    assert(afterCleanup.mcpServers.workbench && !afterCleanup.mcpServers['workbench-gemini-2'], 'Closing gemini-2 prunes only its own entry');
-
-    // Self-heal: Gemini rewrote the file without our entries while gemini-2 is "running"
-    tm.terminals.set('gemini-2', { status: 'RUNNING', cwd: tempWorkspace, pid: 1 });
-    fs.writeFileSync(geminiSettingsPath, JSON.stringify({ model: 'gemini-x' }));
-    assert(tm.ensureGeminiMcpSettingsAlive() === true, 'Self-heal re-injects a dropped Gemini MCP entry');
-    const healed = JSON.parse(fs.readFileSync(geminiSettingsPath, 'utf8'));
-    assert(healed.model === 'gemini-x' && healed.mcpServers['workbench-gemini-2'], 'Self-heal keeps Gemini\'s own settings');
-    assert(tm.ensureGeminiMcpSettingsAlive() === false, 'Self-heal is a no-op when the entry is intact');
-    tm.terminals.delete('gemini-2');
+    const afterCleanup = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    assert(afterCleanup.mcpServers.workbench && !afterCleanup.mcpServers['workbench-gemini-2'], 'Closing gemini-2 removes only its own entry from extension');
 
     if (resolveCommand('codex')) {
       const codex = tm.createInstance({ profileId: 'codex' });

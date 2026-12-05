@@ -6,7 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { UsageTracker } from '../server/usage_tracker.js';
+import { UsageTracker, parseGeminiFooterQuota } from '../server/usage_tracker.js';
 import { OsNotifier } from '../server/os_notifier.js';
 import {
   evaluate as evaluateGeminiApprovalPrompt,
@@ -97,6 +97,92 @@ async function runTests() {
     assert(tracker.providers.gemini.windows[0].used === 1, 'A2: Second scan retained accurate counts from cache');
 
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // Test A3: parseGeminiFooterQuota footer parsing (cases a, b, c, d, e)
+  {
+    // a) Real frame with ANSI color codes and cursor-forward spacing mixed in
+    const realFrame = [
+      '\x1b[2m workspace (/directory)\x1b[0m\x1b[16C\x1b[2msandbox\x1b[0m\x1b[14C\x1b[2m/model\x1b[0m\x1b[14C\x1b[2mquota\x1b[0m',
+      ' C:\\Users\\ajeevanesan\\ws           no sandbox           Auto             28% used   ? for shortcuts'
+    ].join('\n');
+    const qA = parseGeminiFooterQuota(realFrame);
+    assert(qA && qA.usedPct === 28, 'A3.a: parseGeminiFooterQuota returns 28 for real frame with ANSI');
+
+    // b) Frame where context "45% used" and quota "12% used" both appear
+    const dualFrame = [
+      ' context              /model              quota ',
+      ' 45% used             Auto             12% used'
+    ].join('\n');
+    const qB = parseGeminiFooterQuota(dualFrame);
+    assert(qB && qB.usedPct === 12, 'A3.b: Picks quota column (12% used) instead of context column (45% used)');
+
+    // c) "limit reached" under quota returns 100
+    const limitFrame = [
+      ' sandbox              /model              quota ',
+      ' no sandbox           Auto        limit reached'
+    ].join('\n');
+    const qC = parseGeminiFooterQuota(limitFrame);
+    assert(qC && qC.usedPct === 100, 'A3.c: "limit reached" under quota returns 100');
+
+    // d) No quota column, or prose like "your quota is fine", returns null
+    const prose1 = 'your quota is fine and 50% used today';
+    const prose2 = 'running command without any footer columns';
+    assert(parseGeminiFooterQuota(prose1) === null, 'A3.d: Prose mentioning quota returns null');
+    assert(parseGeminiFooterQuota(prose2) === null, 'A3.d: Text without quota column returns null');
+
+    // e) The newest footer wins when two frames are in the buffer
+    const f1 = ' model        quota \n Auto      20% used\n';
+    const f2 = ' model        quota \n Auto      55% used';
+    const qE = parseGeminiFooterQuota(f1 + '\nsome intermediate text\n' + f2);
+    assert(qE && qE.usedPct === 55, 'A3.e: Newest footer in buffer wins (55% over 20%)');
+  }
+
+  // Test A4: UsageTracker response deduplication, temp project skipping, and exact quota override (case f)
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ut_test_home_'));
+    const fakeTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ut_test_temp_'));
+    const projDir = path.join(home, '.gemini', 'tmp', 'real_proj');
+    const tempProjDir = path.join(home, '.gemini', 'tmp', 'temp_proj');
+    fs.mkdirSync(path.join(projDir, 'chats'), { recursive: true });
+    fs.mkdirSync(path.join(tempProjDir, 'chats'), { recursive: true });
+    fs.writeFileSync(path.join(projDir, '.project_root'), 'D:/real/project\n');
+    fs.writeFileSync(path.join(tempProjDir, '.project_root'), fakeTemp + '\n');
+
+    const now = Date.now();
+    const timeStr = new Date(now).toISOString();
+
+    // 5 lines for 2 unique response IDs
+    const lines = [
+      JSON.stringify({ type: 'gemini', id: 'resp-1', timestamp: timeStr, tokens: { total: 10 } }),
+      JSON.stringify({ type: 'gemini', id: 'resp-1', timestamp: timeStr, tokens: { total: 20 } }),
+      JSON.stringify({ type: 'gemini', id: 'resp-1', timestamp: timeStr, tokens: { total: 25 } }),
+      JSON.stringify({ type: 'gemini', id: 'resp-2', timestamp: timeStr, tokens: { total: 30 } }),
+      JSON.stringify({ type: 'gemini', id: 'resp-2', timestamp: timeStr, tokens: { total: 40 } })
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(projDir, 'chats', 'session-1.jsonl'), lines);
+    fs.writeFileSync(path.join(tempProjDir, 'chats', 'session-temp.jsonl'), lines);
+
+    const tracker = new UsageTracker({ homeDir: home, tempDirs: [fakeTemp], now: () => now });
+    tracker.scan();
+
+    assert(tracker.providers.gemini.windows[0].used === 2, 'A4.f: 5 lines with 2 unique IDs counted as 2 requests');
+    assert(tracker.providers.gemini.tokensToday === 65, 'A4.f: Tokens counted from final records (25 + 40 = 65)');
+
+    // Record exact quota reading: 23%
+    tracker.recordGeminiQuota('gemini', { usedPct: 23 });
+    let snap = tracker.snapshot();
+    assert(snap.providers.gemini.windows[0].pct === 23, 'A4.f: Snapshot shows gemini pct 23 after recordGeminiQuota');
+    assert(snap.providers.gemini.estimate === false, 'A4.f: Snapshot shows estimate: false after recordGeminiQuota');
+
+    // A later scan() must keep 23
+    tracker.scan();
+    snap = tracker.snapshot();
+    assert(snap.providers.gemini.windows[0].pct === 23, 'A4.f: Later scan() preserves exact 23% quota');
+    assert(snap.providers.gemini.estimate === false, 'A4.f: Later scan() preserves estimate: false');
+
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(fakeTemp, { recursive: true, force: true });
   }
 
   console.log('\n--- Testing Bug B: OS Notifications ---');

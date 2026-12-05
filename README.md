@@ -16,11 +16,29 @@ AI coding agents are powerful, but coordinating several of them safely is hard. 
 - **Any terminal:** Claude Code, Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or your own command, as many as you need.
 - **Durable work queue:** tasks one agent sends to another are stored on disk and survive restarts.
 - **Saved workspaces:** save a project folder with its open terminals, then reopen it later to get the same terminals and its task history back.
-- **Human control:** approve delegations, pause auto-run per terminal, answer native CLI permission prompts yourself. Approvals also show up as Windows or macOS notifications.
+- **Human control:** approve delegations, pause auto-run per terminal, hand a queued task to an idle terminal with **Pick up next**, answer native CLI permission prompts yourself. Approvals also show up as Windows or macOS notifications.
 - **Stays within limits:** OrcheDev keeps itself and its terminals under a memory limit (70% of RAM by default) and pauses new work instead of slowing your computer down.
 - **Light or dark:** follow the system, or pick Light or Dark from the header.
 - **Independent review:** the delegating agent gets a report and can inspect the worker's changes.
 - **Local-first:** the server binds to loopback only, uses a per-session token, and keeps all data on your machine.
+
+## What's new in 0.6
+
+- **Stays awake while agents work.** Your computer won't idle-sleep while an agent is working or has queued work. The screen can still turn off or lock. Turn it off in Settings.
+- **Pick up next.** One click hands an idle terminal its next queued task, even with Auto-run off.
+- **Resume past sessions.** The Sessions list shows each CLI's own past sessions, Codex included, and resumes the one you pick in the terminal you choose.
+- **Scroll back in peace.** Terminals stay where you scrolled while an agent keeps writing. A **New output** button takes you back down.
+- **Gemini leaves your settings alone.** OrcheDev no longer edits `~/.gemini/settings.json`.
+
+## What's new in 0.5
+
+- **Approvals find you.** A Windows or macOS notification appears when a task needs your approval or Gemini is waiting on a permission prompt. If OrcheDev is in the background, its taskbar icon flashes or its Dock icon bounces.
+- **Light, dark or system.** Switch appearance from the header.
+- **Memory limit.** OrcheDev keeps itself and its agents under 70% of your RAM (you can change this). It pauses new work instead of slowing your computer down.
+- **Smoother hand-offs between agents.** A report always reaches the agent waiting for it, even while that agent is in the middle of its own task. Time limits pause while an agent only waits for work it handed off.
+- **Updates you can see.** The app checks every hour and whenever you come back to it, and Settings has **Check for updates**.
+
+See [CHANGELOG.md](CHANGELOG.md) for every change.
 
 ## Download
 
@@ -52,6 +70,8 @@ The builds are not code-signed yet, so the first launch shows a warning:
 
 ### Publishing an update
 
+The full checklist, written so an agent can follow it when you ask it to "add a release", is in [RELEASING.md](RELEASING.md). In short:
+
 1. Add a `## [x.y.z]` section to `CHANGELOG.md`. It becomes the release notes and the text in the update dialog.
 2. Run `npm run release -- x.y.z` (or `patch`, `minor` or `major`) on a clean `main`. This bumps the version in `package.json` and `src-tauri/Cargo.toml`, commits, tags `vx.y.z` and pushes.
 3. GitHub Actions (`.github/workflows/release.yml`) builds the Windows and macOS installers, signs the update bundles, and publishes the release. Installed apps pick it up at their next check.
@@ -78,6 +98,15 @@ You need Rust and, on Windows, the Visual Studio C++ Build Tools ([Tauri prerequ
 
 ![Delegation approval sheet](docs/screenshots/approval-sheet.png)
 
+## A typical session
+
+1. Open your project as a workspace with two terminals: **Apollo** running Claude Code and **Atlas** running Gemini CLI.
+2. In the task box, write "Users report the usage meters freeze. Find out why and fix it", and send it to Apollo. Approve it on the sheet that appears.
+3. Apollo reads the code, then calls `delegate_task` to Atlas: "Read-only analysis: find every place the usage meters are refreshed." Atlas's tab starts to pulse blue.
+4. Apollo has nothing else to do, so its time limit pauses while it waits. If Atlas hits a permission prompt it can't auto-approve, Atlas's tab turns amber and you get a notification.
+5. Atlas finishes. Its report, with the files it read and its findings, is typed into Apollo as soon as Apollo's turn is over.
+6. Apollo checks the findings against the code, then either fixes it or delegates the fix and reviews the diff. You watch every step in the two terminals and can type into either one at any time.
+
 ## Plug-and-play terminals
 
 Next to the primary Claude Code and Gemini CLI sessions, the **+ New** button opens any number of extra terminals. You can pick a second Claude Code or Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or any custom command saved as a profile (stored in `.workbench_profiles.json`).
@@ -95,7 +124,7 @@ Next to the primary Claude Code and Gemini CLI sessions, the **+ New** button op
 - **Usage:** the header shows plan usage per provider:
   - Claude: 5-hour and weekly %, with reset times
   - Codex: 5-hour and weekly %
-  - Gemini: estimated % of today's requests, against the daily limit set in **Settings**
+  - Gemini: estimated % of today's requests, against the daily limit set in **Settings**. Gemini CLI doesn't share its real quota, so treat this as a rough guide. The quota in Gemini's own status bar is the accurate one.
 
   A tab's tooltip also shows how full its context window is.
 
@@ -121,6 +150,24 @@ OrcheDev only types into a terminal when it is safe to:
 - it has produced no output for a few seconds, and you have not typed in it recently
 - no permission prompt is visible on its screen
 
+If a terminal sits idle with tasks waiting (for example with Auto-run off), click **Pick up next** in its header, or **Hand to <terminal> now** in the task inspector. This skips the quiet-time checks and Auto-run, but never types while the terminal is working on a task or showing a permission prompt.
+
+Messages to an agent that is mid-task are delivered as soon as its current turn ends, not when its task finishes:
+
+- reports from the agents it delegated to
+- answers to questions it asked
+- answers you gave in the inspector
+
+So an agent waiting on another agent never deadlocks.
+
+Every task has a time limit (15 minutes by default). The clock pauses while the agent:
+
+- waits for you: a permission prompt, or a question in the inspector
+- waits for its parent to answer a question
+- only waits for work it delegated
+
+Work the agent does in parallel still counts. A result that arrives after the limit is still passed on to whoever asked.
+
 Each terminal has an **Auto-run** switch to pause automatic pickup. A delegating agent that wants to block until the result arrives can call `delegate_task` with `wait=true`. The result is then collected in short polls, so long tasks no longer time out (BUG-001).
 
 ![Work queue in action](docs/screenshots/queue.png)
@@ -133,9 +180,19 @@ Each terminal has an **Auto-run** switch to pause automatic pickup. A delegating
 
 ## Appearance
 
-The interface follows your system's light or dark setting. The task and inspector panes can be resized and collapsed (Ctrl+B / Ctrl+I), and the layout is remembered.
+The button in the header cycles between **System**, **Light** and **Dark**. OrcheDev remembers your choice. The task and inspector panes can be resized and collapsed (Ctrl+B / Ctrl+I), and the layout is remembered.
 
 ![Dark mode](docs/screenshots/workspace-dark.png)
+
+## Settings
+
+Open **Settings** (the gear in the header) to choose:
+
+- **Tasks one terminal sends to another:** queue automatically, or ask you to approve each one. Tasks you create yourself always show the approval sheet.
+- **Memory limit:** 50% to 90% of RAM (70% by default). Above it, new terminals and queued tasks wait until memory frees up. Running agents are never stopped, and a banner offers to restart the terminal using the most memory.
+- **Gemini requests per day:** the daily allowance the Gemini usage estimate is measured against.
+- **Notifications** (browser only): system notifications for approvals. The desktop app always shows them.
+- **Updates** (desktop app): the installed version, and **Check for updates now**.
 
 ## Architecture
 
@@ -149,7 +206,7 @@ The interface follows your system's light or dark setting. The task and inspecto
 - `src-tauri/`: the desktop app shell (Rust, Tauri 2) and its updater.
 - `public/`: the web UI (xterm.js terminals, task composer, inspector, activity feed).
 
-MCP configuration never touches your project folder. Claude Code gets a per-terminal config file in the OS temp folder. Gemini CLI gets one entry per terminal in `~/.gemini/settings.json`, which is restored automatically if Gemini rewrites that file. On shutdown only OrcheDev's own entries are removed.
+MCP configuration never touches your project folder. Claude Code gets a per-terminal config file in the OS temp folder. Gemini CLI gets an isolated extension in `~/.gemini/extensions/orchedev-workbench`, leaving your `~/.gemini/settings.json` completely untouched.
 
 ## Testing
 
@@ -194,6 +251,26 @@ The source of [orchedev.com](https://orchedev.com) lives in [`website/`](website
 ## Documentation
 
 Project architecture, implementation reports, testing notes, and development documentation are maintained in the `research/` directory.
+
+## FAQ
+
+**Does OrcheDev send my code anywhere?**
+No. OrcheDev itself only listens on your own computer (`127.0.0.1`) and keeps its data in `~/OrcheDev`. Your agents talk to their own providers exactly as they do when you run them in a normal terminal.
+
+**Do I need API keys?**
+No. OrcheDev uses the CLIs you already have installed and signed in: Claude Code, Gemini CLI, Codex. Your existing plans and limits apply.
+
+**Can I use it with only one agent?**
+Yes. One Claude Code terminal still gets you named tasks, the queue, approvals, activity glow and usage meters. Add a second agent when you want to hand work off.
+
+**What happens if I close the app while agents are working?**
+The terminals stop. Queued tasks, the task history and undelivered reports are kept and pick up again at the next start.
+
+**Why does Windows or macOS warn me when I first open it?**
+The installers aren't code-signed yet. On Windows choose **More info → Run anyway**. On macOS run `xattr -cr /Applications/OrcheDev.app` once. Updates are signed with OrcheDev's own key, and the app refuses any update that doesn't match.
+
+**Is it free?**
+Yes, the app is free to download and the source is on GitHub. A license has not been chosen yet (see [License](#license)).
 
 ## Contributing
 

@@ -67,8 +67,53 @@ export class TerminalViewController {
       label: meta.label || id,
       profileId: meta.profileId || id,
       integration: meta.integration || null,
-      primary: !!meta.primary
+      primary: !!meta.primary,
+      follow: true,
+      pillEl: null
     };
+  }
+
+  _isAtBottom(sess) {
+    if (!sess || !sess.term || !sess.term.buffer || !sess.term.buffer.active) return true;
+    const buf = sess.term.buffer.active;
+    return buf.viewportY >= buf.baseY - 1;
+  }
+
+  _initPill(sess) {
+    const container = document.getElementById(sess.containerId);
+    if (!container || sess.pillEl) return;
+    container.style.position = 'relative';
+    const pill = document.createElement('button');
+    pill.className = 'term-new-output-pill';
+    pill.type = 'button';
+    pill.setAttribute('aria-label', 'New output arrived. Click to jump to bottom');
+    pill.innerHTML = '<span class="pill-arrow" aria-hidden="true">↓</span><span>New output</span>';
+    pill.style.display = 'none';
+    pill.addEventListener('click', () => {
+      this._scrollToBottomAndFollow(sess);
+    });
+    container.appendChild(pill);
+    sess.pillEl = pill;
+  }
+
+  _showNewOutputPill(sess) {
+    if (sess && sess.pillEl && sess.follow === false) {
+      sess.pillEl.style.display = 'inline-flex';
+    }
+  }
+
+  _hideNewOutputPill(sess) {
+    if (sess && sess.pillEl) {
+      sess.pillEl.style.display = 'none';
+    }
+  }
+
+  _scrollToBottomAndFollow(sess) {
+    if (!sess || !sess.term) return;
+    sess.follow = true;
+    this._hideNewOutputPill(sess);
+    sess.term.scrollToBottom();
+    sess.term.focus();
   }
 
   init() {
@@ -129,6 +174,35 @@ export class TerminalViewController {
 
     sess.term = term;
     sess.fitAddon = fitAddon;
+    this._initPill(sess);
+
+    term.onScroll(() => {
+      const atBottom = this._isAtBottom(sess);
+      sess.follow = atBottom;
+      if (atBottom) {
+        this._hideNewOutputPill(sess);
+      }
+    });
+
+    container.addEventListener('wheel', (e) => {
+      if (e.deltaY < 0) {
+        sess.follow = false;
+      } else if (this._isAtBottom(sess)) {
+        sess.follow = true;
+        this._hideNewOutputPill(sess);
+      }
+    }, { passive: true });
+
+    term.attachCustomKeyEventHandler((e) => {
+      // End / Shift+End jump to the latest output only while scrolled up; at the
+      // bottom the key goes to the CLI as usual (end-of-line in prompts and shells).
+      if (e.type === 'keydown' && e.key === 'End' && !e.ctrlKey && !e.altKey && !e.metaKey
+          && (sess.follow === false || !this._isAtBottom(sess))) {
+        this._scrollToBottomAndFollow(sess);
+        return false;
+      }
+      return true;
+    });
 
     term.onData((data) => {
       // Intercept Ctrl+L (\x0c) to perform clean client + server buffer reset
@@ -484,8 +558,15 @@ export class TerminalViewController {
       const container = document.getElementById(activeSess.containerId);
       if (container && container.clientWidth > 0 && container.clientHeight > 0) {
         try {
+          const wasAtBottom = this._isAtBottom(activeSess) && activeSess.follow !== false;
+          const prevViewportY = activeSess.term.buffer?.active?.viewportY;
           activeSess.fitAddon.fit();
           this.sizeEl.textContent = `${activeSess.term.cols}x${activeSess.term.rows}`;
+          if (wasAtBottom) {
+            activeSess.term.scrollToBottom();
+          } else if (typeof prevViewportY === 'number') {
+            activeSess.term.scrollToLine(prevViewportY);
+          }
         } catch (e) {}
       }
       activeSess.term.focus();
@@ -532,6 +613,15 @@ export class TerminalViewController {
           : `${waiting ? `${waiting} waiting` : 'empty'}${w.autoPickup === false ? ' · paused' : ''}`;
         this.queueInfoEl.title = w.active ? `Working on ${w.active}` : (w.blocker ? `Not picking up: ${w.blocker}` : 'Idle');
       }
+    }
+
+    const pickupBtn = document.getElementById('btn-term-pickup');
+    if (pickupBtn) {
+      const waiting = w ? (w.waiting || []).length : 0;
+      const active = w ? w.active : null;
+      const canPickup = waiting > 0 && !active && w?.canWork !== false;
+      pickupBtn.style.display = canPickup ? 'inline-flex' : 'none';
+      pickupBtn.disabled = !canPickup;
     }
   }
 
@@ -601,13 +691,27 @@ export class TerminalViewController {
       }));
     };
 
+    const writeOutput = (data) => {
+      const wasAtBottom = this._isAtBottom(sess) && sess.follow !== false;
+      sess.term.write(data, () => {
+        if (wasAtBottom) {
+          sess.term.scrollToBottom();
+          sess.follow = true;
+          this._hideNewOutputPill(sess);
+        } else {
+          // Scrolled up: leave the viewport to xterm. It already keeps it still, and
+          // when the scrollback is full it shifts the viewport so the same lines stay
+          // on screen; restoring the old line index here would make the text drift.
+          this._showNewOutputPill(sess);
+        }
+      });
+    };
+
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === 'output' && msg.data) {
-          sess.term.write(msg.data, () => {
-            sess.term.scrollToBottom();
-          });
+          writeOutput(msg.data);
         } else if (msg.type === 'exit') {
           sess.term.writeln(`\r\n\x1b[33m[Process exited with code ${msg.exitCode}]\x1b[0m\r\n`);
           sess.isRunning = false;
@@ -619,9 +723,7 @@ export class TerminalViewController {
           sess.isRunning = false;
         }
       } catch (e) {
-        sess.term.write(event.data, () => {
-          sess.term.scrollToBottom();
-        });
+        writeOutput(event.data);
       }
     };
 
@@ -815,8 +917,7 @@ export class TerminalViewController {
       if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
         sess.ws.send(JSON.stringify({ type: 'input', data: '\x0c' }));
       }
-      sess.term.scrollToBottom();
-      sess.term.focus();
+      this._scrollToBottomAndFollow(sess);
     }
   }
 
@@ -839,6 +940,30 @@ export class TerminalViewController {
     const clearBtn = document.getElementById('btn-term-clear');
     if (clearBtn) {
       clearBtn.addEventListener('click', () => this.clearActiveBuffer());
+    }
+
+    const pickupBtn = document.getElementById('btn-term-pickup');
+    if (pickupBtn) {
+      pickupBtn.addEventListener('click', async () => {
+        pickupBtn.disabled = true;
+        try {
+          const res = await fetch(`/api/terminals/${encodeURIComponent(this.activeTab)}/pickup`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+            body: JSON.stringify({})
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            this._toast(data.reason || data.error || `Could not pick up task (HTTP ${res.status})`, 'warning');
+          } else {
+            this._toast(`Task ${data.correlationId} handed to ${this._activeLabel()}`, 'success');
+          }
+        } catch (err) {
+          this._toast(`Could not pick up task: ${err.message}`, 'error');
+        } finally {
+          this._renderQueueMeta();
+        }
+      });
     }
 
     document.getElementById('btn-term-start').addEventListener('click', () => {
@@ -885,9 +1010,16 @@ export class TerminalViewController {
         if (sess && sess.fitAddon && container && container.clientWidth > 0 && container.clientHeight > 0) {
           requestAnimationFrame(() => {
             try {
+              const wasAtBottom = this._isAtBottom(sess) && sess.follow !== false;
+              const prevViewportY = sess.term.buffer?.active?.viewportY;
               sess.fitAddon.fit();
               if (this.sizeEl) {
                 this.sizeEl.textContent = `${sess.term.cols}x${sess.term.rows}`;
+              }
+              if (wasAtBottom) {
+                sess.term.scrollToBottom();
+              } else if (typeof prevViewportY === 'number') {
+                sess.term.scrollToLine(prevViewportY);
               }
             } catch (e) {}
           });
@@ -922,8 +1054,7 @@ export class TerminalViewController {
           if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
             sess.ws.send(JSON.stringify({ type: 'input', data: '\x0c' }));
           }
-          sess.term.scrollToBottom();
-          sess.term.focus();
+          this._scrollToBottomAndFollow(sess);
         }
       }
 

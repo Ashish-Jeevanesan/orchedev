@@ -235,6 +235,33 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .f-icon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; background: linear-gradient(145deg, color-mix(in srgb, var(--violet) 18%, transparent), color-mix(in srgb, var(--accent) 18%, transparent)); }
 .f-icon svg { width: 24px; height: 24px; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
+/* Teamwork flow */
+.flow { list-style: none; padding: 0; margin: 0 auto; max-width: 1120px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; position: relative; }
+.flow-node { position: relative; padding: 22px 22px 20px; border-radius: var(--radius-lg); background: var(--bg-elevated); box-shadow: var(--shadow-md); display: flex; flex-direction: column; align-items: flex-start; }
+.flow-node:not(:last-child)::after { content: ""; position: absolute; top: 50%; right: -15px; width: 12px; height: 12px; border-top: 2px solid var(--text-3); border-right: 2px solid var(--text-3); transform: translateY(-50%) rotate(45deg); opacity: 0.6; }
+.flow-node.is-working { box-shadow: var(--shadow-md), 0 0 0 1px rgba(10, 132, 255, 0.75), 0 0 22px rgba(10, 132, 255, 0.28); }
+.flow-who { font-weight: 600; font-size: 1rem; letter-spacing: -0.01em; }
+.flow-who span { display: block; font-weight: 400; font-size: 0.8125rem; color: var(--text-3); }
+.flow-node p { margin: 10px 0 14px; color: var(--text-2); font-size: 0.95rem; line-height: 1.45; flex: 1; }
+.badge-muted { color: var(--text-3); background: color-mix(in srgb, var(--text) 7%, transparent); }
+.badge-green { color: #1a8f2e; background: color-mix(in srgb, var(--green) 16%, transparent); }
+.promises { max-width: 1120px; margin: 40px auto 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.promise { padding: 4px 6px; }
+.promise h3 { font-size: 1.1rem; letter-spacing: -0.015em; margin: 0 0 6px; }
+.promise p { margin: 0; color: var(--text-3); font-size: 0.95rem; line-height: 1.5; }
+
+@media (prefers-color-scheme: dark) { .badge-green { color: #5ee07a; } }
+
+/* FAQ */
+.faq { max-width: 820px; margin: 0 auto; border-radius: var(--radius-lg); background: var(--bg-elevated); box-shadow: 0 0 0 1px var(--separator); overflow: hidden; }
+.faq details { border-top: 1px solid var(--separator); }
+.faq details:first-child { border-top: 0; }
+.faq summary { cursor: pointer; list-style: none; padding: 20px 56px 20px 24px; font-weight: 600; font-size: 1.05rem; letter-spacing: -0.01em; position: relative; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: ""; position: absolute; right: 26px; top: 50%; width: 9px; height: 9px; border-right: 2px solid var(--text-3); border-bottom: 2px solid var(--text-3); transform: translateY(-70%) rotate(45deg); transition: transform 200ms var(--ease-out); }
+.faq details[open] summary::after { transform: translateY(-30%) rotate(-135deg); }
+.faq details p { margin: 0; padding: 0 24px 22px; color: var(--text-2); line-height: 1.55; }
+
 /* Steps */
 .steps { list-style: none; padding: 0; margin: 0 auto; max-width: 1120px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; counter-reset: none; }
 .step { padding: 26px 24px; border-radius: var(--radius-lg); background: var(--bg-elevated); box-shadow: 0 0 0 1px var(--separator); }
@@ -274,7 +301,8 @@ code { font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, m
 
 /* ───────────── Responsive ───────────── */
 @media (max-width: 1000px) {
-  .grid, .steps { grid-template-columns: repeat(2, 1fr); }
+  .grid, .steps, .flow { grid-template-columns: repeat(2, 1fr); }
+  .flow-node:nth-child(2)::after { display: none; }
   .mention-demo { grid-template-columns: 1fr; }
   .arrow { transform: rotate(90deg); justify-self: center; }
 }
@@ -284,13 +312,15 @@ code { font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, m
   .hero { padding-top: 48px; }
   .section { padding: 80px 18px; }
   .glance-legend, .downloads, .source { grid-template-columns: 1fr; }
-  .grid, .steps { grid-template-columns: 1fr; }
+  .grid, .steps, .flow, .promises { grid-template-columns: 1fr; }
+  .flow-node::after { display: none; }
   .footer-inner { grid-template-columns: 1fr; }
   .demo-tab { height: 34px; padding: 0 12px; font-size: 0.875rem; }
 }
 
 /* ───────────── Accessibility preferences ───────────── */
 @media (prefers-reduced-motion: reduce) {
+  .faq summary::after { transition: none; }
   html { scroll-behavior: auto; }
   .js .reveal { opacity: 1; transform: none; transition: none; }
   .demo-tab.is-working::after { animation: none; opacity: 0.7; }

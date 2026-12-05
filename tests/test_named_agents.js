@@ -91,8 +91,11 @@ async function run() {
   assert(tm.resolveAgent('vega') === g2 && tm.resolveAgent('orion') === null, 'Rename changes the name, not the id');
   tm.setWorkbenchConnection({ port: 65002, sessionToken: 'c'.repeat(48) });
   const cfg = tm.getTerminalConfig('gemini-2', tmp);
-  const entry = JSON.parse(fs.readFileSync(geminiSettingsPath, 'utf8')).mcpServers['workbench-gemini-2'];
-  assert(entry.args.includes('--name') && entry.args.includes('Vega') && cfg.args.includes('workbench-gemini-2'), 'The MCP bridge is told the terminal\'s name');
+  const extFile = tm._geminiExtensionPath();
+  const entry = fs.existsSync(extFile)
+    ? JSON.parse(fs.readFileSync(extFile, 'utf8')).mcpServers?.['workbench-gemini-2']
+    : (fs.existsSync(geminiSettingsPath) ? JSON.parse(fs.readFileSync(geminiSettingsPath, 'utf8')).mcpServers?.['workbench-gemini-2'] : null);
+  assert(entry && entry.args.includes('--name') && entry.args.includes('Vega') && cfg.args.includes('workbench-gemini-2'), 'The MCP bridge is told the terminal\'s name');
   await tm.shutdownAll();
 
   tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath, store, geminiSettingsPath });

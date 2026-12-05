@@ -231,6 +231,9 @@ class WorkbenchApp {
           this._applyQueueStatus(msg.payload);
         } else if (msg.type === 'settings_changed') {
           this.settings = msg.payload;
+          if (msg.payload?.keepAwake) this._updateKeepAwakeIndicator(msg.payload.keepAwake);
+        } else if (msg.type === 'keep_awake_changed') {
+          this._updateKeepAwakeIndicator(msg.payload);
         } else if (msg.type === 'resource_status') {
           this._applyResourceStatus(msg.payload);
         } else if (msg.type === 'update_status') {
@@ -306,7 +309,10 @@ class WorkbenchApp {
     try {
       const res = await fetch('/api/queue', { headers: { 'X-Session-Token': this.token } });
       const data = await res.json();
-      if (data.settings) this.settings = data.settings;
+      if (data.settings) {
+        this.settings = data.settings;
+        if (data.settings.keepAwake) this._updateKeepAwakeIndicator(data.settings.keepAwake);
+      }
       this._applyQueueStatus(data);
     } catch (e) {}
   }
@@ -334,6 +340,17 @@ class WorkbenchApp {
           help: s.agentApprovalLocked
             ? 'This setting is fixed by how the workbench was started.'
             : 'Tasks you create in the New Task box always show the approval sheet.'
+        },
+        {
+          name: 'keepAwake',
+          label: 'Keep the computer awake while agents are working',
+          type: 'select',
+          value: s.keepAwake?.enabled !== false && s.keepAwake !== false ? 'on' : 'off',
+          options: [
+            { value: 'on', label: 'On (recommended)' },
+            { value: 'off', label: 'Off' }
+          ],
+          help: 'Prevents idle sleep only. The screen can still turn off or lock; closing the lid or choosing Sleep still works. Uses more battery on laptops.'
         },
         {
           name: 'geminiDailyLimit',
@@ -403,6 +420,7 @@ class WorkbenchApp {
         headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
         body: JSON.stringify({
           agentApproval: values.agentApproval,
+          ...(values.keepAwake !== undefined ? { keepAwake: values.keepAwake === 'on' } : {}),
           ...(String(values.geminiDailyLimit || '').trim() ? { geminiDailyLimit: Number(String(values.geminiDailyLimit).trim()) } : {}),
           ...(String(values.maxRamPct || '').trim() ? { maxRamPct: Number(String(values.maxRamPct).trim()) } : {})
         })
@@ -410,6 +428,7 @@ class WorkbenchApp {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to save settings');
       this.settings = data;
+      if (data.keepAwake) this._updateKeepAwakeIndicator(data.keepAwake);
       this.activityView.toast('Settings saved', 'success');
     } catch (err) {
       this.activityView.toast(`Settings not saved: ${err.message}`, 'error');
@@ -615,6 +634,7 @@ class WorkbenchApp {
 
     // 5. Settings
     document.getElementById('btn-settings')?.addEventListener('click', () => this.openSettings());
+    document.getElementById('btn-keep-awake')?.addEventListener('click', () => this.openSettings());
 
     // Theme toggle button
     const themeBtn = document.getElementById('btn-theme-toggle');
@@ -746,6 +766,21 @@ class WorkbenchApp {
     btn.innerHTML = getIcon(iconName, 16);
     btn.title = label;
     btn.setAttribute('aria-label', label);
+  }
+
+  _updateKeepAwakeIndicator(status) {
+    const btn = document.getElementById('btn-keep-awake');
+    if (!btn) return;
+    const isHeld = !!(status && status.held);
+    if (isHeld) {
+      btn.style.display = 'inline-flex';
+      const reason = status.reason || 'Agents working';
+      btn.title = `Keeping your computer awake (${reason})`;
+      const label = document.getElementById('label-keep-awake');
+      if (label) label.textContent = 'Awake';
+    } else {
+      btn.style.display = 'none';
+    }
   }
 
   _applyUpdateStatus(payload) {

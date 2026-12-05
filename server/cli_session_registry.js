@@ -1,5 +1,6 @@
-// Lists past Claude/Gemini CLI conversation sessions for this project, so the UI can
-// offer to resume one via the CLI's own native --resume flag.
+// server/cli_session_registry.js
+// Lists past Claude/Gemini/Codex CLI conversation sessions for this project, so the UI can
+// offer to resume one via the CLI's own native --resume flag or resume subcommand.
 //
 // This queries each CLI's own persisted session store directly rather than keeping our
 // own eager record of "every terminal we ever spawned" -- a terminal that was started
@@ -13,6 +14,7 @@ import path from 'path';
 import os from 'os';
 import { execFile } from 'child_process';
 import { logger } from './logger.js';
+import { canonicalizePath } from './intercom_service.js';
 
 // Claude Code derives its per-project transcript folder name by replacing non-alphanumeric
 // characters or [:\\/ _] with '-'. On Windows, 'D:\Ashish_P\AI-Tools\custom-OCT' maps to
@@ -59,16 +61,13 @@ export function resolveClaudeProjectDir(cwd, baseProjectsDir = path.join(os.home
   return path.join(baseProjectsDir, candidates[0]);
 }
 
-// Best-effort extraction of a human-readable title from a Claude transcript: the first
-// genuine user-typed message, skipping injected context blocks (which this codebase's
-// own transcripts show consistently start with a `<tag>`, e.g. <session_context>,
-// <system-reminder>). Falls back to null if nothing recognizable is found -- callers
-// should fall back to a timestamp-based title rather than guessing further, since the
-// transcript schema is Claude Code's internal format and may change across versions.
-function extractClaudeTitle(filePath) {
+// Best-effort extraction of a human-readable title and user message count from a Claude transcript.
+function extractClaudeSessionMeta(filePath) {
+  let title = null;
+  let messageCount = 0;
   try {
     const content = fs.readFileSync(filePath, 'utf8');
-    const lines = content.split('\n').filter(Boolean).slice(0, 40);
+    const lines = content.split('\n').filter(Boolean);
     for (const line of lines) {
       let obj;
       try {
@@ -77,35 +76,50 @@ function extractClaudeTitle(filePath) {
         continue;
       }
       if (obj?.type !== 'user') continue;
-      const msg = obj.message || obj;
-      let text = null;
-      if (typeof msg?.content === 'string') {
-        text = msg.content;
-      } else if (Array.isArray(msg?.content)) {
-        const textPart = msg.content.find((p) => p?.type === 'text' && typeof p.text === 'string');
-        if (textPart) text = textPart.text;
-      }
-      if (text && !text.trim().startsWith('<')) {
-        return text.trim().slice(0, 120);
+      messageCount++;
+      if (!title) {
+        const msg = obj.message || obj;
+        let text = null;
+        if (typeof msg?.content === 'string') {
+          text = msg.content;
+        } else if (Array.isArray(msg?.content)) {
+          const textPart = msg.content.find((p) => p?.type === 'text' && typeof p.text === 'string');
+          if (textPart) text = textPart.text;
+        }
+        if (text && !text.trim().startsWith('<')) {
+          title = text.trim().slice(0, 120);
+        }
       }
     }
   } catch (e) {
-    // Unreadable/corrupt transcript -- not fatal, just no title.
+    // Unreadable/corrupt transcript -- not fatal
   }
-  return null;
+  return { title, messageCount };
 }
 
 export class CliSessionRegistry {
-  constructor({ cwd }) {
+  constructor({ cwd, homeDir = os.homedir() } = {}) {
     this.cwd = cwd;
+    this.home = homeDir || os.homedir();
+    this._codexCache = new Map();
   }
 
   async list(agent = null) {
     const results = [];
     if (!agent || agent === 'claude') results.push(...this._listClaude());
     if (!agent || agent === 'gemini') results.push(...(await this._listGemini()));
-    results.sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime());
-    return results;
+    if (!agent || agent === 'codex') results.push(...this._listCodex());
+
+    // Filter out OrcheDev test-run sessions
+    const filtered = results.filter((s) => {
+      if (!s.title) return true;
+      if (/^Echo:\s*CONSEC_/i.test(s.title)) return false;
+      if (/^\[OrcheDev test\]/i.test(s.title)) return false;
+      return true;
+    });
+
+    filtered.sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime());
+    return filtered;
   }
 
   _listClaude() {
@@ -124,23 +138,26 @@ export class CliSessionRegistry {
             continue;
           }
           const id = f.replace(/\.jsonl$/, '');
-          const title = extractClaudeTitle(fullPath) || `Claude session — ${stat.mtime.toLocaleString()}`;
+          const meta = extractClaudeSessionMeta(fullPath);
+          const title = meta.title || `Claude session — ${stat.mtime.toLocaleString()}`;
           const existing = sessionsMap.get(id);
           if (!existing || new Date(stat.mtime).getTime() > new Date(existing.lastActiveAt).getTime()) {
             sessionsMap.set(id, {
               id,
               agent: 'claude',
               title,
-              lastActiveAt: stat.mtime.toISOString()
+              lastActiveAt: stat.mtime.toISOString(),
+              messageCount: meta.messageCount || 0
             });
           }
         }
       };
 
       // 1. Scan local home directory
-      const localDirPath = resolveClaudeProjectDir(this.cwd);
+      const baseDir = path.join(this.home, '.claude', 'projects');
+      const localDirPath = resolveClaudeProjectDir(this.cwd, baseDir);
       scanDir(localDirPath);
-      const legacyPath = path.join(os.homedir(), '.claude', 'projects', this.cwd.replace(/[:\\/ ]/g, '-'));
+      const legacyPath = path.join(baseDir, this.cwd.replace(/[:\\/ ]/g, '-'));
       if (legacyPath !== localDirPath) scanDir(legacyPath);
 
       // 2. Scan mirrored sessions directory
@@ -161,6 +178,7 @@ export class CliSessionRegistry {
       const parseGeminiChat = (fullPath, fileStat) => {
         let sessionId = null;
         let title = null;
+        let messageCount = 0;
 
         try {
           const content = fs.readFileSync(fullPath, 'utf8');
@@ -180,14 +198,16 @@ export class CliSessionRegistry {
             }
             if (obj?.$set?.summary) {
               title = obj.$set.summary;
-              break;
             }
-            if (!title && obj?.type === 'user' && Array.isArray(obj.content)) {
-              for (const part of obj.content) {
-                const txt = part?.text;
-                if (txt && typeof txt === 'string' && !txt.trim().startsWith('<')) {
-                  title = txt.trim().slice(0, 120);
-                  break;
+            if (obj?.type === 'user') {
+              messageCount++;
+              if (!title && Array.isArray(obj.content)) {
+                for (const part of obj.content) {
+                  const txt = part?.text;
+                  if (txt && typeof txt === 'string' && !txt.trim().startsWith('<')) {
+                    title = txt.trim().slice(0, 120);
+                    break;
+                  }
                 }
               }
             }
@@ -201,16 +221,17 @@ export class CliSessionRegistry {
               id: sessionId,
               agent: 'gemini',
               title: title || `Gemini session — ${fileStat.mtime.toLocaleString()}`,
-              lastActiveAt: fileStat.mtime.toISOString()
+              lastActiveAt: fileStat.mtime.toISOString(),
+              messageCount
             });
           }
         }
       };
 
       // 1. Scan local ~/.gemini/tmp directories matching this project's CWD
-      const geminiTmp = path.join(os.homedir(), '.gemini', 'tmp');
+      const geminiTmp = path.join(this.home, '.gemini', 'tmp');
       if (fs.existsSync(geminiTmp)) {
-        const normCwd = path.resolve(this.cwd).toLowerCase();
+        const normCwd = canonicalizePath(this.cwd);
         const dirs = fs.readdirSync(geminiTmp);
         for (const dir of dirs) {
           const fullDir = path.join(geminiTmp, dir);
@@ -223,10 +244,10 @@ export class CliSessionRegistry {
 
           let rootPath = '';
           try {
-            rootPath = path.resolve(fs.readFileSync(rootFile, 'utf8').trim()).toLowerCase();
+            rootPath = fs.readFileSync(rootFile, 'utf8').trim();
           } catch (e) { continue; }
 
-          if (rootPath !== normCwd) continue;
+          if (canonicalizePath(rootPath) !== normCwd) continue;
 
           const chatsDir = path.join(fullDir, 'chats');
           if (!fs.existsSync(chatsDir)) continue;
@@ -286,15 +307,110 @@ export class CliSessionRegistry {
             agent: 'gemini',
             title: m[2].trim(),
             lastActiveLabel: m[3].trim(),
-            // Gemini lists most-recent first (index 1) but only gives a relative time
-            // label, not a real timestamp. Synthesize a strictly-descending timestamp
-            // from list order purely so this interleaves correctly with Claude's real
-            // file mtimes once both lists are merged and sorted.
-            lastActiveAt: new Date(Date.now() - (index - 1) * 1000).toISOString()
+            lastActiveAt: new Date(Date.now() - (index - 1) * 1000).toISOString(),
+            messageCount: 0
           });
         }
         resolve(sessions);
       });
     });
+  }
+
+  _listCodexFromDisk() {
+    try {
+      const codexDir = path.join(this.home, '.codex', 'sessions');
+      if (!fs.existsSync(codexDir)) return [];
+
+      const sessionsMap = new Map();
+      const normCwd = canonicalizePath(this.cwd);
+
+      const files = [];
+      const walk = (d, depth) => {
+        if (files.length >= 200) return;
+        let entries = [];
+        try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { return; }
+        entries.sort((a, b) => b.name.localeCompare(a.name));
+        for (const e of entries) {
+          if (files.length >= 200) break;
+          const full = path.join(d, e.name);
+          if (e.isDirectory()) {
+            if (depth < 4) walk(full, depth + 1);
+          } else if (e.name.startsWith('rollout-') && e.name.endsWith('.jsonl')) {
+            try {
+              const stat = fs.statSync(full);
+              files.push({ path: full, mtime: stat.mtime, mtimeMs: stat.mtimeMs });
+            } catch (err) {}
+          }
+        }
+      };
+      walk(codexDir, 0);
+
+      for (const f of files) {
+        const cached = this._codexCache.get(f.path);
+        if (cached && cached.mtimeMs === f.mtimeMs) {
+          if (cached.session) sessionsMap.set(cached.session.id, cached.session);
+          continue;
+        }
+
+        try {
+          const content = fs.readFileSync(f.path, 'utf8');
+          const lines = content.split('\n').filter(Boolean);
+          if (lines.length === 0) continue;
+
+          let meta = null;
+          try { meta = JSON.parse(lines[0]); } catch (e) {}
+          if (!meta || meta.type !== 'session_meta' || !meta.payload) continue;
+
+          const payload = meta.payload;
+          if (!payload.id || !payload.cwd) continue;
+          if (canonicalizePath(payload.cwd) !== normCwd) {
+            this._codexCache.set(f.path, { mtimeMs: f.mtimeMs, session: null });
+            continue;
+          }
+
+          let title = null;
+          let messageCount = 0;
+          for (let i = 1; i < lines.length; i++) {
+            let obj;
+            try { obj = JSON.parse(lines[i]); } catch (e) { continue; }
+            const p = obj.payload;
+            if (p?.type === 'user_message' && typeof p.message === 'string') {
+              messageCount++;
+              if (!title && !p.message.trim().startsWith('<')) {
+                title = p.message.trim().slice(0, 120);
+              }
+            } else if (p?.role === 'user' || obj.role === 'user') {
+              messageCount++;
+              const text = typeof p?.content === 'string' ? p.content : Array.isArray(p?.content) ? p.content.find(c => c?.type === 'text')?.text : null;
+              if (!title && text && !text.trim().startsWith('<')) {
+                title = text.trim().slice(0, 120);
+              }
+            }
+          }
+
+          const lastActiveAt = payload.timestamp || f.mtime.toISOString();
+          const session = {
+            id: payload.id,
+            agent: 'codex',
+            title: title || `Codex session — ${f.mtime.toLocaleString()}`,
+            lastActiveAt,
+            messageCount
+          };
+          this._codexCache.set(f.path, { mtimeMs: f.mtimeMs, session });
+          sessionsMap.set(session.id, session);
+        } catch (err) {
+          this._codexCache.set(f.path, { mtimeMs: f.mtimeMs, session: null });
+        }
+      }
+
+      return Array.from(sessionsMap.values());
+    } catch (e) {
+      logger.warn('CLI_SESSIONS:CODEX_LIST_FAILED', `Failed to list Codex sessions: ${e.message}`);
+      return [];
+    }
+  }
+
+  _listCodex() {
+    return this._listCodexFromDisk();
   }
 }

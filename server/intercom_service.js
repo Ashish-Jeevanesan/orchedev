@@ -663,16 +663,20 @@ export class IntercomService {
 
     const previousState = task.state;
     task.state = newState;
+    const now = Date.now();
     task.stateHistory = task.stateHistory || [];
     task.stateHistory.push({
       from: previousState,
       to: newState,
-      timestamp: Date.now(),
+      timestamp: now,
       reason,
       actor
     });
     if (newState === DelegationState.QUEUED_FOR_CLAIM) {
-      task.queuedAt = Date.now();
+      task.queuedAt = now;
+    }
+    if (TERMINAL_STATES.has(newState) && !task.completedAt) {
+      task.completedAt = now;
     }
 
     this._persist();

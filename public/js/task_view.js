@@ -5,6 +5,7 @@
 import { dialogService } from './dialog_service.js';
 import { getIcon } from './icons.js';
 import { openLayer, closeLayer, isLayerOpen } from './ui_motion.js';
+import { computeElapsed, getTaskTimelineDurations } from './task_time.js';
 
 export class TaskViewController {
   constructor({ token, onToast }) {
@@ -938,6 +939,7 @@ export class TaskViewController {
         ${(task.state === 'APPROVAL_REQUESTED' || (!isTerminal && task.state !== 'APPROVAL_REQUESTED')) ? `
           <div class="detail-actions">
             ${task.state === 'APPROVAL_REQUESTED' ? `<button class="btn btn-sm btn-primary" id="btn-detail-approve">Review &amp; Approve</button>` : ''}
+            ${task.state === 'QUEUED_FOR_CLAIM' ? `<button class="btn btn-sm btn-primary" id="btn-detail-pickup" aria-label="Hand to ${this._escape(this._agentLabel(task.toAgent))} now" title="Type this task into ${this._escape(this._agentLabel(task.toAgent))} now">Hand to ${this._escape(this._agentLabel(task.toAgent))} now</button>` : ''}
             ${!isTerminal && task.state !== 'APPROVAL_REQUESTED' ? `<button class="btn btn-sm btn-danger-soft" id="btn-cancel-task">Cancel Task</button>` : ''}
           </div>
         ` : ''}
@@ -1073,6 +1075,30 @@ export class TaskViewController {
     if (detailApproveBtn) {
       detailApproveBtn.addEventListener('click', () => {
         this.openApprovalModal(task);
+      });
+    }
+
+    const detailPickupBtn = document.getElementById('btn-detail-pickup');
+    if (detailPickupBtn) {
+      detailPickupBtn.addEventListener('click', async () => {
+        detailPickupBtn.disabled = true;
+        try {
+          const res = await fetch(`/api/terminals/${encodeURIComponent(task.toAgent)}/pickup`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.sessionToken },
+            body: JSON.stringify({ correlationId: task.correlationId })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            this._toast(data.reason || data.error || `Could not hand task to agent (HTTP ${res.status})`, 'warning');
+          } else {
+            this._toast(`Task ${data.correlationId} handed to ${this._agentLabel(task.toAgent)}`, 'success');
+          }
+        } catch (err) {
+          this._toast(`Could not hand task: ${err.message}`, 'error');
+        } finally {
+          detailPickupBtn.disabled = false;
+        }
       });
     }
 
@@ -1277,26 +1303,14 @@ export class TaskViewController {
       return `<ol class="timeline"><li class="timeline-item ${toneFor(task.state)}"><span class="timeline-dot"></span><div class="timeline-body"><span class="timeline-state">${this._escape(task.state)}</span><span class="timeline-meta">${t}</span></div></li></ol>`;
     }
 
-    const isTerminal = ['COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED', 'REJECTED', 'EXPIRED'].includes(task.state);
     const now = Date.now();
+    const stepDurations = getTaskTimelineDurations(task, now);
 
     const items = task.stateHistory.map((h, idx) => {
-      const entryTime = typeof h.timestamp === 'number' && !isNaN(h.timestamp) ? h.timestamp : task.createdAt || now;
-      const nextEntry = task.stateHistory[idx + 1];
-      let durationMs = 0;
-      let isLive = false;
-
-      if (nextEntry && typeof nextEntry.timestamp === 'number') {
-        durationMs = Math.max(0, nextEntry.timestamp - entryTime);
-      } else if (isTerminal) {
-        durationMs = Math.max(0, (task.completedAt || now) - entryTime);
-      } else {
-        durationMs = Math.max(0, now - entryTime);
-        isLive = true;
-      }
-
-      let durStr = durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`;
-      if (isLive) durStr = `${durStr} active`;
+      const step = stepDurations[idx] || {};
+      const entryTime = step.entryTime || (typeof h.timestamp === 'number' && !isNaN(h.timestamp) ? h.timestamp : task.createdAt || now);
+      const isLive = step.isLive || false;
+      const durStr = step.durStr || '0ms';
 
       const timeStr = new Date(entryTime).toLocaleTimeString();
       const rawState = h.to || h.state || 'UNKNOWN';
@@ -1340,19 +1354,7 @@ export class TaskViewController {
   }
 
   _computeElapsed(task) {
-    if (task.completedAt && task.startedAt) {
-      return `${((task.completedAt - task.startedAt) / 1000).toFixed(1)}s`;
-    }
-    if (task.durationMs) {
-      return `${(task.durationMs / 1000).toFixed(1)}s`;
-    }
-    if (task.startedAt) {
-      return `${((Date.now() - task.startedAt) / 1000).toFixed(1)}s`;
-    }
-    if (task.createdAt) {
-      return `${((Date.now() - task.createdAt) / 1000).toFixed(1)}s`;
-    }
-    return '0.0s';
+    return computeElapsed(task);
   }
 
   _startElapsedTimer() {

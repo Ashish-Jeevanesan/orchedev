@@ -6,13 +6,17 @@
 //   claude  exact: rate_limits from Claude Code's statusLine payload (relayed by
 //           server/hooks/agent_hook.mjs). Pro/Max plans, after the first reply.
 //   codex   exact: latest rate_limits event in ~/.codex/sessions rollout files.
-//   gemini  estimate: model requests since the daily reset (midnight Pacific), counted
-//           from Gemini CLI's own session logs, against a daily limit you set.
+//   gemini  exact when a Gemini terminal shows it: the "quota  N% used" column in Gemini
+//           CLI's footer, which Gemini gets from Google for the signed-in account
+//           (parseGeminiFooterQuota, fed from the terminal output by server.js).
+//           Otherwise an estimate: unique model responses since the daily reset
+//           (midnight Pacific) in Gemini CLI's session logs, against a daily limit you set.
 
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { logger } from './logger.js';
+import { stripAnsi } from './gemini_approval_policy.js';
 
 const GEMINI_DEFAULT_DAILY_LIMIT = 1000;
 const SCAN_INTERVAL_MS = 60 * 1000;
@@ -49,8 +53,46 @@ function nextPacificMidnight(now) {
   return null;
 }
 
+/**
+ * Gemini CLI's footer is a row of column headers with their values on the next line, e.g.
+ *   " workspace (/directory)        sandbox      /model        quota "
+ *   " D:\\proj                       no sandbox   Auto       28% used"
+ * (QuotaDisplay in @google/gemini-cli: "${n}% used", lower-cased, or "limit reached").
+ * The context column also says "N% used", so the value is taken from the column under
+ * the "quota" header. Returns { usedPct } or null when no quota column is on screen.
+ */
+export function parseGeminiFooterQuota(raw) {
+  if (!raw || !raw.includes('quota')) return null;
+  const lines = stripAnsi(String(raw)).split(/\r?\n/).map(l => l.replace(/\r/g, ''));
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const header = lines[i];
+    const m = /(^|\s)quota(?=\s|$)/.exec(header);
+    if (!m) continue;
+    // A header row is short labels separated by wide gaps, not a sentence mentioning quota
+    const cells = header.trim().split(/\s{2,}/);
+    if (cells.length < 2 || cells.some(c => c.length > 30) || !cells.includes('quota')) continue;
+    const qStart = m.index + m[1].length;
+    const qCenter = qStart + 2.5;
+    let valueLine = '';
+    for (let j = i + 1; j < lines.length && j <= i + 2; j++) {
+      if (lines[j].trim()) { valueLine = lines[j]; break; }
+    }
+    let best = null;
+    const re = /(\d{1,3})% used|limit reached/gi;
+    let v;
+    while ((v = re.exec(valueLine))) {
+      const dist = Math.abs((v.index + v[0].length / 2) - qCenter);
+      if (dist <= 15 && (!best || dist < best.dist)) {
+        best = { dist, usedPct: v[1] !== undefined ? Math.min(100, Number(v[1])) : 100 };
+      }
+    }
+    if (best) return { usedPct: best.usedPct };
+  }
+  return null;
+}
+
 export class UsageTracker {
-  constructor({ broadcast = null, getSetting = null, homeDir = os.homedir(), now = () => Date.now() } = {}) {
+  constructor({ broadcast = null, getSetting = null, homeDir = os.homedir(), now = () => Date.now(), tempDirs = null } = {}) {
     this.broadcast = broadcast;
     this.getSetting = getSetting || (() => undefined);
     this.home = homeDir;
@@ -60,7 +102,11 @@ export class UsageTracker {
     this.timer = null;
     this._lastKey = '';
     this._geminiFileCache = new Map();
+    this._projectRootCache = new Map();
+    this._geminiExact = null; // { pct, at, terminalId } from a Gemini footer
     this._loggedErrors = new Set();
+    // Gemini project folders under these are OrcheDev's own test runs and other temp work
+    this._tempDirs = (tempDirs || defaultTempDirs()).map(d => normDir(d)).filter(Boolean);
   }
 
   start() {
@@ -96,6 +142,27 @@ export class UsageTracker {
       }
     }
     this._emit();
+  }
+
+  /** The quota Gemini CLI shows in its footer (server.js parses it from the terminal). */
+  recordGeminiQuota(terminalId, reading) {
+    if (!reading || !Number.isFinite(reading.usedPct)) return;
+    this._geminiExact = { pct: pct(reading.usedPct), at: this.now(), terminalId };
+    this.providers.gemini = this._geminiExactProvider();
+    this._emit();
+  }
+
+  _geminiExactProvider() {
+    const e = this._geminiExact;
+    return {
+      label: 'Gemini',
+      // The footer has no reset time. Gemini's limits reset daily; like the estimate, the
+      // reading is treated as valid until the next midnight Pacific, then shown as reset.
+      windows: [{ key: 'today', label: 'Today', pct: e.pct, resetsAt: nextPacificMidnight(e.at) }],
+      updatedAt: e.at,
+      estimate: false,
+      source: 'Gemini CLI quota (reported by Google for your account)'
+    };
   }
 
   forgetTerminal(id) {
@@ -189,6 +256,7 @@ export class UsageTracker {
     let requests = 0;
     let tokens = 0;
     for (const f of files) {
+      if (this._isTempProject(f.p)) continue;
       const cached = this._geminiFileCache.get(f.p);
       if (cached && cached.mtimeMs === f.m && cached.size === f.size) {
         const dayCounts = cached.countsByDay[today];
@@ -215,16 +283,28 @@ export class UsageTracker {
         continue;
       }
 
-      const countsByDay = {};
+      // Gemini CLI rewrites a response's record while it streams and as its tool calls
+      // finish, so one response appears several times under the same id. Count each id
+      // once, on the day it first appeared, with its last (final) token count. Records
+      // without an id (e.g. synthetic test fixtures) are each treated as distinct.
+      const byId = new Map();
+      let anonIdx = 0;
       for (const line of text.split(/\r?\n/)) {
         if (!line.includes('"type":"gemini"')) continue;
         let rec;
         try { rec = JSON.parse(line); } catch (e) { continue; }
         if (rec.type !== 'gemini' || !rec.timestamp) continue;
-        const d = pacificDay(Date.parse(rec.timestamp));
-        if (!countsByDay[d]) countsByDay[d] = { requests: 0, tokens: 0 };
-        countsByDay[d].requests++;
-        countsByDay[d].tokens += Number(rec.tokens && rec.tokens.total) || 0;
+        const key = rec.id || `_anon_${++anonIdx}`;
+        const prev = byId.get(key);
+        const tokensTotal = Number(rec.tokens && rec.tokens.total) || 0;
+        if (prev) prev.tokens = tokensTotal || prev.tokens;
+        else byId.set(key, { day: pacificDay(Date.parse(rec.timestamp)), tokens: tokensTotal });
+      }
+      const countsByDay = {};
+      for (const { day, tokens: t } of byId.values()) {
+        if (!countsByDay[day]) countsByDay[day] = { requests: 0, tokens: 0 };
+        countsByDay[day].requests++;
+        countsByDay[day].tokens += t;
       }
 
       this._geminiFileCache.set(f.p, { mtimeMs: f.m, size: f.size, countsByDay });
@@ -239,6 +319,11 @@ export class UsageTracker {
     for (const p of this._geminiFileCache.keys()) {
       if (!current.has(p)) this._geminiFileCache.delete(p);
     }
+    // A reading from Gemini's own footer today beats any estimate
+    if (this._geminiExact && pacificDay(this._geminiExact.at) === today) {
+      this.providers.gemini = this._geminiExactProvider();
+      return;
+    }
     if (requests === 0 && !this.providers.gemini) return;
     const limit = Number(this.getSetting('usage.geminiDailyLimit')) || GEMINI_DEFAULT_DAILY_LIMIT;
     this.providers.gemini = {
@@ -247,8 +332,21 @@ export class UsageTracker {
       tokensToday: tokens,
       updatedAt: now,
       estimate: true,
-      source: `Estimate: ${requests} model requests today of a ${limit}/day limit (set it in Settings)`
+      source: `Estimate: ${requests} Gemini responses today against a ${limit}/day limit (set it in Settings). Open a Gemini terminal to see the exact quota.`
     };
+  }
+
+  /** Is this chats/*.jsonl file in a Gemini project rooted in a temp folder? */
+  _isTempProject(chatFile) {
+    if (!this._tempDirs.length) return false;
+    const projectDir = path.dirname(path.dirname(chatFile));
+    if (!this._projectRootCache.has(projectDir)) {
+      let root = null;
+      try { root = normDir(fs.readFileSync(path.join(projectDir, '.project_root'), 'utf8').trim()); } catch (e) {}
+      this._projectRootCache.set(projectDir, root);
+    }
+    const root = this._projectRootCache.get(projectDir);
+    return !!root && this._tempDirs.some(t => root === t || root.startsWith(t + '/'));
   }
 
   _tail(file, bytes) {
@@ -308,6 +406,21 @@ function findKey(obj, key, depth = 0) {
     if (r) return r;
   }
   return null;
+}
+
+/** Lower-case on Windows, forward slashes, no trailing slash. */
+function normDir(p) {
+  if (!p) return null;
+  let s = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
+  if (process.platform === 'win32') s = s.toLowerCase();
+  return s;
+}
+
+/** os.tmpdir() in both its short (8.3) and long form. */
+function defaultTempDirs() {
+  const dirs = [os.tmpdir()];
+  try { dirs.push(fs.realpathSync.native(os.tmpdir())); } catch (e) {}
+  return [...new Set(dirs)];
 }
 
 export const _test = { pacificDay, nextPacificMidnight, toMs };

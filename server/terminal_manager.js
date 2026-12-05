@@ -65,8 +65,9 @@ function tomlString(value) {
 }
 
 export class TerminalManager {
-  constructor({ cwd, profileStore = null, profileStorePath = null, store = null, geminiSettingsPath = null }) {
+  constructor({ cwd, profileStore = null, profileStorePath = null, store = null, geminiSettingsPath = null, homeDir = null } = {}) {
     this.cwd = cwd;
+    this.homeDir = homeDir || os.homedir();
     this.projectCwd = cwd;
     this.terminals = new Map(); // id -> terminalRecord (live process state)
     this.workbenchPort = null;
@@ -85,7 +86,7 @@ export class TerminalManager {
     this.store = store; // WorkStore: persists extra terminals + auto-pickup preference
     this.geminiSettingsPath = geminiSettingsPath
       || process.env.WORKBENCH_GEMINI_SETTINGS_PATH
-      || path.join(os.homedir(), '.gemini', 'settings.json');
+      || path.join(this.homeDir, '.gemini', 'settings.json');
     // Debounced "output has gone quiet" tracking per terminal id, independent of
     // terminalRecord so listeners survive a restartTerminal() recreating the record.
     this._outputWatch = new Map(); // id -> { buffer: '', timer: null, lastDataAt: 0 }
@@ -110,7 +111,69 @@ export class TerminalManager {
       this.instanceCounters.set(id, 1);
     }
     for (const inst of this.instances.values()) inst.autoPickup = this._loadAutoPickup(inst.id);
+    this._hasWarnedAllowedExtensions = false;
     this._restoreInstances();
+    this.migrateLegacyGeminiSettings();
+    this._cleanupStaleSystemDefaults();
+  }
+
+  _cleanupStaleSystemDefaults() {
+    try {
+      const legacyDefaultsDir = path.join(this.homeDir, 'OrcheDev', 'gemini');
+      if (fs.existsSync(legacyDefaultsDir)) {
+        fs.rmSync(legacyDefaultsDir, { recursive: true, force: true });
+        const parentDir = path.join(this.homeDir, 'OrcheDev');
+        try {
+          if (fs.existsSync(parentDir) && fs.readdirSync(parentDir).length === 0) {
+            fs.rmdirSync(parentDir);
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
+  /**
+   * One-time startup migration: remove only mcpServers keys named 'workbench' or 'workbench-*'
+   * that OrcheDev previously left in ~/.gemini/settings.json; preserve every other key and server.
+   * If nothing to remove, leaves the file untouched (preserving mtime).
+   */
+  migrateLegacyGeminiSettings() {
+    const settingsPath = this.geminiSettingsPath;
+    if (!fs.existsSync(settingsPath)) return false;
+    try {
+      const raw = fs.readFileSync(settingsPath, 'utf8');
+      let settings = null;
+      try {
+        settings = JSON.parse(raw);
+      } catch (err) {
+        logger.warn('TERMINAL:MIGRATION_PARSE_FAILED', `Could not parse Gemini settings JSON at ${settingsPath}; skipping migration`, { error: err.message });
+        return false;
+      }
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings) || !settings.mcpServers || typeof settings.mcpServers !== 'object') {
+        return false;
+      }
+
+      const keysToRemove = Object.keys(settings.mcpServers).filter(k => k === 'workbench' || k.startsWith('workbench-'));
+      if (keysToRemove.length === 0) {
+        return false; // nothing to remove, do not touch file (keep mtime)
+      }
+
+      for (const k of keysToRemove) {
+        delete settings.mcpServers[k];
+      }
+      if (Object.keys(settings.mcpServers).length === 0) {
+        delete settings.mcpServers;
+      }
+
+      const indentMatch = raw.match(/\n( +)"/);
+      const indent = indentMatch ? indentMatch[1].length : 2;
+      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, indent) + (raw.endsWith('\n') ? '\n' : ''), 'utf8');
+      logger.info('TERMINAL:GEMINI_MIGRATION_COMPLETED', `Migrated legacy Gemini settings: removed keys [${keysToRemove.join(', ')}] from ${settingsPath}`);
+      return true;
+    } catch (e) {
+      logger.warn('TERMINAL:GEMINI_MIGRATION_FAILED', `Failed to migrate legacy Gemini settings at ${settingsPath}: ${e.message}`);
+      return false;
+    }
   }
 
   _storedPrimaryName(id) {
@@ -560,6 +623,10 @@ export class TerminalManager {
       } else if (sessionId) {
         args.push('--session-id', sessionId);
       }
+    } else if (inst.integration === 'codex') {
+      if (resumeSessionId) {
+        args.unshift('resume', resumeSessionId);
+      }
     }
 
     if (inst.integration === 'claude') {
@@ -598,7 +665,7 @@ export class TerminalManager {
       env.GEMINI_CLI_TRUST_WORKSPACE = 'true';
       if (connected) {
         const serverName = this._geminiServerName(id);
-        this._writeGeminiMcpSettings(id, resolvedCwd);
+        this._writeGeminiExtension(id, resolvedCwd);
         args.push('--allowed-mcp-server-names', serverName);
       }
     } else if (inst.integration === 'codex') {
@@ -629,16 +696,9 @@ export class TerminalManager {
   }
 
   // Gemini CLI layers a PROJECT-level <cwd>/.gemini/settings.json on top of the global
-  // ~/.gemini/settings.json, and project settings win. We only ever write the global
-  // file (see _writeGeminiMcpSettings below) -- but a stale project-level file left over
-  // from before this codebase migrated to the global-only approach (or from a prior,
-  // now-dead instance of this same workbench that happened to run older code) silently
-  // overrides whatever correct port/token we write globally, with NO error or visible
-  // symptom other than MCP staying OFFLINE forever. Confirmed by direct reproduction:
-  // found and neutralized exactly such a file during live debugging, which is what
-  // finally fixed a real MCP:OFFLINE case that writing the global file alone did not.
-  // Called every time we're about to (re)spawn or self-heal Gemini's config, so a stray
-  // project-level override can never silently reappear and shadow the global file again.
+  // ~/.gemini/settings.json, and project settings win. A stale project-level file left over
+  // from older setups silently overrides whatever correct port/token we set, with NO error
+  // or visible symptom other than MCP staying OFFLINE forever.
   _neutralizeStaleProjectGeminiSettings(id, targetCwd) {
     const projectSettingsPath = path.join(targetCwd, '.gemini', 'settings.json');
     if (path.resolve(projectSettingsPath) === path.resolve(this.geminiSettingsPath)) return;
@@ -651,7 +711,7 @@ export class TerminalManager {
         delete settings.mcpServers[serverName];
         if (Object.keys(settings.mcpServers).length === 0) delete settings.mcpServers;
         fs.writeFileSync(projectSettingsPath, JSON.stringify(settings, null, 2), 'utf8');
-        logger.warn('TERMINAL:MCP_CONFIG_PROJECT_OVERRIDE_REMOVED', `Removed stale project-level MCP override that would have shadowed the global config: ${projectSettingsPath}`, {
+        logger.warn('TERMINAL:MCP_CONFIG_PROJECT_OVERRIDE_REMOVED', `Removed stale project-level MCP override that would have shadowed the configuration: ${projectSettingsPath}`, {
           projectSettingsPath,
           serverName
         });
@@ -671,86 +731,78 @@ export class TerminalManager {
     };
   }
 
-  // Writes (or rewrites) this instance's MCP server entry ('workbench' for the primary
-  // Gemini terminal, 'workbench-<id>' for extra ones) into the user-level
-  // ~/.gemini/settings.json. Re-run by ensureGeminiMcpSettingsAlive() -- see below.
-  _writeGeminiMcpSettings(id, targetCwd) {
-    this._neutralizeStaleProjectGeminiSettings(id, targetCwd);
-    const settingsPath = this.geminiSettingsPath;
-    const serverName = this._geminiServerName(id);
+  _geminiExtensionDir() {
+    return path.join(this.homeDir, '.gemini', 'extensions', 'orchedev-workbench');
+  }
+
+  _geminiExtensionPath() {
+    return path.join(this._geminiExtensionDir(), 'gemini-extension.json');
+  }
+
+  _checkAllowedExtensions() {
     try {
-      fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-      let settings = {};
-      if (fs.existsSync(settingsPath)) {
-        if (!this.preExistingConfigs.has(settingsPath) && !this.generatedFiles.has(settingsPath)) {
-          this.preExistingConfigs.set(settingsPath, fs.readFileSync(settingsPath, 'utf8'));
+      if (!fs.existsSync(this.geminiSettingsPath)) return;
+      const raw = fs.readFileSync(this.geminiSettingsPath, 'utf8');
+      const settings = JSON.parse(raw);
+      const allowed = settings?.security?.allowedExtensions;
+      if (Array.isArray(allowed) && allowed.length > 0 && !allowed.includes('orchedev-workbench')) {
+        if (!this._hasWarnedAllowedExtensions) {
+          this._hasWarnedAllowedExtensions = true;
+          logger.warn('TERMINAL:GEMINI_EXTENSION_BLOCKED',
+            'Gemini setting "security.allowedExtensions" is active and does not include "orchedev-workbench". ' +
+            'OrcheDev agent bridge may be blocked by Gemini CLI. To allow it, add "orchedev-workbench" to ' +
+            'security.allowedExtensions in ~/.gemini/settings.json.'
+          );
         }
-        try {
-          settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-        } catch (e) {
-          settings = {};
-        }
-      } else {
-        this.generatedFiles.add(settingsPath);
       }
-      settings.mcpServers = settings.mcpServers || {};
-      settings.ui = settings.ui || {};
-      settings.ui.useAlternateBuffer = true;
-      settings.mcpServers[serverName] = this._geminiEntry(id, targetCwd);
-      this._geminiServerNamesWritten.add(serverName);
-      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
-      logger.info('TERMINAL:MCP_CONFIG_PREPARED', `Prepared Gemini user profile MCP configuration in ${settingsPath}`, {
+    } catch (e) {}
+  }
+
+  // Writes this instance's MCP server entry into the shared extension manifest
+  // at ~/.gemini/extensions/orchedev-workbench/gemini-extension.json.
+  // Gemini CLI loads extensions without rewriting them or enforcing system-policy ACL checks.
+  _writeGeminiExtension(id, targetCwd) {
+    this._neutralizeStaleProjectGeminiSettings(id, targetCwd);
+    this._checkAllowedExtensions();
+    const extDir = this._geminiExtensionDir();
+    const extPath = this._geminiExtensionPath();
+    const serverName = this._geminiServerName(id);
+
+    try {
+      fs.mkdirSync(extDir, { recursive: true });
+      let current = {
+        name: 'orchedev-workbench',
+        version: '1.0.0',
+        mcpServers: {}
+      };
+      if (fs.existsSync(extPath)) {
+        try {
+          const raw = fs.readFileSync(extPath, 'utf8');
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && parsed.mcpServers) {
+            current = parsed;
+          }
+        } catch (e) {}
+      }
+      current.name = 'orchedev-workbench';
+      current.version = '1.0.0';
+      current.mcpServers = current.mcpServers || {};
+      current.mcpServers[serverName] = this._geminiEntry(id, targetCwd);
+
+      const tmpFile = path.join(extDir, `gemini-extension.json.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+      fs.writeFileSync(tmpFile, JSON.stringify(current, null, 2), 'utf8');
+      fs.renameSync(tmpFile, extPath);
+
+      logger.info('TERMINAL:MCP_CONFIG_PREPARED', `Prepared Gemini extension MCP configuration in ${extPath}`, {
         terminalId: id,
-        settingsPath,
         serverName,
         port: this.workbenchPort
       });
-      return true;
+      return extPath;
     } catch (err) {
-      logger.error('TERMINAL:MCP_CONFIG_ERROR', `Failed to write Gemini MCP settings: ${err.message}`, { error: err.message });
-      return false;
+      logger.error('TERMINAL:MCP_CONFIG_ERROR', `Failed to write Gemini extension: ${err.message}`, { error: err.message });
+      throw err;
     }
-  }
-
-  // Gemini CLI's own settings-persistence occasionally rewrites the ENTIRE
-  // ~/.gemini/settings.json from its in-memory settings object, which never learned
-  // about the MCP entries we hand-inject -- so a registration can silently vanish
-  // mid-session. While Gemini terminals are RUNNING, periodically verify each entry
-  // and rewrite it if missing or stale. Idempotent; safe to call on a timer.
-  // Returns true if at least one repair was performed.
-  ensureGeminiMcpSettingsAlive() {
-    if (!this.workbenchPort || !this.sessionToken) return false;
-    const running = [];
-    for (const [id, term] of this.terminals.entries()) {
-      const inst = this.instances.get(id);
-      if (inst && inst.integration === 'gemini' && term.status === 'RUNNING') running.push([id, term]);
-    }
-    if (running.length === 0) return false;
-
-    let settings = null;
-    try {
-      settings = JSON.parse(fs.readFileSync(this.geminiSettingsPath, 'utf8'));
-    } catch (e) {
-      settings = null;
-    }
-
-    let repaired = false;
-    for (const [id, term] of running) {
-      const entry = settings && settings.mcpServers && settings.mcpServers[this._geminiServerName(id)];
-      const expected = this._geminiEntry(id, term.cwd);
-      const intact = entry && entry.trust === true && JSON.stringify(entry.args || []) === JSON.stringify(expected.args);
-      if (intact) continue;
-      logger.warn('TERMINAL:MCP_CONFIG_SELF_HEAL', `Gemini MCP registration for '${id}' missing or stale mid-session; re-injecting`, {
-        id,
-        pid: term.pid,
-        cwd: term.cwd
-      });
-      if (this._writeGeminiMcpSettings(id, term.cwd)) repaired = true;
-      try {
-        settings = JSON.parse(fs.readFileSync(this.geminiSettingsPath, 'utf8'));
-      } catch (e) {}
-    }
-    return repaired;
   }
 
   startTerminal(id, { cols = 80, rows = 24, cwd = null, resumeSessionId = null } = {}, onData, onExit) {
@@ -963,7 +1015,7 @@ export class TerminalManager {
   /** Visible text at the bottom of a terminal (ANSI stripped). */
   getScreenTail(id, chars = 2500) {
     const term = this.terminals.get(id);
-    if (!term) return '';
+    if (!term || typeof term.scrollbackBuffer !== 'string') return '';
     return stripAnsi(term.scrollbackBuffer.slice(-Math.max(chars * 4, 8000))).slice(-chars);
   }
 
@@ -1061,49 +1113,34 @@ export class TerminalManager {
       this.generatedFiles.delete(configFile);
       return;
     }
-    if (integration !== 'gemini') {
-      return; // codex/env/none integrations write no files
-    }
-
-    // Gemini: remove only this instance's entry from the user-level settings file
-    const settingsPath = this.geminiSettingsPath;
-    const serverKey = this._geminiServerName(id);
-    const othersRunning = this._otherRunningGemini(id);
-    try {
-      if (fs.existsSync(settingsPath)) {
-        let current = null;
-        try {
-          current = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-        } catch (e) {
-          current = null;
-        }
-        if (current === null) {
-          if (this.preExistingConfigs.has(settingsPath)) {
-            fs.writeFileSync(settingsPath, this.preExistingConfigs.get(settingsPath), 'utf8');
-          }
-        } else {
-          if (current.mcpServers) {
+    if (integration === 'gemini') {
+      const serverKey = this._geminiServerName(id);
+      const extDir = this._geminiExtensionDir();
+      const extPath = this._geminiExtensionPath();
+      try {
+        if (fs.existsSync(extPath)) {
+          let current = null;
+          try {
+            current = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+          } catch (e) {}
+          if (current && current.mcpServers) {
             delete current.mcpServers[serverKey];
-            if (Object.keys(current.mcpServers).length === 0) delete current.mcpServers;
-          }
-          if (!this.preExistingConfigs.has(settingsPath) && !othersRunning && this._onlyOurUiKeys(current)) {
-            fs.unlinkSync(settingsPath);
-            logger.info('TERMINAL:CONFIG_UNLINKED', `Unlinked ephemeral user settings: ${settingsPath}`);
-          } else {
-            fs.writeFileSync(settingsPath, JSON.stringify(current, null, 2), 'utf8');
-            logger.info('TERMINAL:CONFIG_PRUNED', `Removed workbench MCP entry '${serverKey}' from user settings: ${settingsPath}`);
+            const remainingKeys = Object.keys(current.mcpServers);
+            if (remainingKeys.length === 0) {
+              fs.rmSync(extDir, { recursive: true, force: true });
+              logger.info('TERMINAL:CONFIG_UNLINKED', `Removed empty Gemini extension directory: ${extDir}`);
+            } else {
+              const tmpFile = path.join(extDir, `gemini-extension.json.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+              fs.writeFileSync(tmpFile, JSON.stringify(current, null, 2), 'utf8');
+              fs.renameSync(tmpFile, extPath);
+              logger.info('TERMINAL:CONFIG_PRUNED', `Removed '${serverKey}' from Gemini extension: ${extPath}`);
+            }
           }
         }
+      } catch (e) {
+        logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not clean Gemini extension ${extPath}: ${e.message}`);
       }
-    } catch (e) {
-      logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not clean config ${settingsPath}: ${e.message}`);
-      if (this.preExistingConfigs.has(settingsPath)) {
-        try { fs.writeFileSync(settingsPath, this.preExistingConfigs.get(settingsPath), 'utf8'); } catch (err) {}
-      }
-    }
-    if (!othersRunning) {
-      this.preExistingConfigs.delete(settingsPath);
-      this.generatedFiles.delete(settingsPath);
+      return;
     }
   }
 
@@ -1191,26 +1228,14 @@ export class TerminalManager {
   }
 
   _pruneGeminiSettingsOnShutdown() {
-    const settingsPath = this.geminiSettingsPath;
-    const wasGenerated = this.generatedFiles.has(settingsPath);
-    this.preExistingConfigs.delete(settingsPath);
-    this.generatedFiles.delete(settingsPath);
-    if (this._geminiServerNamesWritten.size === 0) return;
+    const extDir = this._geminiExtensionDir();
     try {
-      if (!fs.existsSync(settingsPath)) return;
-      const current = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-      if (current.mcpServers) {
-        for (const name of this._geminiServerNamesWritten) delete current.mcpServers[name];
-        if (Object.keys(current.mcpServers).length === 0) delete current.mcpServers;
+      if (fs.existsSync(extDir)) {
+        fs.rmSync(extDir, { recursive: true, force: true });
+        logger.info('TERMINAL:CONFIG_PRUNED', `Removed Gemini extension directory on shutdown: ${extDir}`);
       }
-      if (wasGenerated && this._onlyOurUiKeys(current)) {
-        fs.unlinkSync(settingsPath);
-      } else {
-        fs.writeFileSync(settingsPath, JSON.stringify(current, null, 2), 'utf8');
-      }
-      logger.info('TERMINAL:CONFIG_PRUNED', `Removed workbench MCP entries from ${settingsPath} on shutdown`);
     } catch (e) {
-      logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not prune ${settingsPath} on shutdown: ${e.message}`);
+      logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not remove Gemini extension directory on shutdown: ${e.message}`);
     }
     this._geminiServerNamesWritten.clear();
   }
@@ -1226,9 +1251,9 @@ export class TerminalManager {
     await Promise.all(promises);
     this.terminals.clear();
 
-    // 0. The user-level Gemini settings file is shared with Gemini CLI itself, which may have
-    //    saved its own changes since we started. Prune only our MCP entries instead of
-    //    restoring a stale snapshot over it.
+    // 0. Remove the OrcheDev-owned Gemini extension (~/.gemini/extensions/orchedev-workbench)
+    //    so plain Gemini runs outside OrcheDev do not try to reach a stopped workbench.
+    //    ~/.gemini/settings.json is never written here (BUG-013).
     this._pruneGeminiSettingsOnShutdown();
 
     // 1. Restore pre-existing user configuration files

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>OrcheDev: coordinate AI coding agents, keep control</title>
-  <meta name="description" content="OrcheDev is a local-first workbench for AI coding agents. Run Claude Code, Gemini CLI, Codex and any terminal side by side, hand work between them by name, and approve and review every step.">
+  <meta name="description" content="OrcheDev is a free, local-first workbench for AI coding agents. Run Claude Code, Gemini CLI, Codex and any terminal side by side, let agents hand work to each other by name, and approve and review every step. Windows and macOS.">
   <link rel="canonical" href="https://orchedev.com/">
   <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
@@ -19,6 +19,9 @@
   <meta property="og:image" content="https://orchedev.com/assets/og-image.png">
   <meta name="twitter:card" content="summary_large_image">
   <script>document.documentElement.classList.add('js')</script>
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"OrcheDev","applicationCategory":"DeveloperApplication","operatingSystem":"Windows 10, Windows 11, macOS 11 or later","description":"A local-first workbench for AI coding agents. Run Claude Code, Gemini CLI, Codex and any terminal side by side, hand work between them by name, and approve and review every step.","url":"https://orchedev.com/","downloadUrl":"https://github.com/Ashish-Jeevanesan/orchedev/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+  </script>
   <link rel="stylesheet" href="/styles.css">
   <script src="/main.js" defer></script>
 </head>
@@ -33,7 +36,9 @@
       </a>
       <nav class="nav-links" aria-label="Main">
         <a href="#features">Features</a>
+        <a href="#teamwork">Teamwork</a>
         <a href="#how">How it works</a>
+        <a href="#faq">FAQ</a>
         <a href="#download">Download</a>
         <a href="https://github.com/Ashish-Jeevanesan/orchedev" rel="noopener">GitHub</a>
       </nav>
@@ -49,7 +54,7 @@
           <span class="dot" aria-hidden="true"></span>
           <span data-version-label>Desktop app for Windows and macOS</span>
         </p>
-        <h1 class="display">Coordinate AI agents.<br><span class="grad">Keep control.</span></h1>
+        <h1 class="display">Coordinate AI agents. <br><span class="grad">Keep control.</span></h1>
         <p class="lede">OrcheDev runs Claude Code, Gemini CLI, Codex and any other terminal side by side. Agents hand work to each other by name, and you approve, watch and review every step, on your own machine.</p>
         <div class="cta-row">
           <a class="btn btn-primary btn-large" href="#download" data-download-primary>
@@ -77,7 +82,7 @@
     <section class="section" id="features">
       <div class="section-head reveal">
         <p class="kicker">See everything at a glance</p>
-        <h2 class="headline">Know which agent is working<br>and which one needs you.</h2>
+        <h2 class="headline">Know which agent is working <br>and which one needs you.</h2>
         <p class="sub">Every terminal tab shows its state as it happens. A soft blue pulse means the agent is busy. Sunset amber means it is waiting for you, and hovering tells you why.</p>
       </div>
 
@@ -138,8 +143,55 @@
       </div>
     </section>
 
+    <!-- Teamwork -->
+    <section class="section" id="teamwork">
+      <div class="section-head reveal">
+        <p class="kicker">Agents that work together</p>
+        <h2 class="headline">Plan with one agent. <br>Build with another.</h2>
+        <p class="sub">Let Claude think through the problem while Gemini does the long analysis. They pass work and results back and forth on their own, and you can watch and step in at any point.</p>
+      </div>
+
+      <ol class="flow reveal" aria-label="Example hand-off between two agents">
+        <li class="flow-node">
+          <span class="flow-who">You</span>
+          <p>“Usage meters freeze. Find out why and fix it.”</p>
+          <span class="badge badge-blue">Approved</span>
+        </li>
+        <li class="flow-node">
+          <span class="flow-who">Apollo <span>Claude Code</span></span>
+          <p>Reads the code, then hands the long read-only analysis to Atlas.</p>
+          <span class="badge badge-muted">Waiting · clock paused</span>
+        </li>
+        <li class="flow-node is-working">
+          <span class="flow-who">Atlas <span>Gemini CLI</span></span>
+          <p>Traces every place the meters refresh and lists the root causes.</p>
+          <span class="badge badge-blue">Working</span>
+        </li>
+        <li class="flow-node">
+          <span class="flow-who">Apollo <span>Claude Code</span></span>
+          <p>Gets Atlas's report the moment its turn ends, checks it against the code, and fixes it.</p>
+          <span class="badge badge-green">Reviewed</span>
+        </li>
+      </ol>
+
+      <div class="promises">
+        <div class="promise reveal">
+          <h3>Reports never get stuck</h3>
+          <p>A result is delivered to the agent that asked as soon as that agent is free. This holds even while it is in the middle of its own task.</p>
+        </div>
+        <div class="promise reveal">
+          <h3>Waiting doesn't count</h3>
+          <p>Time limits pause while an agent waits for you or for work it handed off. Work it does in parallel still counts.</p>
+        </div>
+        <div class="promise reveal">
+          <h3>Nothing is lost</h3>
+          <p>Tasks, reports and answers are stored on disk. They pick up again after a restart, and a late result is still passed on.</p>
+        </div>
+      </div>
+    </section>
+
     <!-- Feature grid -->
-    <section class="section">
+    <section class="section section-alt">
       <div class="section-head reveal">
         <p class="kicker">Built for real work</p>
         <h2 class="headline">Many agents. One calm workspace.</h2>
@@ -158,12 +210,12 @@
         <article class="feature reveal">
           <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>
           <h3>Pick up where you left off</h3>
-          <p>Save a workspace with its folder and open terminals. Open it later and they all come back, with every task done there. Queued work survives restarts.</p>
+          <p>Save a workspace with its folder and open terminals. Open it later and they all come back, with every task done there. Queued work survives restarts. Resume any past Claude, Gemini or Codex session from the Sessions list, and your computer stays awake while agents work.</p>
         </article>
         <article class="feature reveal">
           <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.5 3.4 8.2 8 9 4.6-.8 8-4.5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg></div>
           <h3>You stay in charge</h3>
-          <p>Approve tasks before they run, pause auto-run per terminal, and answer every CLI permission prompt yourself. Approvals reach you as Windows or macOS notifications.</p>
+          <p>Approve tasks before they run, pause auto-run per terminal, hand the next queued task to an idle terminal with one click, and answer every CLI permission prompt yourself. Approvals reach you as Windows or macOS notifications.</p>
         </article>
         <article class="feature reveal">
           <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg></div>
@@ -173,7 +225,7 @@
         <article class="feature reveal">
           <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9"/><path d="M12 7v5l3 2"/></svg></div>
           <h3>Never lose a result</h3>
-          <p>Time limits pause while an agent waits for you, and a result that arrives late is still passed on.</p>
+          <p>The work queue is stored on disk. Queued tasks, reports and answers survive a restart, and a result that arrives late is still passed on.</p>
         </article>
         <article class="feature reveal">
           <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
@@ -183,13 +235,33 @@
         <article class="feature reveal">
           <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></div>
           <h3>A real desktop app</h3>
-          <p>A small native app for Windows and macOS with a light and dark mode, a memory limit that keeps your computer responsive, and hourly checks that keep it up to date.</p>
+          <p>A small native app for Windows and macOS. It uses your system's own web view instead of bundling a browser, and lives in your tray or menu bar.</p>
+        </article>
+        <article class="feature reveal">
+          <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></div>
+          <h3>Approvals find you</h3>
+          <p>A Windows or macOS notification appears when a task needs your approval or an agent is waiting on a permission prompt. You don't have to keep the window open.</p>
+        </article>
+        <article class="feature reveal">
+          <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg></div>
+          <h3>Easy on your computer</h3>
+          <p>OrcheDev keeps itself and its agents under a memory limit, 70% of RAM by default. Near the limit it pauses new work instead of slowing everything down.</p>
+        </article>
+        <article class="feature reveal">
+          <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none" opacity=".35"/></svg></div>
+          <h3>Light or dark</h3>
+          <p>Follow your system, or pick Light or Dark from the header. Your choice is remembered.</p>
+        </article>
+        <article class="feature reveal">
+          <div class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></div>
+          <h3>Always up to date</h3>
+          <p>The app checks for new versions every hour and when you come back to it. It always asks before installing, and verifies the signature of every update.</p>
         </article>
       </div>
     </section>
 
     <!-- How it works -->
-    <section class="section section-alt" id="how">
+    <section class="section" id="how">
       <div class="section-head reveal">
         <p class="kicker">How it works</p>
         <h2 class="headline">Delegate. Follow. Review.</h2>
@@ -216,6 +288,44 @@
           <p>The report comes back to whoever asked. The delegating agent reviews the changes and sends follow-ups.</p>
         </li>
       </ol>
+    </section>
+
+    <!-- FAQ -->
+    <section class="section section-alt" id="faq">
+      <div class="section-head reveal">
+        <p class="kicker">Questions</p>
+        <h2 class="headline">Good to know.</h2>
+      </div>
+      <div class="faq reveal">
+        <details>
+          <summary>Does OrcheDev send my code anywhere?</summary>
+          <p>No. OrcheDev only listens on your own computer and keeps its data in a folder in your home directory. Your agents talk to their providers exactly as they do in a normal terminal.</p>
+        </details>
+        <details>
+          <summary>Do I need API keys?</summary>
+          <p>No. OrcheDev uses the CLIs you already have installed and signed in, such as Claude Code, Gemini CLI and Codex. Your existing plans and limits apply.</p>
+        </details>
+        <details>
+          <summary>Can I use it with only one agent?</summary>
+          <p>Yes. One Claude Code terminal still gets you named tasks, a queue that survives restarts, approvals, live activity and usage meters. Add a second agent when you want to hand work off.</p>
+        </details>
+        <details>
+          <summary>What happens if I close it while agents are working?</summary>
+          <p>The terminals stop. Queued tasks, the task history and undelivered reports are kept, and they pick up again the next time you open the workspace.</p>
+        </details>
+        <details>
+          <summary>Why does my computer warn me the first time I open it?</summary>
+          <p>The installers aren't code-signed yet. On Windows, choose <strong>More info → Run anyway</strong>. On macOS, run <code>xattr -cr /Applications/OrcheDev.app</code> once. Updates are signed with OrcheDev's own key, and the app refuses any update that doesn't match it.</p>
+        </details>
+        <details>
+          <summary>How do updates work?</summary>
+          <p>The desktop app checks for a new release every hour and when you come back to it. It shows what changed and installs only when you say so. Your workspaces and tasks are kept.</p>
+        </details>
+        <details>
+          <summary>Is it free?</summary>
+          <p>Yes. OrcheDev is free to download, and its source is on GitHub.</p>
+        </details>
+      </div>
     </section>
 
     <!-- Download -->

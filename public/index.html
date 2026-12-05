@@ -74,6 +74,7 @@
       <button class="icon-btn" id="btn-gemini-sleep-mode" aria-pressed="false" title="Sleep Mode: when ON, Gemini's own shell-execution prompts are auto-approved without waiting for you (file edits and untrusted or dangerous commands still escalate). Every approval is logged."><span class="btn-icon" id="icon-sleep-mode"></span> <span id="sleep-mode-label">Sleep Mode: OFF</span></button>
       <button class="icon-btn" id="btn-open-sessions" title="Browse and resume past Claude / Gemini CLI sessions" aria-label="Session history">Sessions</button>
       <button class="icon-btn" id="btn-theme-toggle" title="Theme: System (click to cycle)" aria-label="Appearance: System"></button>
+      <button class="icon-btn btn-keep-awake" id="btn-keep-awake" title="Keeping your computer awake" aria-label="Keep awake indicator" style="display: none;"><span class="btn-icon" id="icon-keep-awake">&#9749;</span> <span class="keep-awake-label" id="label-keep-awake">Awake</span></button>
       <button class="icon-btn" id="btn-settings" title="Workbench settings" aria-label="Settings"></button>
       <button class="icon-btn" id="btn-toggle-inspector" title="Show or hide the task inspector (Ctrl+I)" aria-label="Toggle task inspector" aria-pressed="true"></button>
       <button class="icon-btn icon-btn-danger" id="btn-shutdown" title="Terminate all processes and close the workbench" aria-label="Shutdown workbench">Shutdown</button>
@@ -191,7 +192,11 @@
         <span class="meta-item"><span class="meta-label">MCP</span> <span id="term-mcp-status" class="meta-mcp">OFFLINE</span></span>
         <span class="meta-item"><span class="meta-label">Size</span> <span id="term-size">80x24</span></span>
         <span class="meta-item meta-grow"><span class="meta-label">CWD</span> <span id="term-cwd" class="meta-cwd">-</span></span>
-        <span class="meta-item" id="queue-info" title="Work queue for this terminal"><span class="meta-label">Queue</span> <span id="queue-info-text">-</span></span>
+        <span class="meta-item" id="queue-info" title="Work queue for this terminal">
+          <span class="meta-label">Queue</span>
+          <span id="queue-info-text">-</span>
+          <button class="btn btn-xs btn-primary-soft btn-pickup-next" id="btn-term-pickup" title="Type the next queued task into this terminal now (works with Auto-run off)" aria-label="Type next queued task into this terminal now" style="display: none;">Pick up next</button>
+        </span>
         <label class="meta-item auto-run" id="auto-run-wrap" title="When on, OrcheDev types the next queued task into this terminal whenever it is idle, and delivers reports and questions from workers it delegated to.">
           <input type="checkbox" class="switch" id="auto-run-toggle" role="switch" aria-label="Auto-run queue" />
           <span>Auto-run</span>
@@ -331,8 +336,9 @@
       <div class="modal-body">
         <div class="segmented sessions-filter-tabs" id="sessions-filter-tabs" role="tablist" aria-label="Filter sessions">
           <button class="filter-btn active" data-agent="all" id="btn-sessions-filter-all">All</button>
-          <button class="filter-btn" data-agent="claude" id="btn-sessions-filter-claude" title="Claude sessions, including any that delegated work to Gemini">Claude</button>
-          <button class="filter-btn" data-agent="gemini" id="btn-sessions-filter-gemini" title="Gemini used standalone, with no Claude session">Gemini (standalone)</button>
+          <button class="filter-btn" data-agent="claude" id="btn-sessions-filter-claude" title="Claude Code CLI sessions">Claude</button>
+          <button class="filter-btn" data-agent="gemini" id="btn-sessions-filter-gemini" title="Gemini CLI sessions">Gemini</button>
+          <button class="filter-btn" data-agent="codex" id="btn-sessions-filter-codex" title="Codex sessions" style="display:none;">Codex</button>
         </div>
         <div class="sessions-list" id="sessions-list-container">
           <div class="empty-state">No past sessions recorded yet.</div>
