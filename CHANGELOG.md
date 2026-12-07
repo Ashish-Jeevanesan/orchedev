@@ -2,6 +2,30 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Hibernate idle agents.** In Settings, "Hibernate idle agents after" (off by default; 15, 30 or 60 minutes) stops an agent terminal that has been idle with nothing waiting, which frees its memory. It wakes with the same conversation when a task or report arrives for it, or when you click its tab. A tab shows "Hibernating — click to wake" meanwhile.
+- **See each terminal's memory.** Hover over a terminal's tab to see how much memory it and its helper processes use. Activity notes when a terminal passes 1 GB and 2 GB. If a terminal runs out of memory, its tab says so, with a message telling you how to raise the limit. It is not restarted in a loop.
+- **Load only OrcheDev's tools in Claude terminals.** In Settings, "Load only OrcheDev's tools in agent terminals" (off by default) starts Claude without the MCP servers from your own Claude settings. That saves memory if you run local MCP servers.
+
+### Changed
+- **Sleep Mode runs Gemini in YOLO.** Sleep Mode now starts every Gemini terminal with `--approval-mode yolo`, so Gemini no longer stops at file-edit or shell prompts while you're away. Idle Gemini terminals restart right away with their conversation resumed, and busy ones switch when their current turn or task ends. Turning Sleep Mode off switches them back to normal approvals. Gemini tabs show a **YOLO** badge, and each switch is logged in Activity. Sleep Mode is still off at every start. **Risk:** while it is on, Gemini can edit any file in the workspace and run any command except those OrcheDev blocks (see Security).
+
+### Security
+- **Hard limits for Gemini, in every mode.** OrcheDev now starts Gemini with its own deny-rule policy, which Gemini enforces even in YOLO. It blocks:
+  - edits to `.env` files, `*.key`, `*.pem`, SSH keys and the `.git` folder;
+  - destructive commands such as `rm -rf`, `del /s`, `format`, `git push --force` and `curl … | sh`.
+
+### Fixed
+- **Codex terminals run as one process.** OrcheDev now starts Codex's own program directly, without its npm launcher, which saves a node process of about 50 MB per Codex terminal. This applies to Codex installed with npm.
+- **Gemini terminals use less memory.** Gemini now runs as one process with a 4 GB memory limit, instead of two processes allowed to grow to half your RAM. Change the limit, or turn it off, under Settings → "Node heap limit (Gemini & Node CLIs)". It applies to terminals started after the change. If Gemini restarts itself (for example after you sign in), OrcheDev starts it again in the same session.
+- **Gemini edit prompts with long diffs.** OrcheDev now finds the file name in Gemini's edit prompt even when the diff fills the screen. Before, an edit to an expected file in a delegated task could still wait for you, logged as "edit-target-not-parsed".
+- **Claude terminal drawn at half width.** After a restart, a resume or a workspace switch, the Claude terminal no longer draws at 80 columns with overlapping text and typing in the middle of the screen.
+- **Resuming a Gemini session no longer kills it.** Sessions marks the session a terminal is running as **Current** and hides empty ones. A session that has disappeared gives a clear message instead of stopping the terminal. If a resume still fails, the terminal starts fresh and tells you why.
+- **Claude terminals report working, waiting and idle again.** OrcheDev's Claude hooks failed on Windows when Claude Code ran them in PowerShell ("SessionStart:startup hook failed"). Activity was only guessed from the screen, and Claude's plan usage wasn't shown. The hooks now run without a shell, and the status line works in PowerShell, Git Bash and cmd.
+- **A second OrcheDev no longer cuts off the first one's tools.** Before, closing a second OrcheDev (or running the test suite) could delete the Gemini extension and Claude config files that a running OrcheDev's terminals use for their workbench tools. Each OrcheDev now keeps its own Claude files, and puts back another running OrcheDev's Gemini entry when it closes.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

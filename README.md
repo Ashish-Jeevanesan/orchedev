@@ -22,6 +22,13 @@ AI coding agents are powerful, but coordinating several of them safely is hard. 
 - **Independent review:** the delegating agent gets a report and can inspect the worker's changes.
 - **Local-first:** the server binds to loopback only, uses a per-session token, and keeps all data on your machine.
 
+## What's new in 0.7
+
+- **Hibernate idle agents.** Optionally stop agent terminals that sit idle, to free their memory. They wake with their conversation when work arrives or you click the tab.
+- **Lighter terminals.** Gemini runs as one process with a 4 GB memory limit, Codex runs without its Node launcher, and Claude can optionally load only OrcheDev's tools.
+- **Memory per terminal.** Hover over a tab to see how much memory that terminal uses. A terminal that runs out of memory says so.
+- **Sleep Mode runs Gemini in YOLO**, with OrcheDev's own deny rules still enforced.
+
 ## What's new in 0.6
 
 - **Stays awake while agents work.** Your computer won't idle-sleep while an agent is working or has queued work. The screen can still turn off or lock. Turn it off in Settings.
@@ -174,9 +181,18 @@ Each terminal has an **Auto-run** switch to pause automatic pickup. A delegating
 
 ## Sessions, Sleep Mode and Gemini approvals
 
-- **Sessions** lists past Claude Code and Gemini CLI conversations and resumes them with the CLI's own `--resume`. It first checks that cloud-synced transcript files are actually downloaded.
-- **Gemini approval policy:** safe shell prompts from Gemini are auto-approved and logged. Anything else is escalated to you, and the delegating agent sees that the task is blocked on your input.
-- **Sleep Mode** widens that auto-approval for unattended stretches. File edits and dangerous or untrusted commands still always wait for you. It is off at every start.
+- **Sessions** lists past Claude Code, Gemini CLI and Codex conversations and resumes them with the CLI's own `--resume`. It first checks that the session still exists, and it never offers to resume the session a terminal is already running.
+- **Gemini approval policy (Sleep Mode off):** Gemini runs with `--approval-mode default`. Safe shell prompts (read-only commands) are auto-approved and logged. A file edit is auto-approved only when it belongs to a task delegated to that terminal and the file is in the task's expected-file list. Anything else waits for you, and the delegating agent sees that the task is blocked on your input.
+- **Sleep Mode** is for unattended stretches, such as overnight. While it is on, every Gemini terminal runs with **`--approval-mode yolo`**: Gemini approves its own file edits and shell commands and never stops to ask.
+  - **When it switches:** idle Gemini terminals restart right away with their conversation resumed. A terminal that is working, or on a task, switches when it finishes. A prompt already waiting when you turn Sleep Mode on is approved once. Turning Sleep Mode off switches back the same way.
+  - **What you see:** Gemini tabs show a **YOLO** badge, and each switch is logged in Activity.
+  - **What is still blocked:** OrcheDev starts every Gemini terminal with its own deny-rule policy (`--policy`), which Gemini enforces even in yolo. It refuses:
+    - edits to `.env*`, `*.key`, `*.pem`, SSH keys (`id_rsa`, `id_ed25519`, ...) and anything in `.git/`;
+    - `rm -rf`, `del /s`, `rd /s`, `Remove-Item -Recurse`, `format <drive>:`, `shutdown`, `reg delete`, `git push --force`, `curl … | sh` and `sudo`.
+
+    Gemini itself also refuses edits outside the workspace folder.
+  - **The risk:** apart from those rules, nobody checks what Gemini does while Sleep Mode is on. It can change or delete any other file in the workspace and run any other command, including ones driven by content it read (a web page, a ticket, a file). Use it on work you can review afterwards, ideally in a git repository.
+  - Sleep Mode is off at every start.
 
 ## Appearance
 
@@ -190,6 +206,9 @@ Open **Settings** (the gear in the header) to choose:
 
 - **Tasks one terminal sends to another:** queue automatically, or ask you to approve each one. Tasks you create yourself always show the approval sheet.
 - **Memory limit:** 50% to 90% of RAM (70% by default). Above it, new terminals and queued tasks wait until memory frees up. Running agents are never stopped, and a banner offers to restart the terminal using the most memory.
+- **Node heap limit (Gemini & Node CLIs):** 2, 4 (default), 6 or 8 GB, or Off. Applies to terminals started after the change.
+- **Load only OrcheDev's tools in agent terminals:** starts Claude without the MCP servers from your own Claude settings (off by default).
+- **Hibernate idle agents after:** 15, 30 or 60 minutes, or Off (default). A hibernated terminal wakes with its conversation when work arrives or you click its tab.
 - **Gemini requests per day:** the daily allowance the Gemini usage estimate is measured against.
 - **Notifications** (browser only): system notifications for approvals. The desktop app always shows them.
 - **Updates** (desktop app): the installed version, and **Check for updates now**.
@@ -222,7 +241,8 @@ Some legacy suites (`tests/run_all_tests.js`, acceptance suites 3 and 4) drive h
 
 ## Safety principles
 
-- Native CLI permission prompts stay under your control. OrcheDev never types while a prompt is visible. Gemini auto-approval is narrowly scoped and logged, and Sleep Mode is an explicit, per-run choice.
+- Native CLI permission prompts stay under your control. OrcheDev never types while a prompt is visible. Gemini auto-approval is narrowly scoped and logged.
+- Sleep Mode is the one exception, and an explicit, per-run choice that is off at every start. It runs Gemini in yolo, so Gemini approves its own edits and commands. Only OrcheDev's deny rules still apply (secret and key files, `.git/`, destructive commands, edits outside the workspace). Every mode change is logged.
 - Agent-to-agent queueing without approval is a setting you can turn off. Work you create in the UI is always approved by you.
 - No hidden headless agent sessions in the normal workflow. Every agent runs in a terminal you can see.
 - Requesting cancellation is never assumed to mean that execution has stopped.
