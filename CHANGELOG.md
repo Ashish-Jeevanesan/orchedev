@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-07
 
 ### Added
 - **Hibernate idle agents.** In Settings, "Hibernate idle agents after" (off by default; 15, 30 or 60 minutes) stops an agent terminal that has been idle with nothing waiting, which frees its memory. It wakes with the same conversation when a task or report arrives for it, or when you click its tab. A tab shows "Hibernating — click to wake" meanwhile.
