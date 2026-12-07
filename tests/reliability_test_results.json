@@ -1,55 +1,55 @@
 {
-  "suiteElapsedMs": 162960,
-  "totalPassed": 8,
+  "suiteElapsedMs": 155087,
+  "totalPassed": 7,
   "totalTests": 8,
   "results": [
     {
       "file": "test_01_sequential.js",
       "passed": true,
       "code": 0,
-      "elapsedMs": 46055
+      "elapsedMs": 45321
     },
     {
       "file": "test_02_invalid_response.js",
       "passed": true,
       "code": 0,
-      "elapsedMs": 44731
+      "elapsedMs": 41951
     },
     {
       "file": "test_03_gemini_early_exit.js",
       "passed": true,
       "code": 0,
-      "elapsedMs": 40753
+      "elapsedMs": 38160
     },
     {
       "file": "test_04_request_timeout.js",
-      "passed": true,
-      "code": 0,
-      "elapsedMs": 15613
+      "passed": false,
+      "code": 1,
+      "elapsedMs": 19951
     },
     {
       "file": "test_05_malformed_ndjson.js",
       "passed": true,
       "code": 0,
-      "elapsedMs": 220
+      "elapsedMs": 207
     },
     {
       "file": "test_06_claude_early_exit.js",
       "passed": true,
       "code": 0,
-      "elapsedMs": 657
+      "elapsedMs": 654
     },
     {
       "file": "test_07_duplicate_late_response.js",
       "passed": true,
       "code": 0,
-      "elapsedMs": 248
+      "elapsedMs": 246
     },
     {
       "file": "test_08_cleanup_after_failure.js",
       "passed": true,
       "code": 0,
-      "elapsedMs": 14674
+      "elapsedMs": 8592
     }
   ]
 }

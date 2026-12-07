@@ -551,6 +551,13 @@ export class TerminalViewController {
     this._renderActiveMcpMeta();
     this._renderQueueMeta();
 
+    if (activeSess.hibernating) {
+      fetch(`/api/terminals/${encodeURIComponent(id)}/wake`, {
+        method: 'POST',
+        headers: { 'X-Session-Token': this.token || '' }
+      }).catch(() => {});
+    }
+
     document.getElementById(`tab-${id}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 
     // 4. Safe resize calculation: call fitAddon ONLY after layout renders with non-zero dimensions
@@ -569,6 +576,7 @@ export class TerminalViewController {
           }
         } catch (e) {}
       }
+      this._sendSessionResize(activeSess);
       activeSess.term.focus();
     });
 
@@ -654,6 +662,26 @@ export class TerminalViewController {
     metaMcp.textContent = peer ? peer.status : 'OFFLINE';
   }
 
+  _sendSessionResize(sess) {
+    if (!sess || !sess.term) return;
+    const container = sess.containerId ? document.getElementById(sess.containerId) : null;
+    if (container && container.clientWidth > 0 && container.clientHeight > 0 && sess.fitAddon) {
+      try {
+        sess.fitAddon.fit();
+      } catch (e) {}
+    }
+    if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
+      sess.ws.send(JSON.stringify({
+        type: 'resize',
+        cols: sess.term.cols,
+        rows: sess.term.rows
+      }));
+    }
+    if (this.activeTab === sess.id && this.sizeEl) {
+      this.sizeEl.textContent = `${sess.term.cols}x${sess.term.rows}`;
+    }
+  }
+
   connect(id) {
     const sess = this.sessions[id];
     if (!sess || sess.closing) return;
@@ -711,6 +739,10 @@ export class TerminalViewController {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === 'output' && msg.data) {
+          if (!sess.isRunning) {
+            sess.isRunning = true;
+            this._sendSessionResize(sess);
+          }
           writeOutput(msg.data);
         } else if (msg.type === 'exit') {
           sess.term.writeln(`\r\n\x1b[33m[Process exited with code ${msg.exitCode}]\x1b[0m\r\n`);
@@ -774,9 +806,15 @@ export class TerminalViewController {
         const pillLabel = document.getElementById(`pill-${id}`)?.querySelector?.('.pill-label');
         if (pillLabel && pillLabel.textContent !== displayName) pillLabel.textContent = displayName;
       }
+      const previousPid = sess.pid;
+      const wasRunning = sess.isRunning;
       sess.isRunning = (status.status === 'RUNNING');
       sess.pid = status.pid;
       sess.cwd = status.cwd;
+
+      if (sess.isRunning && (status.pid !== previousPid || !wasRunning)) {
+        this._sendSessionResize(sess);
+      }
 
       if (this.activeTab === id) {
         this.pidEl.textContent = status.pid || '-';
@@ -790,11 +828,21 @@ export class TerminalViewController {
         tabBadge.className = `badge badge-sm ${status.status === 'RUNNING' ? 'badge-success' : 'badge-outline'}`;
       }
 
+      this._renderApprovalModeBadge(id, status);
+      this._renderOutOfMemoryBadge(id, status);
+      this._renderHibernateBadge(id, status);
+      this._renderTabActivity(id);
+
       // Dynamic tab status dot
       const dot = document.getElementById(`tab-dot-${id}`);
       if (dot) {
-        dot.className = `status-dot-sm ${String(status.status || '').toLowerCase()}`;
-        dot.title = `PTY: ${status.status}${status.pid ? ` (PID ${status.pid})` : ''}`;
+        if (status.hibernating) {
+          dot.className = 'status-dot-sm hibernating';
+          dot.title = 'PTY: HIBERNATING';
+        } else {
+          dot.className = `status-dot-sm ${String(status.status || '').toLowerCase()}`;
+          dot.title = `PTY: ${status.status}${status.pid ? ` (PID ${status.pid})` : ''}`;
+        }
       }
 
       // Header pill (primary sessions only)
@@ -808,6 +856,63 @@ export class TerminalViewController {
 
     this._renderQueueMeta();
     this._emitAgentsChanged();
+  }
+
+  /** "YOLO" badge on a Gemini tab while that terminal runs with --approval-mode yolo (BUG-019). */
+  _renderApprovalModeBadge(id, status) {
+    const tab = document.getElementById(`tab-${id}`);
+    if (!tab) return;
+    const yolo = status && status.status === 'RUNNING' && status.approvalMode === 'yolo';
+    let badge = document.getElementById(`yolo-badge-${id}`);
+    if (!badge) {
+      if (!yolo) return;
+      badge = document.createElement('span');
+      badge.id = `yolo-badge-${id}`;
+      badge.className = 'badge badge-xs badge-warning yolo-badge';
+      badge.textContent = 'YOLO';
+      badge.title = 'Sleep Mode: Gemini approves everything (YOLO). OrcheDev\'s guard rules still block .env/key files, the .git folder and destructive commands.';
+      const close = tab.querySelector('.tab-close');
+      if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
+    }
+    badge.hidden = !yolo;
+  }
+
+  /** "OOM" badge on a tab while that terminal exited due to out-of-memory. */
+  _renderOutOfMemoryBadge(id, status) {
+    const tab = document.getElementById(`tab-${id}`);
+    if (!tab) return;
+    const isOom = !!(status && status.outOfMemory);
+    let badge = document.getElementById(`oom-badge-${id}`);
+    if (!badge) {
+      if (!isOom) return;
+      badge = document.createElement('span');
+      badge.id = `oom-badge-${id}`;
+      badge.className = 'badge badge-xs badge-danger oom-badge';
+      badge.textContent = 'OOM';
+      badge.title = 'Out of memory: process exceeded its memory heap cap. Raise it in Settings.';
+      const close = tab.querySelector('.tab-close');
+      if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
+    }
+    badge.hidden = !isOom;
+  }
+
+  /** "HIBERNATING" badge on a tab while that terminal is hibernating. */
+  _renderHibernateBadge(id, status) {
+    const tab = document.getElementById(`tab-${id}`);
+    if (!tab) return;
+    const isHib = !!(status && status.hibernating);
+    let badge = document.getElementById(`hibernate-badge-${id}`);
+    if (!badge) {
+      if (!isHib) return;
+      badge = document.createElement('span');
+      badge.id = `hibernate-badge-${id}`;
+      badge.className = 'badge badge-xs badge-secondary hibernate-badge';
+      badge.textContent = 'HIBERNATING';
+      badge.title = 'Hibernating: terminal stopped to free memory. Click tab or send work to wake.';
+      const close = tab.querySelector('.tab-close');
+      if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
+    }
+    badge.hidden = !isHib;
   }
 
   /** Activity per terminal from the server: { id: { state, reason, since } }. */
@@ -862,6 +967,12 @@ export class TerminalViewController {
   _renderTabActivity(id) {
     const btn = typeof document !== 'undefined' ? document.getElementById(`tab-${id}`) : null;
     if (!btn) return;
+    const sess = this.sessions[id];
+    if (sess && sess.hibernating) {
+      btn.title = 'Hibernating — click to wake';
+      btn.setAttribute('aria-description', 'Hibernating — click to wake');
+      return;
+    }
     const a = (this.activity || {})[id] || { state: 'stopped', reason: 'Not started' };
     const state = ['working', 'waiting', 'idle', 'stopped'].includes(a.state) ? a.state : 'idle';
     for (const s of ['working', 'waiting', 'idle', 'stopped']) btn.classList.toggle(`act-${s}`, s === state);
@@ -874,6 +985,10 @@ export class TerminalViewController {
     if (a.reason && a.reason !== headline && a.reason !== 'Idle') lines.push(a.reason);
     if (a.since && state !== 'stopped') lines.push(`Since ${new Date(a.since).toLocaleTimeString()}`);
     if (ctx && ctx.pct !== null && ctx.pct !== undefined) lines.push(`Context window: ${Math.round(ctx.pct)}% used`);
+    if (sess?.memory && sess.memory.memoryMb !== undefined) {
+      const procCount = sess.memory.processCount || 1;
+      lines.push(`Memory: ${sess.memory.memoryMb} MB (${procCount} process${procCount === 1 ? '' : 'es'})`);
+    }
     btn.title = lines.join('\n');
     btn.setAttribute('aria-description', lines.join('. '));
   }
@@ -914,7 +1029,7 @@ export class TerminalViewController {
     const sess = this.sessions[id];
     if (sess && sess.term) {
       sess.term.reset();
-      if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
+      if (sess.isRunning && sess.ws && sess.ws.readyState === WebSocket.OPEN) {
         sess.ws.send(JSON.stringify({ type: 'input', data: '\x0c' }));
       }
       this._scrollToBottomAndFollow(sess);
@@ -981,7 +1096,8 @@ export class TerminalViewController {
         icon: 'rotate-cw'
       });
       if (confirmed) {
-        this.clearBuffer(id);
+        const sess = this.sessions[id];
+        if (sess?.term) sess.term.reset();
         this._callTermAction(id, 'restart');
       }
     });
@@ -1021,6 +1137,7 @@ export class TerminalViewController {
               } else if (typeof prevViewportY === 'number') {
                 sess.term.scrollToLine(prevViewportY);
               }
+              this._sendSessionResize(sess);
             } catch (e) {}
           });
         }
@@ -1051,7 +1168,7 @@ export class TerminalViewController {
       } else if (action === 'clear') {
         if (sess && sess.term) {
           sess.term.reset();
-          if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
+          if (sess.isRunning && sess.ws && sess.ws.readyState === WebSocket.OPEN) {
             sess.ws.send(JSON.stringify({ type: 'input', data: '\x0c' }));
           }
           this._scrollToBottomAndFollow(sess);

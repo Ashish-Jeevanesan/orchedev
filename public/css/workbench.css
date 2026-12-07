@@ -1431,6 +1431,11 @@ body.is-resizing .term-instance-container {
   background: var(--warning);
 }
 
+.status-dot-sm.hibernating {
+  background: var(--text-tertiary, #8e8e93);
+  box-shadow: none;
+}
+
 .badge.mcp-mini {
   height: 16px;
   padding: 0 5px;
@@ -2825,6 +2830,15 @@ body.no-transition *::after {
 
 /* ───────────────────────────── 14. Work queue ───────────────────────────── */
 .queue-badge[hidden] {
+  display: none !important;
+}
+
+/* BUG-019: Gemini running with --approval-mode yolo (Sleep Mode) */
+.yolo-badge {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.yolo-badge[hidden] {
   display: none !important;
 }
 

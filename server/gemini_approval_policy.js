@@ -123,7 +123,10 @@ const SENSITIVE_FILE_PATTERNS = [
 // box must sit directly above the question. The header is searched only above that box,
 // so text inside a diff or a command (which an agent controls) can never pose as the header.
 
-const BORDER_ONLY = /^[\s─━═┄┈╌╭╮╰╯┌┐└┘┏┓┗┛│┃║]*$/;
+// Enough for a full-screen prompt on a large terminal (e.g. 250 columns x 100 rows).
+const MAX_PROMPT_LOOKBACK = 40000;
+
+const BORDER_ONLY =/^[\s─━═┄┈╌╭╮╰╯┌┐└┘┏┓┗┛│┃║]*$/;
 
 function unbox(line) {
   return line.replace(/^[\s│┃║]+/, '').replace(/[\s│┃║]+$/, '');
@@ -147,7 +150,14 @@ function splitPromptRegion(pre) {
   }
   if (top === -1) return { body: null, header: lines };
   const body = lines.slice(top + 1, bottom).map(unbox).filter(l => l !== '');
-  return { body, header: lines.slice(0, top) };
+  // The header belongs to this prompt only if it sits inside the same outer tool box: stop
+  // at that box's top border (a border line that is not itself inside a box). Without one
+  // (older builds), everything above the body box is searched, nearest line first.
+  let outerTop = -1;
+  for (let j = top - 1; j >= 0; j--) {
+    if (/^\s*[╭┌┏]/.test(lines[j]) && BORDER_ONLY.test(lines[j])) { outerTop = j; break; }
+  }
+  return { body, header: lines.slice(outerTop + 1, top) };
 }
 
 function lastHeaderMatch(headerLines, regex) {
@@ -177,7 +187,8 @@ function extractRequestedCommand(pre) {
 function extractEditTarget(pre) {
   const { header } = splitPromptRegion(pre);
   const m = lastHeaderMatch(header, /\b(?:Edit|WriteFile)\s{1,4}(?:Create\s+|Writing to\s+|No file changes to\s+)?(.+?)(?::\s.*)?$/);
-  if (m) return m[1].trim().replace(/^["']|["']$/g, '');
+  // With several edits queued, Gemini 0.72 adds a right-aligned "1 of 2" to the header line.
+  if (m) return m[1].replace(/\s{2,}\d+\s+of\s+\d+\s*$/, '').trim().replace(/^["']|["']$/g, '');
   const legacy = lastHeaderMatch(header, /Target:\s*["']?([^"']+)["']?$/i);
   return legacy ? legacy[1].trim() : null;
 }
@@ -293,8 +304,10 @@ export function evaluate(promptText, context = {}) {
 
   // The snapshot is a rolling window of recent output, so it can still hold prompts that
   // were already answered. Only the newest prompt counts: the one whose question appears
-  // last. Its region runs from the end of the previous question (or at most 4000 chars
-  // back) to the end of the snapshot.
+  // last. Its region runs from the end of the previous question (or at most
+  // MAX_PROMPT_LOOKBACK chars back) to the end of the snapshot. A long diff fills the whole
+  // screen: in Gemini 0.72 at 169x59 the "Edit <file>" header sits ~8,200 characters above
+  // the question (BUG-019), so the window must cover a full screen.
   const QUESTIONS = [
     { type: 'edit', re: /Apply this change\?/g },
     { type: 'shell', re: /Allow execution of/g },
@@ -308,7 +321,7 @@ export function evaluate(promptText, context = {}) {
   hits.sort((a, b) => a.idx - b.idx);
   const latest = hits[hits.length - 1];
   const previous = hits.length > 1 ? hits[hits.length - 2] : null;
-  const start = Math.max(previous ? previous.end : 0, latest.idx - 4000);
+  const start = Math.max(previous ? previous.end : 0, latest.idx - MAX_PROMPT_LOOKBACK);
   const pre = stripped.slice(start, latest.idx);
   const post = stripped.slice(latest.idx);
   const region = { pre, post, all: pre + post };

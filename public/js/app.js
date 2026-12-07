@@ -227,6 +227,10 @@ class WorkbenchApp {
           this.terminalView.updateActivity(msg.payload);
         } else if (msg.type === 'usage_status') {
           this._applyUsage(msg.payload);
+        } else if (msg.type === 'toast') {
+          if (msg.payload && msg.payload.message) {
+            this.activityView.toast(msg.payload.message, msg.payload.type || 'info');
+          }
         } else if (msg.type === 'dispatch_status') {
           this._applyQueueStatus(msg.payload);
         } else if (msg.type === 'settings_changed') {
@@ -367,6 +371,44 @@ class WorkbenchApp {
           options: [50, 60, 70, 80, 90].map(n => ({ value: String(n), label: `${n}%${n === 70 ? ' (default)' : ''}` })),
           help: 'Above this, OrcheDev pauses new terminals and queued tasks until memory frees up. Running agents are never stopped.'
         },
+        {
+          name: 'nodeHeapMb',
+          label: 'Node heap limit (Gemini & Node CLIs)',
+          type: 'select',
+          value: String(s.nodeHeapMb !== undefined ? s.nodeHeapMb : 4096),
+          options: [
+            { value: '4096', label: '4 GB (4096 MB, default)' },
+            { value: '2048', label: '2 GB (2048 MB)' },
+            { value: '6144', label: '6 GB (6144 MB)' },
+            { value: '8192', label: '8 GB (8192 MB)' },
+            { value: '0', label: 'Off' }
+          ],
+          help: 'Heap limit for Gemini and other Node-based agent terminals. Applies to terminals started after you change it. Off lets the CLI decide (Gemini then uses half your RAM).'
+        },
+        {
+          name: 'strictMcp',
+          label: "Load only OrcheDev's tools in agent terminals",
+          type: 'select',
+          value: s.strictMcp ? 'on' : 'off',
+          options: [
+            { value: 'off', label: 'Off (load your own MCP servers too, default)' },
+            { value: 'on', label: "On (load only OrcheDev's tools)" }
+          ],
+          help: "Claude terminals load only OrcheDev's tools, not the MCP servers from your own Claude settings. Saves about 7 MB per Claude terminal (more if you have local MCP servers). Applies to terminals started after you change it."
+        },
+        {
+          name: 'hibernateMinutes',
+          label: 'Hibernate idle agents after',
+          type: 'select',
+          value: String(s.hibernateMinutes || 0),
+          options: [
+            { value: '0', label: 'Off (default)' },
+            { value: '15', label: '15 minutes' },
+            { value: '30', label: '30 minutes' },
+            { value: '60', label: '1 hour (60 minutes)' }
+          ],
+          help: 'Stops an idle agent terminal to free its memory and wakes it with its conversation when work arrives or you click its tab. Applies from now on.'
+        },
         // The desktop app always shows approvals as system notifications (server/os_notifier.js);
         // in a browser they need the browser's permission, so the choice is offered there only.
         // The dialog has no checkbox type, hence a select.
@@ -422,7 +464,10 @@ class WorkbenchApp {
           agentApproval: values.agentApproval,
           ...(values.keepAwake !== undefined ? { keepAwake: values.keepAwake === 'on' } : {}),
           ...(String(values.geminiDailyLimit || '').trim() ? { geminiDailyLimit: Number(String(values.geminiDailyLimit).trim()) } : {}),
-          ...(String(values.maxRamPct || '').trim() ? { maxRamPct: Number(String(values.maxRamPct).trim()) } : {})
+          ...(String(values.maxRamPct || '').trim() ? { maxRamPct: Number(String(values.maxRamPct).trim()) } : {}),
+          ...(values.nodeHeapMb !== undefined ? { nodeHeapMb: Number(values.nodeHeapMb) } : {}),
+          ...(values.strictMcp !== undefined ? { strictMcp: values.strictMcp === 'on' } : {}),
+          ...(values.hibernateMinutes !== undefined ? { hibernateMinutes: Number(values.hibernateMinutes) } : {})
         })
       });
       const data = await res.json();
@@ -677,8 +722,9 @@ class WorkbenchApp {
       });
     }
 
-    // 6. Gemini Sleep Mode toggle (auto-approve all of Gemini's own shell prompts while
-    // unattended; file edits and dangerous/untrusted commands still always escalate).
+    // 6. Gemini Sleep Mode toggle (BUG-019): on runs every Gemini terminal with
+    // --approval-mode yolo, off with default. Idle Gemini terminals restart with their
+    // session resumed; busy ones switch when their turn ends.
     const sleepModeBtn = document.getElementById('btn-gemini-sleep-mode');
     if (sleepModeBtn) {
       sleepModeBtn.addEventListener('click', async () => {
@@ -686,7 +732,7 @@ class WorkbenchApp {
         if (turningOn) {
           const confirmed = await dialogService.confirm({
             title: 'Enable Gemini Sleep Mode?',
-            message: 'Gemini will auto-approve its own shell-execution prompts without waiting for you — for unattended use (e.g. overnight). File edits, and any command flagged dangerous or carrying untrusted input, will still stop and wait for you. Every approval is logged to the Activity Feed and logs/workbench.log.',
+            message: 'Gemini approves everything (YOLO) while Sleep Mode is on: file edits and shell commands run without asking you, for unattended use (e.g. overnight). OrcheDev still blocks edits to .env, *.key, *.pem, SSH keys and the .git folder, edits outside the workspace, and destructive commands such as rm -rf, del /s, format and git push --force. Anything else Gemini decides to do will run. Idle Gemini terminals restart now with their conversation resumed; busy ones switch when their current turn ends. Mode changes are logged to the Activity Feed.',
             confirmText: 'Enable Sleep Mode',
             icon: 'alert-triangle'
           });
@@ -883,6 +929,9 @@ class WorkbenchApp {
     btn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
     const label = document.getElementById('sleep-mode-label');
     if (label) label.textContent = `Sleep Mode: ${enabled ? 'ON' : 'OFF'}`;
+    btn.title = enabled
+      ? 'Sleep Mode is ON. Gemini approves everything (YOLO) while Sleep Mode is on. OrcheDev still blocks .env/key/pem files, SSH keys, the .git folder, edits outside the workspace and destructive commands (rm -rf, del /s, format, git push --force, curl | sh). Click to turn off.'
+      : 'Sleep Mode is OFF. Turn it on for unattended work: Gemini approves everything (YOLO) while Sleep Mode is on.';
   }
 }
 

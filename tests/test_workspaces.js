@@ -226,12 +226,15 @@ async function run() {
 
     const serverDbPath = path.join(tmpRoot, 'server_test.db');
     const wsFolder = path.join(tmpRoot, 'my-project');
+    const tmpHome = path.join(tmpRoot, 'home');
     fs.mkdirSync(wsFolder, { recursive: true });
+    fs.mkdirSync(tmpHome, { recursive: true });
 
     const serverBlank = new WorkbenchServer({
       cwd: tmpRoot,
       dbPath: serverDbPath,
-      blankStart: true
+      blankStart: true,
+      homeDir: tmpHome
     });
     const { port: portBlank, sessionToken: tokenBlank } = await serverBlank.start();
 
@@ -519,7 +522,8 @@ async function run() {
 
     const defaultServer = new WorkbenchServer({
       cwd: tmpRoot,
-      blankStart: false
+      blankStart: false,
+      homeDir: tmpHome
     });
     const { port: portDef, sessionToken: tokenDef } = await defaultServer.start();
 

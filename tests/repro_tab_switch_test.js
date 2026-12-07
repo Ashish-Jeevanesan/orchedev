@@ -3,12 +3,14 @@
 
 import { WorkbenchServer } from '../server/server.js';
 import { WebSocket } from 'ws';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
 async function reproduce() {
   console.log('[REPRO] Starting WorkbenchServer for Tab Switch / Reconnect Test...');
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('repro_tab_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
 
   console.log(`[REPRO] Server running on port ${port}`);
@@ -79,6 +81,7 @@ async function reproduce() {
 
   ws2.close();
   await server.shutdown();
+  cleanup();
 
   console.log('\n[REPRO RESULT]');
   console.log(`WebSocket 2 received any data: ${ws2ReceivedAnyData}`);

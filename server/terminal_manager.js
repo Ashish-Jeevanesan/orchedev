@@ -6,10 +6,18 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
+import net from 'net';
 import { execSync } from 'child_process';
 import pty from '@homebridge/node-pty-prebuilt-multiarch';
 import { ProcessManager } from '../core/process_manager.js';
 import { logger } from './logger.js';
+import { buildGeminiGuardPolicy, GEMINI_APPROVAL_MODES } from './gemini_guard_policy.js';
+import { queryProcessTable, sumProcessTree } from './resource_guard.js';
+import { PROMPT_GUARD } from './work_dispatcher.js';
+import { TERMINAL_STATES } from './intercom_service.js';
+
+// Gemini CLI's RELAUNCH_EXIT_CODE (bundle chunk, 0.72): "start me again" for its relaunch parent.
+const GEMINI_RELAUNCH_EXIT_CODE = 199;
 import {
   TerminalProfileStore,
   PRIMARY_TERMINALS,
@@ -65,11 +73,25 @@ function tomlString(value) {
 }
 
 export class TerminalManager {
-  constructor({ cwd, profileStore = null, profileStorePath = null, store = null, geminiSettingsPath = null, homeDir = null } = {}) {
+  constructor({ cwd, profileStore = null, profileStorePath = null, store = null, geminiSettingsPath = null, homeDir = null, nodeHeapMb = null, strictMcp = null, hibernateMinutes = null } = {}) {
     this.cwd = cwd;
     this.homeDir = homeDir || os.homedir();
     this.projectCwd = cwd;
     this.terminals = new Map(); // id -> terminalRecord (live process state)
+    this._lastSize = new Map(); // id -> { cols: number, rows: number } (last known client size)
+    this._nodeHeapMbOverride = nodeHeapMb;
+    this._strictMcpOverride = strictMcp;
+    this._hibernateMinutesOverride = hibernateMinutes;
+    this._hibernating = new Map(); // BUG-021 Phase 3: id -> { hibernatedAt, cliSessionId, cwd, freedMb, name }
+    this._idleSince = new Map(); // id -> timestamp when idle conditions first held
+    this._hibernateListeners = new Set();
+    this._wakeListeners = new Set();
+    this._hibernateCheckTimer = null;
+    this.intercom = null;
+    this.activity = null;
+    // Gemini's --approval-mode for every Gemini terminal started from now on (BUG-019):
+    // 'yolo' while Sleep Mode is on, 'default' otherwise. Set by the server's Sleep Mode toggle.
+    this.geminiApprovalMode = 'default';
     this.workbenchPort = null;
     this.sessionToken = null;
     this.generatedFiles = new Set();
@@ -94,7 +116,19 @@ export class TerminalManager {
     this._globalExitListeners = new Set();
     this._instanceCreatedListeners = new Set();
     this._anyOutputListeners = new Set();
+    this._resumeFailureListeners = new Set();
     this._geminiServerNamesWritten = new Set();
+    // BUG-020: entries of another OrcheDev server that this one overwrote in the shared Gemini
+    // extension (serverName -> entry). Put back on cleanup instead of deleting the extension.
+    this._displacedGeminiEntries = new Map();
+    this._geminiRelaunchTimes = new Map(); // BUG-021: id -> recent exit-199 relaunch times
+    this._terminalMemory = new Map(); // BUG-021: id -> { memoryMb, processCount, sampledAt }
+    this._memoryThresholdState = new Map(); // BUG-021: id -> { crossed1Gb: boolean, crossed2Gb: boolean }
+    this._onMemoryCrossingListeners = new Set();
+    this._outOfMemoryTerminals = new Map(); // BUG-021: id -> { detectedAt, capMb }
+    this._oomListeners = new Set();
+    this._memorySamplerTimer = null;
+    this.processLister = null;
     for (const [id, def] of Object.entries(PRIMARY_TERMINALS)) {
       const profile = this.profileStore.get(def.profileId);
       const name = this._storedPrimaryName(id) || PRIMARY_DEFAULT_NAMES[id] || def.label;
@@ -358,6 +392,12 @@ export class TerminalManager {
     }
   }
 
+  onResumeFailure(listener) {
+    if (typeof listener === 'function') {
+      this._resumeFailureListeners.add(listener);
+    }
+  }
+
   // True if no PTY output has been received for this terminal in the last quietMs.
   // Used to avoid injecting synthetic input while the agent is mid-output.
   isIdle(id, quietMs = 500) {
@@ -381,7 +421,9 @@ export class TerminalManager {
     if (!listeners || listeners.size === 0) return; // nothing to assemble a buffer for
 
     w.buffer += chunk;
-    const MAX_WATCH_BYTES = 8192;
+    // Big enough to hold a whole redrawn screen with its colour codes: a Gemini edit prompt
+    // with a long diff puts its "Edit <file>" header well over 8 KB before the question (BUG-019).
+    const MAX_WATCH_BYTES = 65536;
     if (w.buffer.length > MAX_WATCH_BYTES) {
       w.buffer = w.buffer.slice(-MAX_WATCH_BYTES);
     }
@@ -499,6 +541,7 @@ export class TerminalManager {
     }
     await this.terminate(id);
     this.terminals.delete(id);
+    this._lastSize.delete(id);
     this.activeInstanceIds.delete(id);
     this.instances.delete(id);
     if (this.store) {
@@ -539,21 +582,67 @@ export class TerminalManager {
 
   // Claude MCP configs live in the OS temp dir (never inside the project folder, which
   // may be synced between machines) -- one file per Claude terminal instance.
-  _claudeConfigPath(id) {
-    const fileName = id === 'claude' ? 'orchedev_claude_mcp_config.json' : `orchedev_claude_mcp_config_${id}.json`;
+  // BUG-020: the name carries this server's port, so two OrcheDev servers (the desktop app
+  // and a dev copy or a test run) never write, restore or delete each other's files.
+  _claudeTempFile(prefix, id) {
+    const port = this.workbenchPort || 'noport';
+    const fileName = id === 'claude' ? `${prefix}_${port}.json` : `${prefix}_${id}_${port}.json`;
     return path.join(os.tmpdir(), fileName);
+  }
+
+  _claudeConfigPath(id) {
+    return this._claudeTempFile('orchedev_claude_mcp_config', id);
   }
 
   _claudeSettingsPath(id) {
-    const fileName = id === 'claude' ? 'orchedev_claude_settings.json' : `orchedev_claude_settings_${id}.json`;
-    return path.join(os.tmpdir(), fileName);
+    return this._claudeTempFile('orchedev_claude_settings', id);
   }
 
-  /** Command line for the activity/usage relay (forward slashes: safe in bash, cmd and PowerShell). */
-  _hookCommand(id, extra) {
-    const q = (p) => `"${String(p).replace(/\\/g, '/')}"`;
+  /** Arguments for the activity/usage relay script (agent_hook.mjs). */
+  _hookArgs(id, extra) {
     const script = path.join(__serverDir, 'hooks', 'agent_hook.mjs');
-    return `${q(process.execPath)} ${q(script)} --agent ${id} --port ${this.workbenchPort} --token ${this.sessionToken} ${extra}`;
+    return [script, '--agent', id, '--port', String(this.workbenchPort), '--token', this.sessionToken, ...extra];
+  }
+
+  /**
+   * BUG-022: a Claude hook in exec form (command + args). Claude Code starts node directly,
+   * with no shell. The shell form broke because Claude Code runs hook commands in PowerShell
+   * on Windows when it does not use Git Bash, and PowerShell cannot parse
+   * `"C:/.../node.exe" "script"` (a quoted path followed by another string).
+   */
+  _hookHandler(id, extra) {
+    return { type: 'command', command: process.execPath, args: this._hookArgs(id, extra), timeout: 5 };
+  }
+
+  /**
+   * Node's path for a shell command line that Git Bash, PowerShell and cmd all parse the same
+   * way: unquoted, forward slashes. A quoted first word is what PowerShell cannot run. A path
+   * with spaces uses its 8.3 short name when Windows has one; otherwise null.
+   */
+  _shellSafeNodePath() {
+    if (this._shellSafeNode !== undefined) return this._shellSafeNode;
+    let p = process.execPath;
+    if (/\s/.test(p) && process.platform === 'win32') {
+      try {
+        const out = execSync(`cmd /d /c for %I in ("${p}") do @echo %~sI`, { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim();
+        if (out && !/\s/.test(out) && fs.existsSync(out)) p = out;
+      } catch (e) {}
+    }
+    this._shellSafeNode = /\s/.test(p) ? null : p.replace(/\\/g, '/');
+    return this._shellSafeNode;
+  }
+
+  /**
+   * Command line for the statusLine relay. Claude Code has no exec form for the statusLine and
+   * runs it in Git Bash or PowerShell, so the first word must not be a quoted path (BUG-022).
+   */
+  _statusLineCommand(id) {
+    const q = (a) => (/^[\w./:=-]+$/.test(a) ? a : `"${String(a).replace(/\\/g, '/')}"`);
+    const args = this._hookArgs(id, ['--statusline']).map(q).join(' ');
+    const node = this._shellSafeNodePath();
+    if (node) return `${node} ${args}`;
+    logger.warn('TERMINAL:STATUSLINE_PATH_SPACES', `Node path has spaces and no short name; the Claude status line relay may not run in PowerShell: ${process.execPath}`);
+    return `"${process.execPath.replace(/\\/g, '/')}" ${args}`;
   }
 
   /**
@@ -563,8 +652,8 @@ export class TerminalManager {
    */
   _writeClaudeSettings(id) {
     const settingsPath = this._claudeSettingsPath(id);
-    const hook = (event) => [{ hooks: [{ type: 'command', command: this._hookCommand(id, `--event ${event}`), timeout: 5 }] }];
-    const toolHook = (event) => [{ matcher: '*', hooks: [{ type: 'command', command: this._hookCommand(id, `--event ${event}`), timeout: 5 }] }];
+    const hook = (event) => [{ hooks: [this._hookHandler(id, ['--event', event])] }];
+    const toolHook = (event) => [{ matcher: '*', hooks: [this._hookHandler(id, ['--event', event])] }];
     const settings = {
       hooks: {
         SessionStart: hook('SessionStart'),
@@ -574,12 +663,34 @@ export class TerminalManager {
         Notification: hook('Notification'),
         Stop: hook('Stop')
       },
-      statusLine: { type: 'command', command: this._hookCommand(id, '--statusline'), padding: 0 }
+      statusLine: { type: 'command', command: this._statusLineCommand(id), padding: 0 }
     };
     this._rememberConfigFile(settingsPath);
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
     this.generatedFiles.add(settingsPath);
     return settingsPath;
+  }
+
+  setGeminiApprovalMode(mode) {
+    if (!GEMINI_APPROVAL_MODES.includes(mode)) throw new Error(`Unknown Gemini approval mode '${mode}'`);
+    this.geminiApprovalMode = mode;
+  }
+
+  _geminiPolicyPath() {
+    return path.join(os.tmpdir(), 'orchedev_gemini_guard_policy.toml');
+  }
+
+  /** Writes OrcheDev's deny-rule policy for Gemini (see gemini_guard_policy.js). Returns its path, or null. */
+  _writeGeminiPolicy() {
+    const policyPath = this._geminiPolicyPath();
+    try {
+      fs.writeFileSync(policyPath, buildGeminiGuardPolicy(), 'utf8');
+      this.generatedFiles.add(policyPath);
+      return policyPath;
+    } catch (err) {
+      logger.error('TERMINAL:GEMINI_POLICY_ERROR', `Failed to write Gemini guard policy: ${err.message}`, { error: err.message });
+      return null;
+    }
   }
 
   _geminiServerName(id) {
@@ -596,6 +707,399 @@ export class TerminalManager {
     }
   }
 
+  getNodeHeapMb() {
+    if (this._nodeHeapMbOverride !== null && this._nodeHeapMbOverride !== undefined) {
+      const n = Number(this._nodeHeapMbOverride);
+      return [0, 2048, 4096, 6144, 8192].includes(n) ? n : 4096;
+    }
+    const raw = this.store ? this.store.getSetting('resources.nodeHeapMb', 4096) : 4096;
+    const n = Number(raw);
+    return [0, 2048, 4096, 6144, 8192].includes(n) ? n : 4096;
+  }
+
+  setNodeHeapMb(mb) {
+    const n = Math.round(Number(mb));
+    if (![0, 2048, 4096, 6144, 8192].includes(n)) {
+      throw new Error('nodeHeapMb must be 0, 2048, 4096, 6144, or 8192');
+    }
+    if (this.store) {
+      this.store.setSetting('resources.nodeHeapMb', n);
+    } else {
+      this._nodeHeapMbOverride = n;
+    }
+    return n;
+  }
+
+  getStrictMcp() {
+    if (this._strictMcpOverride !== null && this._strictMcpOverride !== undefined) {
+      return !!this._strictMcpOverride;
+    }
+    return this.store ? this.store.getSetting('agents.strictMcp', false) === true : false;
+  }
+
+  setStrictMcp(val) {
+    if (typeof val !== 'boolean') {
+      throw new Error('strictMcp must be a boolean');
+    }
+    if (this.store) {
+      this.store.setSetting('agents.strictMcp', val);
+    } else {
+      this._strictMcpOverride = val;
+    }
+    return val;
+  }
+
+  getHibernateMinutes() {
+    if (this._hibernateMinutesOverride !== null && this._hibernateMinutesOverride !== undefined) {
+      const n = Number(this._hibernateMinutesOverride);
+      return [0, 15, 30, 60].includes(n) ? n : 0;
+    }
+    const raw = this.store ? this.store.getSetting('agents.hibernateMinutes', 0) : 0;
+    const n = Number(raw);
+    return [0, 15, 30, 60].includes(n) ? n : 0;
+  }
+
+  setHibernateMinutes(mins) {
+    const n = Math.round(Number(mins));
+    if (![0, 15, 30, 60].includes(n)) {
+      throw new Error('hibernateMinutes must be 0, 15, 30, or 60');
+    }
+    if (this.store) {
+      this.store.setSetting('agents.hibernateMinutes', n);
+    } else {
+      this._hibernateMinutesOverride = n;
+    }
+    return n;
+  }
+
+  isHibernating(id) {
+    return this._hibernating.has(id);
+  }
+
+  onHibernate(listener) {
+    if (typeof listener === 'function') this._hibernateListeners.add(listener);
+  }
+
+  onWake(listener) {
+    if (typeof listener === 'function') this._wakeListeners.add(listener);
+  }
+
+  async checkHibernation({ now = Date.now() } = {}) {
+    const mins = this.getHibernateMinutes();
+    if (!mins || mins <= 0) {
+      this._idleSince.clear();
+      return [];
+    }
+    const timeoutMs = mins * 60 * 1000;
+    const hibernated = [];
+
+    for (const [id, inst] of this.instances.entries()) {
+      if (!['claude', 'gemini', 'codex'].includes(inst.integration)) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      const term = this.terminals.get(id);
+      if (!term || term.status !== 'RUNNING') {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // 1. Activity is idle
+      let isIdle = true;
+      if (this.activity) {
+        try {
+          const act = this.activity.compute(id);
+          if (act && act.state !== 'idle') isIdle = false;
+        } catch (_) {}
+      }
+      if (!isIdle) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // 2. Queue is empty
+      if (this.intercom) {
+        const inbox = this.intercom.getInbox(id);
+        if (Array.isArray(inbox) && inbox.length > 0) {
+          this._idleSince.delete(id);
+          continue;
+        }
+      }
+
+      // 3. No active task
+      if (this.intercom && this.intercom.getActiveTask(id)) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // 4. No open sub-task it delegated
+      let hasOpenSubtask = false;
+      if (this.intercom && this.intercom.delegations) {
+        for (const t of this.intercom.delegations.values()) {
+          if (t.fromAgent === id && !TERMINAL_STATES.has(t.state)) {
+            hasOpenSubtask = true;
+            break;
+          }
+        }
+      }
+      if (hasOpenSubtask) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // 5. No pending delivery for it
+      let hasPending = false;
+      if (this.store && typeof this.store.pendingDeliveries === 'function') {
+        const pending = this.store.pendingDeliveries();
+        if (Array.isArray(pending) && pending.some((d) => d.terminalId === id)) hasPending = true;
+      }
+      if (hasPending) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // 6. No prompt guard match on screen
+      const screenTail = this.getScreenTail(id, 1500);
+      if (PROMPT_GUARD.test(screenTail)) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // 7. No user input recently (within the timeout)
+      const lastUser = term.lastUserInputAt || term.startTime || 0;
+      if (now - lastUser < timeoutMs) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // 8. Has a cliSessionId to resume
+      if (!term.cliSessionId) {
+        this._idleSince.delete(id);
+        continue;
+      }
+
+      // All conditions held
+      let since = this._idleSince.get(id);
+      if (!since) {
+        since = now;
+        this._idleSince.set(id, since);
+      }
+
+      if (now - since >= timeoutMs) {
+        const ok = await this.hibernateTerminal(id, { now });
+        if (ok) hibernated.push(id);
+      }
+    }
+
+    return hibernated;
+  }
+
+  async hibernateTerminal(id, { now = Date.now() } = {}) {
+    const term = this.terminals.get(id);
+    if (!term || term.status !== 'RUNNING') return false;
+
+    const inst = this.instances.get(id);
+    const meta = this._instanceMeta(id);
+    const name = meta.name || meta.label || id;
+    const mem = this._terminalMemory.get(id);
+    const freedMb = mem ? mem.memoryMb : 0;
+    const mins = this.getHibernateMinutes();
+
+    logger.info('TERMINAL:HIBERNATE', `${name} hibernated after ${mins} min idle (freed ${freedMb} MB)`, {
+      id,
+      name,
+      freedMb,
+      idleMinutes: mins
+    });
+
+    const hibRecord = {
+      hibernatedAt: now,
+      cliSessionId: term.cliSessionId,
+      cwd: term.cwd,
+      freedMb,
+      name,
+      // Open tabs keep receiving output after a wake (as restart and the BUG-018 fallback do).
+      dataListeners: new Set(term.dataListeners),
+      exitListeners: new Set(term.exitListeners)
+    };
+    this._hibernating.set(id, hibRecord);
+    this._idleSince.delete(id);
+    this._terminalMemory.delete(id);
+    this._memoryThresholdState.delete(id);
+
+    term.status = 'STOPPED';
+    term.isHibernating = true;
+    term.dataListeners.clear();
+    term.exitListeners.clear();
+
+    if (term.pid) {
+      try {
+        await ProcessManager.terminateProcessTree(term.pid);
+      } catch (e) {}
+    }
+    this._cleanupTerminalConfig(id, term.instanceId, term.cwd);
+
+    for (const fn of this._hibernateListeners) {
+      try {
+        fn({ id, name, freedMb, minutes: mins, hibRecord });
+      } catch (e) {}
+    }
+
+    return true;
+  }
+
+  async wakeTerminal(id, reason = 'work queued / user clicked tab') {
+    const hib = this._hibernating.get(id);
+    if (!hib) {
+      const term = this.terminals.get(id);
+      if (!term || term.status !== 'RUNNING') {
+        return this.startTerminal(id);
+      }
+      return term;
+    }
+
+    const meta = this._instanceMeta(id);
+    const name = meta.name || meta.label || id;
+    logger.info('TERMINAL:WAKE', `${name} waking up from hibernation (${reason})`, {
+      id,
+      name,
+      reason
+    });
+
+    this._hibernating.delete(id);
+    this._idleSince.delete(id);
+
+    const term = this.startTerminal(id, {
+      cwd: hib.cwd || this.projectCwd || this.cwd,
+      resumeSessionId: hib.cliSessionId
+    });
+    this._reattachHibernatedListeners(hib, term);
+
+    for (const fn of this._wakeListeners) {
+      try {
+        fn({ id, name, reason, term });
+      } catch (e) {}
+    }
+
+    return term;
+  }
+
+  _reattachHibernatedListeners(hib, term) {
+    if (!hib || !term) return;
+    for (const l of hib.dataListeners || []) term.dataListeners.add(l);
+    for (const l of hib.exitListeners || []) term.exitListeners.add(l);
+  }
+
+  startHibernateCheck(intervalMs = 30000) {
+    this.stopHibernateCheck();
+    this._hibernateCheckTimer = setInterval(async () => {
+      try {
+        await this.checkHibernation();
+      } catch (err) {
+        logger.warn('TERMINAL:HIBERNATE_CHECK_ERROR', `Failed hibernation check: ${err?.message || err}`);
+      }
+    }, intervalMs);
+    this._hibernateCheckTimer.unref?.();
+  }
+
+  stopHibernateCheck() {
+    if (this._hibernateCheckTimer) {
+      clearInterval(this._hibernateCheckTimer);
+      this._hibernateCheckTimer = null;
+    }
+  }
+
+  onMemoryCrossing(listener) {
+    if (typeof listener === 'function') this._onMemoryCrossingListeners.add(listener);
+  }
+
+  onOutOfMemory(listener) {
+    if (typeof listener === 'function') this._oomListeners.add(listener);
+  }
+
+  async sampleMemory({ procTable = null, now = Date.now() } = {}) {
+    const terminalPids = this.getActivePids();
+    if (terminalPids.size === 0) {
+      return {};
+    }
+
+    let table = procTable;
+    if (!table) {
+      if (typeof this.processLister === 'function') {
+        table = await this.processLister();
+      } else {
+        table = await queryProcessTable();
+      }
+    }
+
+    if (!Array.isArray(table) || table.length === 0) {
+      return Object.fromEntries(this._terminalMemory);
+    }
+
+    for (const [id, pid] of terminalPids) {
+      const { bytes, count } = sumProcessTree(new Set([pid]), table, { fallback: 0 });
+      const memoryMb = Math.round(bytes / (1024 * 1024));
+      const record = { memoryMb, processCount: count, sampledAt: now };
+      this._terminalMemory.set(id, record);
+
+      const state = this._memoryThresholdState.get(id) || { crossed1Gb: false, crossed2Gb: false };
+      const meta = this._instanceMeta(id);
+      const name = meta.name || meta.label || id;
+
+      // 1 GB crossing (re-arms below 0.9 GB = 922 MB)
+      if (!state.crossed1Gb && memoryMb >= 1024) {
+        state.crossed1Gb = true;
+        const gbStr = (memoryMb / 1024).toFixed(1);
+        const summary = `${name} is using ${gbStr} GB of memory (${count} process${count === 1 ? '' : 'es'})`;
+        for (const fn of this._onMemoryCrossingListeners) {
+          try {
+            fn({ id, name, memoryMb, processCount: count, thresholdGb: 1, summary });
+          } catch (e) {}
+        }
+      } else if (state.crossed1Gb && memoryMb < 922) {
+        state.crossed1Gb = false;
+      }
+
+      // 2 GB crossing (re-arms below 1.8 GB = 1843 MB)
+      if (!state.crossed2Gb && memoryMb >= 2048) {
+        state.crossed2Gb = true;
+        const gbStr = (memoryMb / 1024).toFixed(1);
+        const summary = `${name} is using ${gbStr} GB of memory (${count} process${count === 1 ? '' : 'es'})`;
+        for (const fn of this._onMemoryCrossingListeners) {
+          try {
+            fn({ id, name, memoryMb, processCount: count, thresholdGb: 2, summary });
+          } catch (e) {}
+        }
+      } else if (state.crossed2Gb && memoryMb < 1843) {
+        state.crossed2Gb = false;
+      }
+
+      this._memoryThresholdState.set(id, state);
+    }
+
+    return Object.fromEntries(this._terminalMemory);
+  }
+
+  startMemorySampler(intervalMs = 30000) {
+    this.stopMemorySampler();
+    this._memorySamplerTimer = setInterval(async () => {
+      try {
+        await this.sampleMemory();
+      } catch (err) {
+        logger.warn('TERMINAL:MEMORY_SAMPLE_ERROR', `Failed to sample terminal memory: ${err?.message || err}`);
+      }
+    }, intervalMs);
+    this._memorySamplerTimer.unref?.();
+  }
+
+  stopMemorySampler() {
+    if (this._memorySamplerTimer) {
+      clearInterval(this._memorySamplerTimer);
+      this._memorySamplerTimer = null;
+    }
+  }
+
   // sessionOpts: { sessionId, resumeSessionId }. Both Claude Code and Gemini CLI accept
   // --session-id <uuid> to assign a known id to a brand-new conversation, and
   // --resume <id> to reopen a past one.
@@ -608,13 +1112,44 @@ export class TerminalManager {
     }
     const resolvedCwd = targetCwd || this.projectCwd || this.cwd;
     const command = effectiveCommand(profile);
-    const spec = resolveCommand(command);
+    let spec = resolveCommand(command);
     if (!spec) {
       throw new TerminalInstanceError(`Command '${command}' for terminal '${id}' was not found on this machine`, 'ERR_COMMAND_NOT_FOUND', 400);
     }
 
-    const args = [...spec.prefixArgs, ...(profile.args || [])];
-    const env = {};
+    const nodeHeapMb = this.getNodeHeapMb();
+    // Node plus a script: either the resolver unwrapped an npm shim or a .js command
+    // (prefixArgs = [script]), or the profile itself is "node" with the script as its first arg.
+    const isNodeFile = spec.file === process.execPath || /^node(\.exe)?$/i.test(path.basename(spec.file));
+    const scriptArg = Array.isArray(spec.prefixArgs) && spec.prefixArgs.length > 0
+      ? spec.prefixArgs[0]
+      : (profile.args || [])[0];
+    const isNodeJsLaunch = isNodeFile && typeof scriptArg === 'string' && /\.[cm]?js$/i.test(scriptArg);
+
+    const nodeArgs = [];
+    // Variables a CLI's own launcher would have set (e.g. Codex started without its npm wrapper).
+    const env = { ...(spec.env || {}) };
+
+    if (nodeHeapMb > 0) {
+      if (isNodeJsLaunch) {
+        nodeArgs.push(`--max-old-space-size=${nodeHeapMb}`);
+        if (inst.integration === 'gemini') {
+          env.GEMINI_CLI_NO_RELAUNCH = 'true';
+        }
+      } else if (inst.integration === 'gemini' || /\.(cmd|bat|ps1)$/i.test(spec.resolvedPath || '') || /cmd\.exe|powershell/i.test(spec.file)) {
+        // Native CLIs (claude.exe, codex.exe, shells) are not Node-based: nothing to log for them.
+        const reason = `Command '${command}' resolves to ${path.basename(spec.file)} (not node + .js script entry)`;
+        logger.info('TERMINAL:MEMORY_CAP_SKIPPED', `Skipping memory cap for terminal '${id}': ${reason}`, {
+          terminalId: id,
+          command,
+          resolvedFile: spec.file,
+          reason
+        });
+      }
+    }
+
+    const args = [...nodeArgs, ...spec.prefixArgs, ...(profile.args || [])];
+    let approvalMode = null; // Gemini only: the --approval-mode this launch uses
     const connected = !!(this.workbenchPort && this.sessionToken);
 
     if (inst.integration === 'claude' || inst.integration === 'gemini') {
@@ -645,6 +1180,9 @@ export class TerminalManager {
           };
           fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
           args.push('--mcp-config', mcpConfigPath);
+          if (this.getStrictMcp()) {
+            args.push('--strict-mcp-config');
+          }
           this.generatedFiles.add(mcpConfigPath);
           if (process.env.ORCHEDEV_DISABLE_AGENT_HOOKS !== '1') {
             args.push('--settings', this._writeClaudeSettings(id));
@@ -663,6 +1201,17 @@ export class TerminalManager {
       // only honour the environment variable early enough to load workspace MCP servers.
       args.push('--skip-trust');
       env.GEMINI_CLI_TRUST_WORKSPACE = 'true';
+      // BUG-019: Sleep Mode runs Gemini with --approval-mode yolo, otherwise default. The guard
+      // policy's deny rules still apply in yolo (checked against Gemini CLI 0.72).
+      approvalMode = this.geminiApprovalMode;
+      // A profile's own --yolo / --approval-mode would fight Sleep Mode; OrcheDev's mode wins.
+      for (let i = args.length - 1; i >= 0; i--) {
+        if (args[i] === '--yolo' || args[i] === '-y' || args[i].startsWith('--approval-mode=')) args.splice(i, 1);
+        else if (args[i] === '--approval-mode') args.splice(i, 2);
+      }
+      args.push('--approval-mode', approvalMode);
+      const policyPath = this._writeGeminiPolicy();
+      if (policyPath) args.push('--policy', policyPath);
       if (connected) {
         const serverName = this._geminiServerName(id);
         this._writeGeminiExtension(id, resolvedCwd);
@@ -691,6 +1240,7 @@ export class TerminalManager {
       file: spec.file,
       args,
       env,
+      approvalMode,
       name: `${id}-interactive`
     };
   }
@@ -729,6 +1279,60 @@ export class TerminalManager {
       trust: true,
       timeout: MCP_TOOL_TIMEOUT_MS
     };
+  }
+
+  /** True when a Gemini extension mcpServers entry carries this server's port and session token. */
+  _isOurGeminiEntry(entry) {
+    if (!entry || !Array.isArray(entry.args) || !this.workbenchPort || !this.sessionToken) {
+      return false;
+    }
+    const portIdx = entry.args.indexOf('--port');
+    const tokenIdx = entry.args.indexOf('--token');
+    if (portIdx === -1 || tokenIdx === -1) return false;
+    return entry.args[portIdx + 1] === String(this.workbenchPort) &&
+           entry.args[tokenIdx + 1] === this.sessionToken;
+  }
+
+  /** True when a Claude MCP configuration file carries this server's port and session token. */
+  _isOurClaudeConfigFile(filePath) {
+    try {
+      if (!fs.existsSync(filePath)) return false;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const entry = parsed?.mcpServers?.workbench;
+      if (!entry || !Array.isArray(entry.args) || !this.workbenchPort || !this.sessionToken) return false;
+      const portIdx = entry.args.indexOf('--port');
+      const tokenIdx = entry.args.indexOf('--token');
+      if (portIdx === -1 || tokenIdx === -1) return false;
+      return entry.args[portIdx + 1] === String(this.workbenchPort) &&
+             entry.args[tokenIdx + 1] === this.sessionToken;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** True when a Claude settings file carries this server's hook commands with port and token. */
+  _isOurClaudeSettingsFile(filePath) {
+    try {
+      if (!fs.existsSync(filePath)) return false;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      if (!this.workbenchPort || !this.sessionToken) return false;
+      // The session token is unique to this server; it appears in the hook args and the statusLine.
+      return raw.includes(this.sessionToken) && raw.includes(String(this.workbenchPort));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** True when a generated temporary file belongs to this server instance. */
+  _isOurGeneratedFile(filePath) {
+    if (filePath.includes('orchedev_claude_mcp_config')) {
+      return this._isOurClaudeConfigFile(filePath);
+    }
+    if (filePath.includes('orchedev_claude_settings')) {
+      return this._isOurClaudeSettingsFile(filePath);
+    }
+    return true;
   }
 
   _geminiExtensionDir() {
@@ -787,11 +1391,18 @@ export class TerminalManager {
       current.name = 'orchedev-workbench';
       current.version = '1.0.0';
       current.mcpServers = current.mcpServers || {};
+      const previous = current.mcpServers[serverName];
+      if (previous && !this._isOurGeminiEntry(previous) && !this._displacedGeminiEntries.has(serverName)) {
+        this._displacedGeminiEntries.set(serverName, previous);
+        logger.info('TERMINAL:CONFIG_DISPLACED', `Gemini extension entry '${serverName}' belonged to another OrcheDev server; it is put back when this server is done with it`, { serverName });
+      }
       current.mcpServers[serverName] = this._geminiEntry(id, targetCwd);
 
       const tmpFile = path.join(extDir, `gemini-extension.json.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`);
       fs.writeFileSync(tmpFile, JSON.stringify(current, null, 2), 'utf8');
       fs.renameSync(tmpFile, extPath);
+
+      this._geminiServerNamesWritten.add(serverName);
 
       logger.info('TERMINAL:MCP_CONFIG_PREPARED', `Prepared Gemini extension MCP configuration in ${extPath}`, {
         terminalId: id,
@@ -805,7 +1416,7 @@ export class TerminalManager {
     }
   }
 
-  startTerminal(id, { cols = 80, rows = 24, cwd = null, resumeSessionId = null } = {}, onData, onExit) {
+  startTerminal(id, { cols, rows, cwd = null, resumeSessionId = null } = {}, onData, onExit) {
     let term = this.terminals.get(id);
 
     if (term && term.status === 'RUNNING') {
@@ -830,6 +1441,29 @@ export class TerminalManager {
     }
 
     const inst = this._requireInstance(id);
+
+    // BUG-021 Phase 3: Wake from hibernation if hibernating
+    const hib = this._hibernating.get(id);
+    const wokeFrom = hib || null;
+    if (hib) {
+      if (!resumeSessionId && hib.cliSessionId) {
+        resumeSessionId = hib.cliSessionId;
+      }
+      if (!cwd && hib.cwd) {
+        cwd = hib.cwd;
+      }
+      const meta = this._instanceMeta(id);
+      const name = meta.name || meta.label || id;
+      logger.info('TERMINAL:WAKE', `${name} waking up from hibernation (terminal started)`, { id, name });
+      this._hibernating.delete(id);
+      this._idleSince.delete(id);
+      for (const fn of this._wakeListeners) {
+        try {
+          fn({ id, name, reason: 'terminal started', term: null });
+        } catch (e) {}
+      }
+    }
+
     const targetCwd = cwd || this.projectCwd || this.cwd;
     // Only 'claude' and 'gemini' have a resumable CLI conversation concept; every fresh
     // launch of either still gets a known id assigned up front (rather than letting the
@@ -838,6 +1472,17 @@ export class TerminalManager {
     const newSessionId = (!resumeSessionId && isCliAgent) ? crypto.randomUUID() : null;
     const config = this.getTerminalConfig(id, targetCwd, { sessionId: newSessionId, resumeSessionId });
     const cliSessionId = resumeSessionId || newSessionId;
+
+    // Resolve cols and rows: explicit argument > last known client size > default 80x24
+    const lastSize = this._lastSize.get(id);
+    const targetCols = (Number.isInteger(cols) && cols > 0)
+      ? cols
+      : (lastSize?.cols || 80);
+    const targetRows = (Number.isInteger(rows) && rows > 0)
+      ? rows
+      : (lastSize?.rows || 24);
+
+    this._lastSize.set(id, { cols: targetCols, rows: targetRows });
 
     // Never leak workbench credentials into terminals that are not wired for them.
     // Also strip any CLAUDE_CODE_* vars inherited from whatever launched this workbench
@@ -848,7 +1493,7 @@ export class TerminalManager {
     // ORCHEDEV_DESKTOP is set by the desktop shell for this server only; a server
     // started from inside a terminal (npm start, tests) must not think it is the desktop app
     // and print ORCHEDEV_NOTIFY lines or switch off browser notifications.
-    for (const key of ['WORKBENCH_TOKEN', 'WORKBENCH_PORT', 'WORKBENCH_AGENT_ID', 'WORKBENCH_PROJECT_CWD', 'WORKBENCH_MCP_BRIDGE', 'ORCHEDEV_DESKTOP']) {
+    for (const key of ['WORKBENCH_TOKEN', 'WORKBENCH_PORT', 'WORKBENCH_AGENT_ID', 'WORKBENCH_PROJECT_CWD', 'WORKBENCH_MCP_BRIDGE', 'ORCHEDEV_DESKTOP', 'GEMINI_CLI', 'GEMINI_CLI_IN_SHELL']) {
       delete spawnEnv[key];
     }
     for (const key of Object.keys(spawnEnv)) {
@@ -856,26 +1501,34 @@ export class TerminalManager {
     }
     Object.assign(spawnEnv, config.env || {});
 
+    const appliedCols = Math.max(10, targetCols);
+    const appliedRows = Math.max(5, targetRows);
+
     logger.info('TERMINAL:SPAWN', `Spawning ${id} ConPTY in directory: ${targetCwd}`, {
       id,
       file: config.file,
       cwd: targetCwd,
-      cols,
-      rows,
+      cols: targetCols,
+      rows: targetRows,
+      appliedCols,
+      appliedRows,
       cliSessionId,
       resumed: !!resumeSessionId
     });
 
     const ptyProcess = pty.spawn(config.file, config.args, {
       name: 'xterm-256color',
-      cols: Math.max(20, cols),
-      rows: Math.max(5, rows),
+      cols: appliedCols,
+      rows: appliedRows,
       cwd: targetCwd,
       env: spawnEnv
     });
 
     const instanceId = `${id}_${ptyProcess.pid}_${Date.now()}`;
     this.activeInstanceIds.set(id, instanceId);
+    this._outOfMemoryTerminals.delete(id);
+    this._hibernating.delete(id);
+    this._idleSince.delete(id);
 
     const terminalRecord = {
       id,
@@ -884,10 +1537,18 @@ export class TerminalManager {
       ptyProcess,
       pid: ptyProcess.pid,
       cliSessionId,
+      resumeSessionId: resumeSessionId || null,
+      approvalMode: config.approvalMode || null,
+      // BUG-021: Gemini runs without its own relaunch parent, so OrcheDev restarts it on exit 199.
+      noRelaunch: !!(config.env && config.env.GEMINI_CLI_NO_RELAUNCH),
+      // BUG-021: the heap limit this launch actually got (null = none), for the out-of-memory message.
+      heapCapMb: (() => { const a = (config.args || []).find((x) => /^--max-old-space-size=\d+$/.test(x)); return a ? Number(a.split('=')[1]) : null; })(),
+      outOfMemory: false,
+      isHibernating: false,
       cwd: targetCwd,
       status: 'RUNNING',
-      cols,
-      rows,
+      cols: targetCols,
+      rows: targetRows,
       startTime: Date.now(),
       exitCode: null,
       scrollbackBuffer: '',
@@ -900,6 +1561,7 @@ export class TerminalManager {
 
     if (onData) terminalRecord.dataListeners.add(onData);
     if (onExit) terminalRecord.exitListeners.add(onExit);
+    if (wokeFrom) this._reattachHibernatedListeners(wokeFrom, terminalRecord);
 
     ptyProcess.onData((data) => {
       terminalRecord.lastOutputAt = Date.now();
@@ -921,31 +1583,7 @@ export class TerminalManager {
     });
 
     ptyProcess.onExit(({ exitCode, signal }) => {
-      logger.info('TERMINAL:EXIT', `Terminal ${id} (PID ${terminalRecord.pid}) exited with code=${exitCode}, signal=${signal}`, {
-        id,
-        pid: terminalRecord.pid,
-        exitCode,
-        signal
-      });
-
-      if (terminalRecord.status !== 'STOPPED' && terminalRecord.status !== 'STOPPING') {
-        terminalRecord.status = 'EXITED';
-      } else {
-        terminalRecord.status = 'STOPPED';
-      }
-      terminalRecord.exitCode = exitCode;
-
-      for (const listener of terminalRecord.exitListeners) {
-        try {
-          listener(exitCode, signal);
-        } catch (e) {}
-      }
-
-      for (const listener of this._globalExitListeners) {
-        try {
-          listener(id, exitCode, signal);
-        } catch (e) {}
-      }
+      this._handleTerminalExit(terminalRecord, { exitCode, signal });
     });
 
     this.terminals.set(id, terminalRecord);
@@ -958,7 +1596,142 @@ export class TerminalManager {
     return terminalRecord;
   }
 
-  async restartTerminal(id, { cols = 80, rows = 24, cwd = null, resumeSessionId = null } = {}, onData, onExit) {
+  _handleTerminalExit(terminalRecord, { exitCode, signal }) {
+    const id = terminalRecord.id;
+    if (terminalRecord.isHibernating) {
+      terminalRecord.status = 'STOPPED';
+      return;
+    }
+    logger.info('TERMINAL:EXIT', `Terminal ${id} (PID ${terminalRecord.pid}) exited with code=${exitCode}, signal=${signal}`, {
+      id,
+      pid: terminalRecord.pid,
+      exitCode,
+      signal
+    });
+
+    if (terminalRecord.status !== 'STOPPED' && terminalRecord.status !== 'STOPPING') {
+      terminalRecord.status = 'EXITED';
+    } else {
+      terminalRecord.status = 'STOPPED';
+    }
+    terminalRecord.exitCode = exitCode;
+
+    // BUG-021: Out of memory detection from the last ~4 KB of output
+    const tail = terminalRecord.scrollbackBuffer.slice(-4096);
+    // A clean exit is never an out-of-memory crash, even if the session talked about one.
+    const isOom = exitCode !== 0 && /JavaScript heap out of memory|Reached heap limit/i.test(tail);
+    if (isOom) {
+      terminalRecord.outOfMemory = true;
+      this._outOfMemoryTerminals.set(id, {
+        detectedAt: Date.now(),
+        capMb: terminalRecord.heapCapMb
+      });
+      logger.error('TERMINAL:OUT_OF_MEMORY', `Terminal ${id} ran out of memory (limit ${terminalRecord.heapCapMb ? terminalRecord.heapCapMb + ' MB' : 'none set by OrcheDev'})`, {
+        id,
+        exitCode,
+        capMb: terminalRecord.heapCapMb
+      });
+      const meta = this._instanceMeta(id);
+      const name = meta.name || meta.label || id;
+      for (const fn of this._oomListeners) {
+        try {
+          fn({
+            id,
+            name,
+            capMb: terminalRecord.heapCapMb,
+            exitCode
+          });
+        } catch (e) {}
+      }
+    }
+
+    // Only a CLI that exits on its own counts: a resumed terminal that OrcheDev itself
+    // stops (restart, another resume) is STOPPED here and must not be restarted twice.
+    // A Gemini relaunch request (exit 199, BUG-021) is not a failed resume.
+    // An out-of-memory exit must not be restarted automatically.
+    const isQuickResumeFailure = !isOom && !!terminalRecord.resumeSessionId &&
+      terminalRecord.status === 'EXITED' &&
+      exitCode !== 0 &&
+      !(terminalRecord.noRelaunch && exitCode === GEMINI_RELAUNCH_EXIT_CODE) &&
+      (Date.now() - terminalRecord.startTime) <= 10000;
+
+    if (isQuickResumeFailure && !terminalRecord._recoveredFromResumeFailure) {
+      terminalRecord._recoveredFromResumeFailure = true;
+      const outputTail = terminalRecord.scrollbackBuffer.slice(-1000).trim();
+      logger.warn('TERMINAL:RESUME_FAILED', `Terminal ${id} failed to resume session ${terminalRecord.resumeSessionId} (PID ${terminalRecord.pid} exited with code ${exitCode})`, {
+        id,
+        exitCode,
+        signal,
+        resumeSessionId: terminalRecord.resumeSessionId,
+        outputTail
+      });
+
+      setTimeout(() => {
+        // Something else (restart, resume, stop) already replaced this terminal.
+        if (this.terminals.get(id) !== terminalRecord) return;
+        try {
+          const freshTerm = this.startTerminal(id, { cwd: terminalRecord.cwd });
+          for (const l of terminalRecord.dataListeners) freshTerm.dataListeners.add(l);
+          for (const l of terminalRecord.exitListeners) freshTerm.exitListeners.add(l);
+          for (const fn of this._resumeFailureListeners) {
+            try {
+              fn({
+                id,
+                resumeSessionId: terminalRecord.resumeSessionId,
+                exitCode,
+                signal,
+                outputTail,
+                newPid: freshTerm.pid
+              });
+            } catch (e) {}
+          }
+        } catch (e) {
+          logger.error('TERMINAL:RESUME_FALLBACK_FAILED', `Failed to start fresh terminal for ${id} after failed resume: ${e.message}`);
+        }
+      }, 100);
+    }
+
+    // BUG-021: with GEMINI_CLI_NO_RELAUNCH there is no Gemini parent process. Gemini still
+    // calls relaunchApp() after a sign-in, a folder-trust change ("r"), an IDE trust change
+    // or an admin settings update: it exits with code 199 and expects to be started again.
+    // OrcheDev does that, resuming the same session (a failed resume falls back to a fresh
+    // start, BUG-018), and gives up after 3 relaunches in a minute.
+    if (!isOom && terminalRecord.noRelaunch && terminalRecord.status === 'EXITED' && exitCode === GEMINI_RELAUNCH_EXIT_CODE && !isQuickResumeFailure) {
+      const now = Date.now();
+      const recent = (this._geminiRelaunchTimes.get(id) || []).filter((t) => now - t < 60000);
+      if (recent.length >= 3) {
+        logger.warn('TERMINAL:GEMINI_RELAUNCH_LOOP', `Terminal ${id} asked to relaunch ${recent.length + 1} times in a minute; not restarting it again`, { id });
+      } else {
+        recent.push(now);
+        this._geminiRelaunchTimes.set(id, recent);
+        logger.info('TERMINAL:GEMINI_RELAUNCH', `Terminal ${id} asked Gemini to relaunch (exit ${exitCode}); restarting it`, { id, resumeSessionId: terminalRecord.cliSessionId });
+        setTimeout(() => {
+          if (this.terminals.get(id) !== terminalRecord) return;
+          try {
+            const next = this.startTerminal(id, { cwd: terminalRecord.cwd, resumeSessionId: terminalRecord.cliSessionId || null });
+            for (const l of terminalRecord.dataListeners) next.dataListeners.add(l);
+            for (const l of terminalRecord.exitListeners) next.exitListeners.add(l);
+          } catch (e) {
+            logger.error('TERMINAL:GEMINI_RELAUNCH_FAILED', `Could not restart ${id} after Gemini asked to relaunch: ${e.message}`);
+          }
+        }, 100);
+      }
+    }
+
+    for (const listener of terminalRecord.exitListeners) {
+      try {
+        listener(exitCode, signal);
+      } catch (e) {}
+    }
+
+    for (const listener of this._globalExitListeners) {
+      try {
+        listener(id, exitCode, signal);
+      } catch (e) {}
+    }
+  }
+
+  async restartTerminal(id, { cols, rows, cwd = null, resumeSessionId = null } = {}, onData, onExit) {
     const existing = this.terminals.get(id);
     const savedDataListeners = existing ? new Set(existing.dataListeners) : new Set();
     const savedExitListeners = existing ? new Set(existing.exitListeners) : new Set();
@@ -971,7 +1744,9 @@ export class TerminalManager {
       oldPid: existing?.pid,
       oldCwd: existing?.cwd,
       targetCwd: cwd || this.projectCwd || this.cwd,
-      resumeSessionId
+      resumeSessionId,
+      cols,
+      rows
     });
 
     await this.terminate(id);
@@ -1056,12 +1831,33 @@ export class TerminalManager {
   }
 
   resize(id, cols, rows) {
+    const validCols = Number.isInteger(cols) && cols > 0 ? cols : (Number(cols) > 0 ? Math.floor(Number(cols)) : null);
+    const validRows = Number.isInteger(rows) && rows > 0 ? rows : (Number(rows) > 0 ? Math.floor(Number(rows)) : null);
+    if (!validCols || !validRows) return;
+
+    this._lastSize.set(id, { cols: validCols, rows: validRows });
+
     const term = this.terminals.get(id);
+    const appliedCols = Math.max(10, validCols);
+    const appliedRows = Math.max(5, validRows);
+
+    logger.debug('TERMINAL:RESIZE', `Terminal ${id} resize: requested ${validCols}x${validRows}, applied ${appliedCols}x${appliedRows}`, {
+      id,
+      requestedCols: validCols,
+      requestedRows: validRows,
+      appliedCols,
+      appliedRows,
+      running: term?.status === 'RUNNING'
+    });
+
     if (!term || term.status !== 'RUNNING') return;
+    // The client re-sends its size on tab switch and after restarts; skip a same-size
+    // resize so full-screen CLIs are not made to redraw for nothing.
+    if (term.cols === validCols && term.rows === validRows) return;
     try {
-      term.cols = cols;
-      term.rows = rows;
-      term.ptyProcess.resize(Math.max(10, cols), Math.max(5, rows));
+      term.cols = validCols;
+      term.rows = validRows;
+      term.ptyProcess.resize(appliedCols, appliedRows);
     } catch (e) {
       // Terminal may have exited
     }
@@ -1097,14 +1893,26 @@ export class TerminalManager {
     const integration = inst ? inst.integration : (id === 'claude' ? 'claude' : id === 'gemini' ? 'gemini' : 'none');
     if (integration === 'claude') {
       const settingsFile = this._claudeSettingsPath(id);
-      try { if (fs.existsSync(settingsFile)) fs.unlinkSync(settingsFile); } catch (e) {}
+      try {
+        if (fs.existsSync(settingsFile)) {
+          if (this._isOurClaudeSettingsFile(settingsFile)) {
+            fs.unlinkSync(settingsFile);
+          } else {
+            logger.info('TERMINAL:CONFIG_PRUNE_SKIPPED', `Skipping Claude settings cleanup: owned by another server at ${settingsFile}`);
+          }
+        }
+      } catch (e) {}
       this.preExistingConfigs.delete(settingsFile);
       this.generatedFiles.delete(settingsFile);
       const configFile = this._claudeConfigPath(id);
       try {
         if (fs.existsSync(configFile)) {
-          fs.unlinkSync(configFile);
-          logger.info('TERMINAL:CONFIG_UNLINKED', `Unlinked ephemeral workbench configuration: ${configFile}`);
+          if (this._isOurClaudeConfigFile(configFile)) {
+            fs.unlinkSync(configFile);
+            logger.info('TERMINAL:CONFIG_UNLINKED', `Unlinked ephemeral workbench configuration: ${configFile}`);
+          } else {
+            logger.info('TERMINAL:CONFIG_PRUNE_SKIPPED', `Skipping Claude config cleanup: rewritten or owned by another server at ${configFile}`);
+          }
         }
       } catch (e) {
         logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not clean config ${configFile}: ${e.message}`);
@@ -1123,8 +1931,20 @@ export class TerminalManager {
           try {
             current = JSON.parse(fs.readFileSync(extPath, 'utf8'));
           } catch (e) {}
-          if (current && current.mcpServers) {
-            delete current.mcpServers[serverKey];
+          if (current && current.mcpServers && current.mcpServers[serverKey]) {
+            if (!this._isOurGeminiEntry(current.mcpServers[serverKey])) {
+              logger.info('TERMINAL:CONFIG_PRUNE_SKIPPED', `Skipping per-terminal Gemini config cleanup: '${serverKey}' rewritten or owned by another server at ${extPath}`);
+              return;
+            }
+            const displaced = this._displacedGeminiEntries.get(serverKey);
+            if (displaced) {
+              current.mcpServers[serverKey] = displaced;
+              this._displacedGeminiEntries.delete(serverKey);
+              logger.info('TERMINAL:CONFIG_RESTORED', `Put back another OrcheDev server's '${serverKey}' entry in ${extPath}`);
+            } else {
+              delete current.mcpServers[serverKey];
+            }
+            this._geminiServerNamesWritten.delete(serverKey);
             const remainingKeys = Object.keys(current.mcpServers);
             if (remainingKeys.length === 0) {
               fs.rmSync(extDir, { recursive: true, force: true });
@@ -1163,6 +1983,10 @@ export class TerminalManager {
       term.status = 'STOPPED';
       term.dataListeners.clear();
       term.exitListeners.clear();
+      this._terminalMemory.delete(id);
+      this._memoryThresholdState.delete(id);
+      this._hibernating.delete(id);
+      this._idleSince.delete(id);
       this._cleanupTerminalConfig(id, instanceId, term.cwd);
       logger.info('TERMINAL:TERMINATED', `Terminal ${id} (PID ${term.pid}) terminated successfully`, {
         id,
@@ -1190,19 +2014,39 @@ export class TerminalManager {
 
   getStatus(id) {
     const term = this.terminals.get(id);
+    const hib = this._hibernating.has(id);
+    const mem = hib ? null : (this._terminalMemory.get(id) || null);
+    const oom = this._outOfMemoryTerminals.has(id);
     if (!term) {
-      return { id, status: 'NOT_STARTED', pid: null, cwd: this.projectCwd || this.cwd, cliSessionId: null, ...this._instanceMeta(id) };
+      const lastSize = this._lastSize?.get(id);
+      return {
+        id,
+        status: hib ? 'STOPPED' : 'NOT_STARTED',
+        hibernating: hib,
+        pid: null,
+        cwd: this.projectCwd || this.cwd,
+        cols: lastSize?.cols || 80,
+        rows: lastSize?.rows || 24,
+        cliSessionId: null,
+        memory: null,
+        outOfMemory: oom,
+        ...this._instanceMeta(id)
+      };
     }
     return {
       id: term.id,
-      status: term.status,
-      pid: term.pid,
+      status: hib ? 'STOPPED' : term.status,
+      hibernating: hib || !!term.isHibernating,
+      pid: hib ? null : term.pid,
       cwd: term.cwd || this.projectCwd || this.cwd,
       cols: term.cols,
       rows: term.rows,
       startTime: term.startTime,
       exitCode: term.exitCode,
       cliSessionId: term.cliSessionId || null,
+      approvalMode: term.approvalMode || null,
+      memory: hib ? null : mem,
+      outOfMemory: oom || !!term.outOfMemory,
       ...this._instanceMeta(id)
     };
   }
@@ -1227,17 +2071,104 @@ export class TerminalManager {
     return out;
   }
 
-  _pruneGeminiSettingsOnShutdown() {
+  /** Port a Gemini extension entry points at, or null. */
+  _geminiEntryPort(entry) {
+    const args = Array.isArray(entry?.args) ? entry.args : [];
+    const i = args.indexOf('--port');
+    const port = i === -1 ? NaN : Number(args[i + 1]);
+    return Number.isInteger(port) && port > 0 ? port : null;
+  }
+
+  /** True when something still listens on 127.0.0.1:port (the other OrcheDev server is running). */
+  _isPortListening(port, timeoutMs = 500) {
+    return new Promise((resolve) => {
+      const socket = net.connect({ host: '127.0.0.1', port });
+      const done = (ok) => { socket.destroy(); resolve(ok); };
+      socket.setTimeout(timeoutMs, () => done(false));
+      socket.once('connect', () => done(true));
+      socket.once('error', () => done(false));
+    });
+  }
+
+  /** Displaced entries whose server is still running: these are put back on shutdown. */
+  async _liveDisplacedGeminiEntries() {
+    const live = new Map();
+    for (const [key, entry] of this._displacedGeminiEntries) {
+      const port = this._geminiEntryPort(entry);
+      if (port && await this._isPortListening(port)) live.set(key, entry);
+    }
+    return live;
+  }
+
+  _pruneGeminiSettingsOnShutdown(restore = new Map()) {
     const extDir = this._geminiExtensionDir();
+    const extPath = this._geminiExtensionPath();
     try {
-      if (fs.existsSync(extDir)) {
+      if (!fs.existsSync(extPath)) {
+        if (fs.existsSync(extDir) && this._geminiServerNamesWritten.size > 0) {
+          try {
+            if (fs.readdirSync(extDir).length === 0) {
+              fs.rmdirSync(extDir);
+            }
+          } catch (e) {}
+        }
+        this._geminiServerNamesWritten.clear();
+        return;
+      }
+
+      let current = null;
+      try {
+        current = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+      } catch (e) {}
+
+      if (!current || typeof current !== 'object' || !current.mcpServers) {
+        this._geminiServerNamesWritten.clear();
+        return;
+      }
+
+      const ourKeys = [];
+      for (const [key, entry] of Object.entries(current.mcpServers)) {
+        if (this._isOurGeminiEntry(entry)) {
+          ourKeys.push(key);
+        }
+      }
+
+      if (ourKeys.length === 0) {
+        if (this._geminiServerNamesWritten.size > 0 || fs.existsSync(extDir)) {
+          logger.info('TERMINAL:CONFIG_PRUNE_SKIPPED', `Skipping Gemini extension prune: no entries owned by this server in ${extPath}`);
+        }
+        this._geminiServerNamesWritten.clear();
+        return;
+      }
+
+      const restored = [];
+      for (const key of ourKeys) {
+        if (restore.has(key)) {
+          current.mcpServers[key] = restore.get(key);
+          restored.push(key);
+        } else {
+          delete current.mcpServers[key];
+        }
+      }
+      if (restored.length) {
+        logger.info('TERMINAL:CONFIG_RESTORED', `Put back another running OrcheDev server's entries (${restored.join(', ')}) in ${extPath}`);
+      }
+
+      const remainingKeys = Object.keys(current.mcpServers);
+      if (remainingKeys.length === 0) {
         fs.rmSync(extDir, { recursive: true, force: true });
         logger.info('TERMINAL:CONFIG_PRUNED', `Removed Gemini extension directory on shutdown: ${extDir}`);
+      } else {
+        const tmpFile = path.join(extDir, `gemini-extension.json.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+        fs.writeFileSync(tmpFile, JSON.stringify(current, null, 2), 'utf8');
+        fs.renameSync(tmpFile, extPath);
+        logger.info('TERMINAL:CONFIG_PRUNED', `Pruned this server's entries (${ourKeys.join(', ')}) from Gemini extension: ${extPath}`);
       }
     } catch (e) {
       logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not remove Gemini extension directory on shutdown: ${e.message}`);
     }
     this._geminiServerNamesWritten.clear();
+    this._displacedGeminiEntries.clear();
   }
 
   async shutdownAll() {
@@ -1250,16 +2181,28 @@ export class TerminalManager {
     }
     await Promise.all(promises);
     this.terminals.clear();
+    this.stopMemorySampler();
+    this.stopHibernateCheck();
+    this._terminalMemory.clear();
+    this._memoryThresholdState.clear();
+    this._outOfMemoryTerminals.clear();
+    this._hibernating.clear();
+    this._idleSince.clear();
 
     // 0. Remove the OrcheDev-owned Gemini extension (~/.gemini/extensions/orchedev-workbench)
     //    so plain Gemini runs outside OrcheDev do not try to reach a stopped workbench.
     //    ~/.gemini/settings.json is never written here (BUG-013).
-    this._pruneGeminiSettingsOnShutdown();
+    //    BUG-020: if this server overwrote a running server's entry, that entry is put back.
+    let restoreEntries = new Map();
+    try { restoreEntries = await this._liveDisplacedGeminiEntries(); } catch (e) {}
+    this._pruneGeminiSettingsOnShutdown(restoreEntries);
 
     // 1. Restore pre-existing user configuration files
     for (const [file, original] of this.preExistingConfigs.entries()) {
       try {
-        fs.writeFileSync(file, original, 'utf8');
+        if (this._isOurGeneratedFile(file)) {
+          fs.writeFileSync(file, original, 'utf8');
+        }
       } catch (e) {}
     }
     this.preExistingConfigs.clear();
@@ -1268,7 +2211,11 @@ export class TerminalManager {
     for (const file of this.generatedFiles) {
       try {
         if (fs.existsSync(file)) {
-          fs.unlinkSync(file);
+          if (this._isOurGeneratedFile(file)) {
+            fs.unlinkSync(file);
+          } else {
+            logger.info('TERMINAL:CONFIG_PRUNE_SKIPPED', `Skipping unlinking generated file owned by another server: ${file}`);
+          }
         }
       } catch (e) {}
     }

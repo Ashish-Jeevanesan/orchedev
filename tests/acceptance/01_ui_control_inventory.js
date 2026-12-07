@@ -3,12 +3,14 @@
 
 import { WorkbenchServer } from '../../server/server.js';
 import path from 'path';
+import { makeTempHome } from '../helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
 async function run() {
   console.log('--- Acceptance Suite 1: UI Control & Endpoint Inventory ---');
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('accept01_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   const checks = [];
 
@@ -80,6 +82,7 @@ async function run() {
 
   } finally {
     await server.shutdown();
+    cleanup();
   }
 
   const allPassed = checks.every(c => c.passed);

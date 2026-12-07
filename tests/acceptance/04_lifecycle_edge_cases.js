@@ -5,12 +5,14 @@ import { WorkbenchServer } from '../../server/server.js';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { makeTempHome } from '../helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
 async function run() {
   console.log('--- Acceptance Suite 4: Lifecycle Edge Cases & Concurrency ---');
-  const server = new WorkbenchServer({ cwd: CWD, port: 0, allowHeadless: true /* legacy live-model suite */ });
+  const { homeDir, cleanup } = makeTempHome('accept04_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir, allowHeadless: true /* legacy live-model suite */ });
   const { port, sessionToken } = await server.start();
   const checks = [];
 
@@ -187,6 +189,7 @@ async function run() {
 
   } finally {
     await server.shutdown();
+    cleanup();
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (e) {}
   }
 

@@ -244,7 +244,7 @@ async function runTests() {
     // Point WORKBENCH_CODEX_BIN to current node executable so resolveCommand succeeds everywhere
     process.env.WORKBENCH_CODEX_BIN = process.execPath;
     try {
-      const tm = new TerminalManager({ cwd: tmp, profileStorePath: path.join(tmp, 'profiles.json') });
+      const tm = new TerminalManager({ cwd: tmp, profileStorePath: path.join(tmp, 'profiles.json'), homeDir: path.join(tmp, 'home') });
       const codexInst = tm.createInstance({ profileId: 'codex', name: 'Codex-Worker' });
       assert(codexInst && codexInst.integration === 'codex', 'Created Codex terminal instance');
 
@@ -268,7 +268,9 @@ async function runTests() {
   {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orchedev_rest_suite_'));
     const serverCwd = path.join(tmp, 'workspace');
+    const tmpHome = path.join(tmp, 'home');
     fs.mkdirSync(serverCwd, { recursive: true });
+    fs.mkdirSync(tmpHome, { recursive: true });
 
     const server = new WorkbenchServer({
       cwd: serverCwd,
@@ -277,7 +279,8 @@ async function runTests() {
       profileStorePath: path.join(tmp, 'p.json'),
       dispatch: false,
       usageScan: false,
-      agentApproval: 'auto'
+      agentApproval: 'auto',
+      homeDir: tmpHome
     });
 
     const { port, sessionToken } = await server.start();
@@ -355,6 +358,11 @@ async function runTests() {
       assert(restartCall === null, 'restartTerminal not called while terminal is busy');
 
       // Resume with force:true -> 200 with terminalId 'claude', and restartTerminal stub was called with {resumeSessionId}
+      // (BUG-018 added a resumable check before anything is stopped; this suite has no real
+      // transcript for this id, so mark it resumable here. tests/test_gemini_resume_resilience.js
+      // covers the real check end to end.)
+      const realIsResumable = server.cliSessionRegistry.isSessionResumable.bind(server.cliSessionRegistry);
+      server.cliSessionRegistry.isSessionResumable = (agent, id) => id === 'sess-claude-test' || realIsResumable(agent, id);
       const forceRes = await api('POST', '/api/sessions/resume', { agent: 'claude', sessionId: 'sess-claude-test', force: true });
       assert(forceRes.status === 200, 'Resume with force:true returns 200');
       assert(forceRes.data?.terminalId === 'claude', "Resume returns terminalId 'claude'");

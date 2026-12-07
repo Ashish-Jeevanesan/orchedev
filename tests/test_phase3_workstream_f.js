@@ -380,7 +380,7 @@ async function runWorkstreamFTests() {
 
     // 21. Purely generated config unlinked completely
     console.log('[Test 21] Purely generated config unlinked completely...');
-    const claudeMcpFile = path.join(os.tmpdir(), 'orchedev_claude_mcp_config.json');
+    const claudeMcpFile = termMgr._claudeConfigPath('claude'); // per-server name (BUG-020): never the live app's file
     if (fs.existsSync(claudeMcpFile)) fs.unlinkSync(claudeMcpFile);
 
     termMgr.getTerminalConfig('claude', TEMP_WORKSPACE);

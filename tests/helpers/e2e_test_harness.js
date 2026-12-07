@@ -36,7 +36,10 @@ export class E2ETestHarness {
 
   async startIsolatedServer({ fixtureDir = null, port = 0, timeouts = {} } = {}) {
     const cwd = fixtureDir || this.createFixtureDir('server');
-    const server = new WorkbenchServer({ cwd, port, agentApproval: 'required' /* this suite exercises the human approval gate for agent tasks */ });
+    const homeDir = this.createFixtureDir('home');
+    fs.mkdirSync(path.join(homeDir, 'AppData', 'Local'), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, 'AppData', 'Roaming'), { recursive: true });
+    const server = new WorkbenchServer({ cwd, port, homeDir, agentApproval: 'required' /* this suite exercises the human approval gate for agent tasks */ });
     const { port: allocatedPort, sessionToken } = await server.start();
 
     // Apply custom test timeouts if provided

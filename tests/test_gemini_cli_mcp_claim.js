@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import { WorkbenchServer } from '../server/server.js';
 import { DelegationState } from '../server/intercom_service.js';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,14 +35,17 @@ async function main() {
   }
 
   // 1. Start Workbench Server
-  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('gemini_claim_');
+  fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, '.gemini', 'settings.json'), '{}', 'utf8');
+  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   server.terminalManager.setProjectCwd(TEMP_WORKSPACE);
   console.log(`[Step 1] Workbench running on 127.0.0.1:${port}`);
 
   // 2. Prepare terminal configuration in temp_workspace
   const geminiConfig = server.terminalManager.getTerminalConfig('gemini', TEMP_WORKSPACE);
-  const userSettingsFile = path.join(os.homedir(), '.gemini', 'settings.json');
+  const userSettingsFile = path.join(homeDir, '.gemini', 'settings.json');
   assert(fs.existsSync(userSettingsFile), 'User profile ~/.gemini/settings.json exists');
   assert(!fs.existsSync(path.join(TEMP_WORKSPACE, '.gemini', 'settings.json')), 'Workspace .gemini/settings.json not polluted');
 
@@ -132,6 +136,7 @@ async function main() {
   console.log('===============================================================\n');
 
   await server.shutdown();
+  cleanup();
 
   if (failed > 0) {
     process.exit(1);

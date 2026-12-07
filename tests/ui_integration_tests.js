@@ -5,6 +5,7 @@ import { WorkbenchServer } from '../server/server.js';
 import { WebSocket } from 'ws';
 import { execSync } from 'child_process';
 import path from 'path';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
@@ -43,11 +44,12 @@ async function main() {
   console.log('  Agent Workbench UI & Server Integration Test Suite');
   console.log('===============================================================\n');
 
+  const { homeDir: uiHome, cleanup: cleanupHome } = makeTempHome('ui_integ_');
   const results = [];
 
   // Test 1: Application startup, loopback binding & auth
   results.push(await runTest('1. Startup, Loopback Binding & Authentication', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     // Probe 1: Health check without auth
@@ -74,7 +76,7 @@ async function main() {
 
   // Test 2: Starting and stopping interactive terminals
   results.push(await runTest('2. Starting and Stopping Interactive Terminals', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     // Start claude terminal
@@ -107,7 +109,7 @@ async function main() {
 
   // Test 3: Keyboard input and terminal resize via WebSocket
   results.push(await runTest('3. Keyboard Input & Terminal Resize via WebSocket', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/terminal?id=claude`, [`token.${sessionToken}`], {
@@ -146,7 +148,7 @@ async function main() {
 
   // Test 4: Submitting a delegated task & receiving lifecycle events
   results.push(await runTest('4. Task Submission & Real-time Lifecycle Events', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     const eventsWs = new WebSocket(`ws://127.0.0.1:${port}/ws/events`, [`token.${sessionToken}`], {
@@ -246,7 +248,7 @@ async function main() {
 
   // Test 5: Correlated response retrieval
   results.push(await runTest('5. Correlated Response Querying via REST API', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     const corrId = `CORR_QUERY_${Date.now()}`;
@@ -308,7 +310,7 @@ async function main() {
 
   // Test 6: Rendering failure and timeout states
   results.push(await runTest('6. Task Timeout State Transition', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     const corrId = `CORR_TO_${Date.now()}`;
@@ -349,7 +351,7 @@ async function main() {
 
   // Test 7: Closing the application while a task is running
   results.push(await runTest('7. Shutdown While Delegated Task is Running', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     const corrId = `CORR_RUNNING_SHUTDOWN_${Date.now()}`;
@@ -376,7 +378,7 @@ async function main() {
 
   // Test 8: Input isolation between interactive terminal and delegated tasks
   results.push(await runTest('8. Terminal Input vs. Delegated Task Isolation', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     // Start interactive claude terminal
@@ -469,7 +471,7 @@ async function main() {
 
   // Test 9: Preventing orphaned child processes after shutdown
   results.push(await runTest('9. Zero Orphaned Processes Guarantee on Shutdown', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     // Start both claude and gemini interactive terminals
@@ -503,7 +505,7 @@ async function main() {
 
   // Test 10: Handling unavailable CLIs and startup failures gracefully
   results.push(await runTest('10. Graceful Error Handling for Invalid Requests', async () => {
-    const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+    const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir: uiHome });
     const { port, sessionToken } = await server.start();
 
     // 1. Invalid terminal ID
@@ -541,6 +543,8 @@ async function main() {
   const passCount = results.filter(r => r.passed).length;
   console.log(`Total: ${passCount} / ${results.length} PASSED`);
   console.log('===============================================================\n');
+
+  cleanupHome();
 
   if (!allPassed) process.exit(1);
   process.exit(0);

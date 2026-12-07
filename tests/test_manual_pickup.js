@@ -175,6 +175,8 @@ async function runTests() {
     // 6. REST API: POST /api/terminals/:id/pickup
     // ──────────────────────────────────────────────────────────────────────────
     console.log('\n[Part 6] REST endpoint POST /api/terminals/:id/pickup');
+    const tmpHome = path.join(tmpRoot, 'home');
+    fs.mkdirSync(tmpHome, { recursive: true });
     const server = new WorkbenchServer({
       cwd: serverCwd,
       port: 0,
@@ -182,7 +184,8 @@ async function runTests() {
       profileStorePath: path.join(tmpRoot, 'profiles.json'),
       dispatch: true,
       usageScan: false,
-      agentApproval: 'auto'
+      agentApproval: 'auto',
+      homeDir: tmpHome
     });
 
     const { port, sessionToken } = await server.start();

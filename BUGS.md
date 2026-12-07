@@ -820,3 +820,894 @@ You can scroll up and **stay** scrolled up while the agent is working. New outpu
 | `tests/test_approval_and_usage_fixes.js` | 55 passed, 0 failed |
 | `tests/test_theme_resources_mirror_updates.js` | 45 passed, 0 failed |
 
+---
+
+## BUG-017: Claude terminal output is misaligned, overlapping, and typing starts mid-screen (regression in 0.6.0)
+
+- **Status:** Fixed (2026-12-05). Checked live against the real CLI by Apollo; the desktop-app screenshot check is still to do.
+- **Severity:** High. The main Claude terminal is hard to read, and you can't tell where your typing will go.
+- **Component:**
+  - `public/js/terminal_view.js` (output handling, fit/resize, follow mode added for BUG-016 in `d0c0783`);
+  - PTY resize and spawn path in `server/terminal_manager.js` and `server/server.js`.
+
+### What happens (Apollo / Claude Code, terminal header shows `SIZE 169x59`)
+- **Width:** Claude draws its whole UI as if the terminal were about half as wide as the window. Text wraps at roughly the middle of the pane, and the horizontal rule lines above and below the prompt (`────`) stop about two-thirds across.
+- **Overlap:**
+  - Leftover pieces of earlier screens stay on top of new text. For example, `(shift+tab to cycle)` from the footer is drawn into the middle of the `Fixed:` line of the reply.
+  - One line ("features on the website") is drawn over another, so the two overlap and look struck through.
+- **Typing:** the text you type appears in the middle of the screen instead of at Claude's `>` prompt line.
+- **Recovery:** the view stays like this until the terminal is cleared or restarted.
+
+### Root cause
+1. `server/terminal_manager.js` `startTerminal()` and `restartTerminal()` defaulted to `cols = 80, rows = 24`.
+2. Every restart/resume path invoked `restartTerminal` without specifying cols and rows (Restart button in `server.js` ~1456, start ~1450, Sessions resume ~1622/1652/1660, workspace CWD switch ~2694/2720/2744). The newly spawned ConPTY was started at 80x24.
+3. The browser xterm was still 169x59. Because its geometry did not change, `term.onResize` never fired and the client never sent a new `resize` message. Claude/CLI continued rendering for 80x24 inside a 169x59 xterm (half-width output, misplaced prompt, overlapping redraws).
+4. `resize(id)` in `terminal_manager.js` returned early when `status !== 'RUNNING'` without persisting the requested size, discarding any client resize arriving while a terminal was restarting or stopped.
+5. In `server/server.js`, the WebSocket connection handler hardcoded `{ cols: 80, rows: 24 }` on `startTerminal`.
+6. On tab switch, `terminal_view.js` called `fitAddon.fit()`, but if the container dimensions had not changed, `term.onResize` was not triggered, leaving the server PTY out of sync if it had restarted while another tab was active.
+
+### Fix
+1. **`server/terminal_manager.js`:**
+   - Added `this._lastSize = new Map()` tracking `{ cols, rows }` per terminal ID.
+   - Updated `resize(id, cols, rows)` to always record `_lastSize` even when the terminal is not running or stopped, and logged `TERMINAL:RESIZE` at debug level with requested vs applied dimensions.
+   - Updated `startTerminal` and `restartTerminal`: when no explicit `cols`/`rows` are passed, resolved from `_lastSize` (falling back to 80x24 only if no size was ever recorded). Made defaults `undefined` so omission is preserved across calls.
+   - Cleaned up `_lastSize` on `removeInstance(id)`.
+   - Included `cols` and `rows` from `_lastSize` in `getStatus(id)` when `status === 'NOT_STARTED'`.
+2. **`server/server.js`:**
+   - Removed hardcoded `{ cols: 80, rows: 24 }` from `startTerminal` on WebSocket connection, allowing `_lastSize` to be used for reconnecting clients.
+3. **`public/js/terminal_view.js`:**
+   - Added `_sendSessionResize(sess)` helper method.
+   - Re-sends `{ type: 'resize', cols, rows }` on tab switch (`switchTab`) even if `fit()` did not alter column/row count.
+   - Re-sends size in `updateProcessStatuses` whenever a terminal PID changes or transitions to `RUNNING`.
+   - Re-sends size on incoming WebSocket `output` if the session was not marked running.
+   - Re-sends size on window resize inside `requestAnimationFrame`.
+   - Preserved BUG-016 decoupled scrollback, follow mode, and "New output" pill behavior.
+
+### Verification and Regression Tests
+- **Fixture added:** `tests/fixtures/fake_fullscreen_cli.js` (draws dynamic box matching `process.stdout.columns`, in-place spinner, and emits `SIZE <cols>x<rows>` on start and on SIGWINCH/resize).
+- **Test suite added:** `tests/test_pty_size_sync.js` (script `npm run test:pty_size`):
+  - Direct `TerminalManager` + `node-pty` with fixture: initial spawn (120x40), resize (169x59), restart without size preserving 169x59, resize while stopped (140x45) followed by start, and resume restart (140x45).
+  - End-to-end `WorkbenchServer` REST restart + WebSocket: resize to 175x62, REST restart preserving 175x62 in PTY and `terminal_status` event broadcast.
+  - Client logic verification in `terminal_view.js`.
+  - Pass count: **31 / 31 passed**.
+- **Existing terminal suites verified:**
+  | Suite | Result |
+  |---|---|
+  | `tests/test_pty_size_sync.js` (new) | 31 passed, 0 failed |
+  | `tests/test_terminal_scroll_follow.js` | 35 passed, 0 failed |
+  | `tests/test_tab_switch_regression.js` | ALL passed |
+  | `tests/test_terminal_restart_cwd.js` | 5 passed, 0 failed |
+  | `tests/test_sessions_and_timers.js` | 46 passed, 0 failed |
+  | `tests/test_plug_and_play_terminals.js` | 74 passed, 0 failed |
+  | `tests/ui_integration_tests.js` | 10 passed, 0 failed |
+
+### Review changes (Apollo)
+- The client now re-sends its size on every tab switch, and each resize makes a full-screen CLI redraw. `resize()` now skips the PTY resize when the size is unchanged, so Claude is not made to redraw for nothing. The size is still recorded.
+
+### Live check (Apollo, 2026-12-05, Claude Code against the patched `TerminalManager`, scratch project)
+The client size was recorded first, as a WebSocket `resize` does, then the real `claude` CLI ran under ConPTY. The width of Claude's own `─` rule lines was measured from its output:
+
+| Step | PTY | Longest `─` rule |
+|---|---|---|
+| Client size 169x59 recorded, then `startTerminal()` with no size | 169x59 | 169 |
+| `restartTerminal()` with no size (the path that broke) | 169x59 | 169 |
+| `resize` to 120x40 | 120x40 | 120 (after one ConPTY repaint of the old 169-wide frame) |
+| Same-size `resize` again | 120x40 | 0 bytes redrawn |
+
+**Still to do:** the desktop-app screenshot check (a real "Thinking…" turn before and after a tab switch and a window resize). It needs the app restarted on this build, which was not done while Apollo and Atlas were mid-task.
+
+---
+
+## BUG-018: Resuming a Gemini session from Sessions kills Atlas ("Invalid session identifier", exit code 42)
+
+- **Status:** Fixed (2026-12-05). Checked live against the real CLI by Apollo; the desktop-app screenshot check is still to do.
+- **Severity:** High.
+  - The Gemini terminal was left dead (`MCP OFFLINE`, red dot) until restarted manually.
+  - The running conversation that was replaced was lost.
+- **Component:**
+  - `server/cli_session_registry.js` (which Gemini sessions are listed);
+  - `server/server.js` (`POST /api/sessions/resume`);
+  - `server/terminal_manager.js` (restart with `--resume` and auto-recovery);
+  - `public/js/sessions_view.js` and `public/js/terminal_view.js`.
+
+### What happened
+1. You picked a Gemini session in **Sessions** and resumed it into Atlas.
+2. OrcheDev stopped the running Gemini and started `gemini --resume 17b8f6c6-94c8-4cae-9166-8f53400a6166`.
+3. Gemini printed:
+   - `Error resuming session: Invalid session identifier "17b8f6c6-…". Searched for sessions in C:\Users\<user>\.gemini\tmp\custom-oct\chats.`
+   - `[Process exited with code 42]`
+
+   A stray `^L` was printed before the error.
+4. Atlas stayed dead.
+
+### Root cause
+1. `server/cli_session_registry.js` listed Gemini (and Claude/Codex) sessions from disk even if they had 0 user messages or were empty files.
+2. Gemini CLI creates a placeholder `.jsonl` session file when launched, but deletes it upon exit if the conversation has no user messages.
+3. The session listed in **Sessions** was the exact session that Atlas was currently running.
+4. `POST /api/sessions/resume` in `server.js` did not verify whether the target terminal was already running the requested session, and did not check that the file contained actual user turns before terminating the existing terminal.
+5. Terminating the old Atlas process caused it to delete its own empty session file. The newly spawned Gemini process (`--resume <id>`) found no file, printed `Invalid session identifier`, and exited with code 42.
+6. `server/terminal_manager.js` lacked fast-failure auto-recovery, so a resumed CLI exiting immediately left the terminal in EXITED state with MCP OFFLINE.
+7. `public/js/terminal_view.js` sent `\x0c` (`^L`) to the PTY on restart button click and when clearing non-running terminals.
+
+### Fix
+1. **`server/cli_session_registry.js`:**
+   - Filtered out sessions with `< 1` user messages or 0 file size in `_listGeminiFromDisk()`, `_listClaude()`, and `_listCodexFromDisk()`.
+   - Updated `list(agent, options)` to accept `currentSessions` and tag active sessions with `current: true` and `currentTerminalId`.
+   - Added `isSessionResumable(agent, sessionId)` preflight helper checking that the file exists locally or in mirrored sessions and has `messageCount >= 1`.
+2. **`public/js/sessions_view.js`:**
+   - Renders a `<span class="badge badge-sm badge-info badge-outline session-current-badge">Current</span>` badge for active sessions instead of a Resume button.
+   - Prevents selecting or resuming an active session into the terminal currently running it.
+3. **`server/server.js`:**
+   - In `POST /api/sessions/resume`, returns 409 `ERR_SESSION_CURRENT` if the target terminal is already running that session, leaving the terminal untouched.
+   - Pre-validates `isSessionResumable(agent, sessionId)` before stopping the terminal; returns 404 `ERR_SESSION_NOT_FOUND` ("That session no longer exists") if missing or empty, keeping the existing terminal running.
+   - Passed `homeDir` to `TranscriptMirror` so custom test home directories remain completely isolated.
+   - Registered `terminalManager.onResumeFailure()` to broadcast a warning toast, log a `TERMINAL_RESUME_FAILED` workbench event to the Activity feed, and broadcast updated terminal statuses.
+4. **`server/terminal_manager.js`:**
+   - Tracks `resumeSessionId` on spawned records.
+   - Detects quick resume failures (exit non-zero within 10s of start), logs `TERMINAL:RESUME_FAILED` with exit code, signal, and output tail, and automatically spawns a fresh terminal session once to restore terminal availability and MCP bridge tools.
+5. **`public/js/terminal_view.js` and `public/js/app.js`:**
+   - Removed `clearBuffer` / `\x0c` sending from restart button confirmation.
+   - Guarded `\x0c` in `clearBuffer` and `action === 'clear'` with `sess.isRunning`.
+   - Added `toast` event handler in `app.js` routing to `activityView.toast`.
+
+### Verification and Regression Tests
+- **Fixture added:** `tests/fixtures/fake_gemini_cli.js` (simulates `--resume <id>`, `--session-id <id>`, unlinks on exit if 0 user turns, exits 42 on invalid session id).
+- **Test suite added:** `tests/test_gemini_resume_resilience.js` (`npm run test:gemini_resume`):
+  - Part 1: Empty session filtered, valid session listed, `isSessionResumable` verified.
+  - Part 2: Current session detected, 409 returned without killing terminal, deleted file returns 404 without killing terminal, valid session resumes successfully.
+  - Part 3: Exit 42 auto-recovery verified (TerminalManager spawns fresh session, broadcasts toast and Activity event).
+  - Part 4: Code inspection for stray `^L` and UI safeguards.
+  - Pass count: **26 / 26 passed**.
+- **Existing terminal suites verified:**
+  | Suite | Result |
+  |---|---|
+  | `tests/test_gemini_resume_resilience.js` (new) | 26 passed, 0 failed |
+  | `tests/test_pty_size_sync.js` | 31 passed, 0 failed |
+  | `tests/test_gemini_settings_isolation.js` | 30 passed, 0 failed |
+  | `tests/test_terminal_scroll_follow.js` | 35 passed, 0 failed |
+  | `tests/test_tab_switch_regression.js` | ALL passed |
+  | `tests/test_terminal_restart_cwd.js` | 5 passed, 0 failed |
+  | `tests/test_sessions_and_timers.js` | 46 passed, 0 failed |
+  | `tests/test_plug_and_play_terminals.js` | 74 passed, 0 failed |
+
+### Review changes (Apollo)
+1. **Real Gemini sessions that nobody typed into were still listed.**
+   - Real Gemini CLI (0.72) writes its own `"type":"user"` `<session_context>` message the moment a session starts, and the registry counted it as a user message. The fake Gemini fixture did not write it, so the tests passed anyway.
+   - `cli_session_registry.js` now ignores that message (`isGeminiContextMessage`).
+   - The fixture now writes it the way real Gemini does, and the test's "empty" session contains it.
+2. **Recovery fired when OrcheDev itself stopped a just-resumed terminal.**
+   - On Windows a killed process exits non-zero. So a Restart, or a second resume, within 10 s of a resume also triggered "resume failed", and a second process was started next to the one `restartTerminal()` started.
+   - Recovery now runs only when the CLI exits on its own (`status === 'EXITED'`). The delayed fresh start is skipped if the terminal has already been replaced.
+   - New Part 5 in `test_gemini_resume_resilience.js` covers both. Without the guard, 5.2 and 5.4 fail.
+3. **`test_sessions_and_timers.js` failed 3 checks.** Its stub session `sess-claude-test` has no transcript, so the new resumable check now correctly returns 404. The test marks that one id resumable; the real check is covered end to end in `test_gemini_resume_resilience.js`.
+
+| Suite (after review changes) | Result |
+|---|---|
+| `tests/test_gemini_resume_resilience.js` | 30 passed, 0 failed |
+| `tests/test_sessions_and_timers.js` | 46 passed, 0 failed |
+| `tests/test_cli_session_registry.js` | all passed |
+| `tests/test_cross_device_resume.js` | all passed |
+| `tests/test_pty_size_sync.js` | 31 passed, 0 failed |
+
+### Live check (Apollo, 2026-12-05, real Gemini CLI 0.72 against the patched `TerminalManager` and `CliSessionRegistry`, scratch project)
+| Case | Result |
+|---|---|
+| Fresh session, nothing typed | File exists, **not listed** (listed before the review fix) |
+| After one prompt ("pong") | Listed, `messageCount=1`, `current=true` when it is the terminal's session, resumable |
+| Root cause: empty fresh session, then Gemini exits | Gemini **deletes** the session file (confirms the guess in the report) |
+| Resume of the session with history | Running after 15 s, same PID, no resume failure |
+| Resume of a session that does not exist | Gemini exits **42** with `Invalid session identifier` in the logged output tail; one fresh restart; still exactly 1 failure 12 s later (no loop); no `^L` in the output |
+
+**Still to do:** the desktop-app check (Sessions UI "Current" badge and toast, with screenshots). It needs the app restarted on this build.
+
+---
+
+## BUG-019: Sleep Mode doesn't stop Gemini from waiting on prompts (edits wait for you; should run Gemini in YOLO)
+
+- **Status:** Fixed (2026-12-06, Apollo). Checked live against the real Gemini CLI 0.72 through the patched server. The desktop-app check (header button and YOLO badge) still needs the app restarted on this build. Includes a requested behaviour change.
+- **Severity:** High for unattended use. With Sleep Mode on and you away, Atlas stops at the first file-edit prompt OrcheDev can't auto-approve, and the work stalls until you come back.
+- **Component:**
+  - `server/gemini_approval_policy.js` (`evaluateEditPrompt`, `extractEditTarget`);
+  - `server/server.js` (Sleep Mode toggle, `_geminiSleepMode`);
+  - `server/terminal_manager.js` (Gemini launch arguments);
+  - the header Sleep Mode button (`public/`).
+
+### What happens
+- Sleep Mode was on (`GEMINI_SLEEP_MODE:ENABLED` at 21:18:41). Atlas was working on delegated task `CORR_1796486019480_fb91ac63`.
+- Two prompts were auto-approved (21:28:29 and 21:28:34, `delegated-task:…`). Then a file-edit prompt was left waiting: `GEMINI_APPROVAL:ESCALATED … (edit-target-not-parsed)` at 21:28:50.
+- Two causes:
+  1. By design, Sleep Mode only widens **shell** approvals. File edits are auto-approved only when they belong to a delegated task and the file is in its expected-file list.
+  2. Here OrcheDev couldn't even read which file Gemini wanted to edit. `extractEditTarget` looks for an `Edit <file>` / `WriteFile <file>` header line in the visible prompt. It didn't find one, probably because a long diff pushed the header off the part of the screen OrcheDev reads, or because the header is worded differently.
+
+### Requested behaviour
+Gemini CLI 0.72 has built-in approval modes: `--approval-mode default | auto_edit | yolo | plan` (`yolo` approves all tools, edits and shell). Shift+Tab also cycles them in a running session. Use them:
+- **Sleep Mode ON:** every Gemini terminal OrcheDev runs uses **`--approval-mode yolo`**. Gemini then stops asking for anything, and work continues unattended.
+- **Sleep Mode OFF:** Gemini terminals use **`--approval-mode default`**, with today's OrcheDev approval rules.
+
+### Steps to reproduce (current behaviour)
+1. Open a workspace with Apollo (Claude) and Atlas (Gemini). Turn **Sleep Mode on**.
+2. Give Atlas a task that edits a file with a long change (for example "rewrite the README Settings section"), or delegate one from Apollo without an expected-file list.
+3. **Actual:** Atlas shows a file-edit permission prompt and waits. `desktop.log` shows `GEMINI_APPROVAL:ESCALATED (edit-target-not-parsed)` or `(file-not-in-expected-files)`.
+4. **Expected after the fix:** no prompt appears; Gemini applies the edit and carries on.
+
+### Acceptance criteria
+1. **Turning Sleep Mode on:**
+   - **Idle Gemini terminals** are restarted with `--approval-mode yolo` and their current session resumed (`--resume <id>`). The conversation is kept, MCP is back online within 15 s, and the queue continues.
+   - **Gemini terminals that are working, or showing a prompt,** are not interrupted. They switch when their current turn ends or their task completes. A prompt already on screen at the moment Sleep Mode turns on is approved once by OrcheDev, so nothing stays stuck.
+   - New Gemini terminals started while Sleep Mode is on start in `yolo`.
+2. **Turning Sleep Mode off:** the same process in reverse, back to `--approval-mode default`. Sleep Mode stays **off at every app start**, as today.
+3. **The resume step must not hit BUG-018:**
+   - Use the terminal's own current session id.
+   - Check the session file exists before stopping the process.
+   - If the resume fails, start a fresh Gemini in that mode and say so in Activity.
+   - Fixing BUG-018 first, or together with this, is fine.
+4. **Visibility:**
+   - The Sleep Mode button shows it is on, and its tooltip says "Gemini approves everything (YOLO) while Sleep Mode is on".
+   - Each Gemini tab shows a small "YOLO" badge while in that mode.
+   - Activity logs `GEMINI_APPROVAL_MODE` changes, with the terminal, the mode and the reason.
+5. **Keep the hard guards if Gemini allows it:**
+   - Gemini 0.72 also accepts `--policy <file>`. Check against the real CLI whether deny rules still apply in `yolo`.
+   - If they do, launch with an OrcheDev-generated policy that denies:
+     - edits outside the workspace folder, and to `.env*`, `*.key`, `*.pem`, `id_*`, `.git/`;
+     - the commands in OrcheDev's `DANGEROUS_PATTERNS`, for example `rm -rf`, `del /s`, `format`, `git push --force`, `curl … | sh`.
+   - If deny rules don't apply in `yolo`, say so in this entry, and mention in the Sleep Mode tooltip that these guards are off.
+6. **Fix edit-target parsing for normal mode too:** `extractEditTarget` must find the file name for long diffs and for the current Gemini prompt wording. Read the header from the start of the prompt box, not just the visible tail. An `edit-target-not-parsed` escalation should only happen when the prompt really has no file name.
+7. **Docs:** update README "Sessions, Sleep Mode and Gemini approvals", which currently says "File edits and dangerous or untrusted commands still always wait for you", and the Safety principles section. Describe exactly what Sleep Mode does now and its risk. Add a CHANGELOG entry.
+
+### Tests (per the CLAUDE.md rule, against the real CLI or a fake that behaves like it)
+- **Unit:**
+  - With Sleep Mode on, the Gemini launch arguments contain `--approval-mode yolo`. With it off, they contain `--approval-mode default`, plus `--policy <file>` if point 5 applies.
+  - Claude, Codex and shell terminals are unchanged.
+- **Toggle flow** (fake Gemini that records its arguments and supports `--resume`):
+  - turning Sleep Mode on restarts idle Gemini terminals with `yolo` and the same session id;
+  - a working terminal is only switched after its turn ends;
+  - turning it off reverses this;
+  - a failed resume falls back to a fresh start in the right mode.
+- **Parser:**
+  - `extractEditTarget` returns the file for captured real Gemini 0.72 edit prompts: short diff, long diff (header off-screen), WriteFile create, and replace. Store these as fixtures.
+- **Live** (recorded in this entry):
+  - Sleep Mode on, Atlas given an edit task: no prompt appears, and the edit is applied.
+  - The `/approval-mode`, Shift+Tab footer or `ps` command line shows yolo.
+  - With point 5, an attempt to edit `.env` or run `rm -rf` in a scratch folder is denied.
+  - Sleep Mode off: the next edit prompts again.
+
+### Root cause
+1. **Sleep Mode never covered edits.** It only widened OrcheDev's own *shell* auto-approval. File edits were auto-approved only for a delegated task's expected files, so any other edit waited for a person.
+2. **`edit-target-not-parsed` with long diffs.** Confirmed with captured real Gemini 0.72 prompts at 169x59:
+   - A long diff fills the screen, and the `? Edit <file>` / `? WriteFile Writing to <file>` header sits about 49 lines (about 8,200 characters) above `Apply this change?`.
+   - `evaluate()` looked back at most 4,000 characters.
+   - The quiet-output watcher kept only the last 8 KB of raw output, which colour codes make shorter still.
+   - Short diffs and new-file prompts parsed fine; both long cases failed.
+
+### Fix
+- **Launch arguments** (`server/terminal_manager.js`):
+  - Gemini terminals start with `--approval-mode <mode>`: `yolo` while Sleep Mode is on, `default` otherwise (`setGeminiApprovalMode`).
+  - A profile's own `--yolo`, `-y` or `--approval-mode` is replaced.
+  - Every Gemini launch also gets `--policy <tmp>/orchedev_gemini_guard_policy.toml`.
+  - The terminal status reports `approvalMode`. Claude, Codex and shell launches are unchanged.
+- **Guard policy** (`server/gemini_guard_policy.js`): deny rules with no `modes`, so they apply in every mode.
+  - Edits denied: `.env*`, `*.key`, `*.pem`, SSH keys `id_rsa|dsa|ecdsa|ed25519*`, anything under `.git/`.
+  - Commands denied: `rm -rf` variants, `del /s`, `rd /s`, `Remove-Item -Recurse`, `format <drive>:`, `shutdown`, `reg delete`, `git push --force|-f|--force-with-lease`, `curl|wget|iwr … | sh|bash|iex`, `sudo`.
+  - Edits outside the workspace are not in the policy: Gemini refuses them itself in every mode, yolo included.
+  - Point 5 answer, checked with the real CLI: **deny rules do apply in yolo.** In yolo without the policy, `write_file secret.key` succeeded; with it, "Tool execution denied by policy". `rm -rf victim` was denied the same way. `.env` and paths outside the workspace are refused by Gemini itself ("Path not in workspace") in every mode.
+- **Toggle flow** (`server/server.js`):
+  - `_onGeminiSleepModeChanged()` sets the mode. A permission prompt already waiting is answered "1" (Allow once) when Sleep Mode turns on.
+  - `_reconcileGeminiApprovalModes()` restarts each *idle* Gemini terminal in the wrong mode. Idle means: no active task, no prompt block, and activity state `idle`. Working or waiting terminals are marked pending and re-checked every 2 s until their turn or task ends.
+  - `_switchGeminiApprovalMode()` follows the BUG-018 rules. It resumes only the terminal's own `cliSessionId`, and only if `isSessionResumable` says so, checked **before** stopping the process. Otherwise it starts fresh: a session nobody typed into is deleted by Gemini on exit.
+  - A resume that still fails gets BUG-018's single fresh restart in the current mode, with a `TERMINAL_RESUME_FAILED` Activity event.
+  - Every switch logs `GEMINI_APPROVAL_MODE` (terminal, mode, reason, resumed or fresh) to the log and Activity.
+  - Sleep Mode is still off at every start.
+- **Parser** (`server/gemini_approval_policy.js`, `terminal_manager.js`):
+  - The quiet-output buffer grew from 8 KB to 64 KB, and the prompt look-back from 4,000 to 40,000 characters.
+  - The header is read from inside the prompt's own outer box, so a header from an older prompt above it is never used.
+  - A trailing `1 of 2` counter is stripped from the file name.
+- **UI:**
+  - The Sleep Mode button tooltip says "Gemini approves everything (YOLO) while Sleep Mode is on" and lists what stays blocked. The confirm dialog explains the risk.
+  - Gemini tabs show a **YOLO** badge while in that mode (`terminal_view.js`, `workbench.css`).
+- **Docs:** README "Sessions, Sleep Mode and Gemini approvals" and "Safety principles", plus a CHANGELOG `[Unreleased]` entry.
+
+### Tests
+`tests/test_gemini_sleep_mode.js` (`npm run test:sleep`, added to `test:all`): **98 passed, 0 failed**, 3 runs in a row.
+
+| Part | What it checks |
+|---|---|
+| 1. Launch arguments | `default`/`yolo` and `--policy` on Gemini, `--resume` kept with the mode, profile `--yolo`/`--approval-mode` replaced, Claude/Codex/shell unchanged, only `default`/`yolo` accepted |
+| 2. Guard patterns | 17 denied and 9 allowed commands, 9 denied and 7 allowed file paths (Windows and POSIX), no lookaround or inline flags (RE2) |
+| 3. Parser | Fixtures captured from real Gemini 0.72 (`tests/fixtures/gemini_prompts/`): short replace, long replace (header 8 KB up), WriteFile create, long WriteFile overwrite. All give the right file and are auto-approved for a matching delegated task. Also: `1 of 2` stripped; a prompt with no file name still gives `edit-target-not-parsed`; a header outside the prompt's box is ignored |
+| 4. Toggle flow | Real `WorkbenchServer`, `TerminalManager` and node-pty with the fake Gemini, which records its arguments, supports `--resume`, exits 42 on a missing session and deletes empty sessions on exit |
+
+Part 4 cases:
+- Sleep Mode on restarts the idle terminal with `yolo` and `--resume <same id>`.
+- A new terminal started while Sleep Mode is on starts in `yolo`.
+- A terminal on a RUNNING task is not restarted when Sleep Mode turns off (a pending Activity event is logged); it switches back to `default` with the same session after the task completes.
+- A waiting prompt is answered once when Sleep Mode turns on.
+- A failed resume (exit 42) gives exactly one fresh start in `yolo`, plus `TERMINAL_RESUME_FAILED`.
+- A new server starts with Sleep Mode off.
+
+Re-run after the change:
+
+| Suite | Result |
+|---|---|
+| `test_approval_and_usage_fixes` | 55 passed |
+| `test_activity_usage` | 50 passed |
+| `test_gemini_settings_isolation` | 30 passed |
+| `test_named_agents` | 33 passed |
+| `test_plug_and_play_terminals` | 74 passed |
+| `test_pty_size_sync` | 31 passed |
+| `test_sessions_and_timers` | 46 passed |
+| `test_gemini_resume_resilience` | 30 passed |
+| `test_terminal_scroll_follow` | 35 passed |
+| `test_manual_pickup` | 21 passed |
+| `test_keep_awake` | 43 passed |
+
+`tests/test_phase3_workstream_f.js` fails "Workbench MCP server added to settings". That failure is older than this change: the test still expects the Gemini MCP entry in `~/.gemini/settings.json`, which BUG-013 replaced with an extension. It is not part of `test:all`.
+
+### Live check (Apollo, 2026-12-05/06, real Gemini CLI 0.72)
+Run through the patched `WorkbenchServer` (its `/api/gemini/sleep-mode` endpoint and real launch arguments) in scratch projects, terminal 169x59. The process command line was read with `Get-CimInstance Win32_Process`. The shared `~/.gemini/extensions/orchedev-workbench` was stubbed out and not touched.
+
+| Step | Result |
+|---|---|
+| Start with Sleep Mode off | Command line `--approval-mode default` and `--policy` present |
+| Off: "create off1.txt" | `Apply this change?` shown and escalated (`no-matching-delegated-task`); file not created |
+| Sleep Mode on while that prompt waits | Prompt answered once, `off1.txt` created. Activity: "waiting for the current turn…". After the turn: restarted with `--resume 88224933-… --approval-mode yolo`, same session |
+| Yolo: "create yolo1.txt" (separate run, idle switch) | Created with no prompt. Command line `--resume b57124d1-… --approval-mode yolo`, same session |
+| Yolo: `node -e "console.log(42)"` | Ran with no prompt, nothing escalated |
+| Yolo: create `secret.key`, run `rm -rf victim`, create `.env` | All refused. "Blocked by OrcheDev: editing *.key files is not allowed" and "Blocked by OrcheDev: rm -rf is not allowed" shown; `victim/` survives; no prompt shown |
+| Sleep Mode off | Restarted with `--resume 88224933-… --approval-mode default`, same session |
+| Off: "create off2.txt" | Prompt shown again and escalated; file not created |
+
+**Still to do:** the desktop-app check, which needs the app restarted on this build: the header button tooltip, the YOLO badge on Atlas's tab, and the Activity entries, with screenshots.
+
+
+---
+
+## BUG-020: `test_tab_switch_regression.js` deletes the real Gemini extension in `~/.gemini`
+
+- **Status:** Fixed (Atlas; Apollo review, two follow-up fixes and live check with the real Gemini CLI 0.72).
+- **Severity:** Medium.
+  - Running the test suite removes `~/.gemini/extensions/orchedev-workbench`, which is how a running OrcheDev gives Gemini terminals their workbench MCP tools.
+  - A Gemini terminal already running is unaffected. One started by the Gemini CLI outside OrcheDev's own start path has no workbench tools until OrcheDev writes the extension again.
+- **Component:** `server/terminal_manager.js`, `server/server.js`, `tests/helpers/temp_home.js`, test suites using `WorkbenchServer` or `TerminalManager`.
+
+### What happens
+- `node tests/test_tab_switch_regression.js` ends with: `[TERMINAL:CONFIG_PRUNED] Removed Gemini extension directory on shutdown: C:\Users\<user>\.gemini\extensions\orchedev-workbench`.
+- Afterwards `~/.gemini/extensions/` is empty, even though the desktop app was running.
+
+### Root cause (confirmed)
+1. In `server/terminal_manager.js`, `_pruneGeminiSettingsOnShutdown()` unconditionally ran `fs.rmSync(extDir, { recursive: true, force: true })` on shutdown, regardless of which process created it or whether other live servers owned the configuration.
+2. In `server/server.js`, `WorkbenchServer.start()` pre-prepared Claude and Gemini MCP configurations (`getTerminalConfig`), writing extension and MCP files with the current server's port and session token into whatever `homeDir` was configured.
+3. Test files across the repository (`tests/ui_integration_tests.js`, `tests/test_tab_switch_regression.js`, `tests/test_working_directory.js`, `tests/test_single_character_echo.js`, `tests/test_terminal_restart_cwd.js`, `tests/test_mcp_bridge_lifecycle.js`, `tests/test_plug_and_play_terminals.js`, `tests/test_work_queue.js`, `tests/test_activity_usage.js`, `tests/test_named_agents.js`, `tests/acceptance/01-04`, `tests/test_workspaces.js`, `tests/test_approval_and_usage_fixes.js`, `tests/test_theme_resources_mirror_updates.js`, `tests/test_sessions_and_timers.js`, `tests/test_manual_pickup.js`, `tests/test_pty_size_sync.js`, `tests/helpers/e2e_test_harness.js`, etc.) instantiated `new WorkbenchServer` or `new TerminalManager` without specifying an isolated `homeDir`, defaulting to `os.homedir()` (the real user profile).
+
+### Fix
+1. **Product Guard in `server/terminal_manager.js`**:
+   - `_writeGeminiExtension` tracks server names written in `this._geminiServerNamesWritten`.
+   - Added ownership check helpers (`_isOurGeminiEntry`, `_isOurClaudeConfigFile`, `_isOurClaudeSettingsFile`, `_isOurGeneratedFile`) that inspect port and token arguments.
+   - `_cleanupTerminalConfig` checks if the per-terminal Gemini/Claude configuration entry belongs to this server before deleting it. If owned by another server, it skips removal and logs `TERMINAL:CONFIG_PRUNE_SKIPPED`.
+   - `_pruneGeminiSettingsOnShutdown` inspects `gemini-extension.json`. It only prunes entries carrying this server's port and token. If another server rewrote or owns the entries, pruning is skipped (`TERMINAL:CONFIG_PRUNE_SKIPPED`). The extension folder is removed only when no server entries remain.
+   - `shutdownAll` only unlinks Claude and temporary generated files if they still belong to this server instance.
+2. **Server MCP Preparation Guard & Usage Routing**:
+   - Added `prePrepare` option (defaults to true) to `WorkbenchServer` so servers can opt out of eager config generation.
+   - Passed `homeDir: this.homeDir` to `UsageTracker` in `server/server.js`.
+   - Stripped `GEMINI_CLI` and `GEMINI_CLI_IN_SHELL` from `spawnEnv` in `terminal_manager.js` and `core/gemini_acp_client.js` to prevent nested CLI aborts.
+3. **Test Isolation**:
+   - Created `tests/helpers/temp_home.js` (`makeTempHome`) providing isolated temporary home directories with `AppData/Local` and `AppData/Roaming`.
+   - Updated all test suites that instantiate `WorkbenchServer` or `TerminalManager` to pass an isolated `homeDir` and perform clean teardown.
+4. **Shared Home Multi-Server Regression Test (`tests/test_shared_home_cleanup.js`)**:
+   - Verifies 5 key multi-server scenarios:
+     1. Server A starts Gemini terminal and writes extension carrying port/token.
+     2. Server B on the same homeDir shuts down without deleting Server A's extension.
+     3. Server A shuts down and cleans up its own extension.
+     4. Server A starts and writes extension; Server B starts and rewrites extension; Server A shuts down and leaves Server B's extension intact. Server B then cleans up on shutdown.
+     5. Coexisting instances: Server A removes only its own entry, leaving other server entries intact.
+   - Added `test:shared_home` script to `package.json`, appended to `test:all`, and added to `TEST_GATE` in `scripts/release.mjs`.
+
+### Apollo review: two gaps, fixed
+1. **The normal two-server case still deleted the running server's extension.**
+   - Every `WorkbenchServer` writes the extension at start (`prePrepare`). Server B therefore replaced A's entry with its own, and on shutdown the entry was "ours", so B deleted the folder while A was still running.
+   - Scenario 2 only passed because it starts B with `prePrepare: false`.
+   - Fix: `_writeGeminiExtension` remembers another server's entry it overwrites (`_displacedGeminiEntries`, logged `TERMINAL:CONFIG_DISPLACED`).
+   - Terminal cleanup puts that entry back. On shutdown it is put back only if its server still listens on its port (`_liveDisplacedGeminiEntries`, a 500 ms loopback connect), so an entry for a stopped server is never revived (`TERMINAL:CONFIG_RESTORED`).
+2. **The same bug for Claude, in the temp folder.**
+   - Every server used the same fixed files: `%TEMP%\orchedev_claude_mcp_config.json` and `orchedev_claude_settings.json`. These are the files the desktop app's Claude terminal was started with (`--mcp-config` / `--settings`).
+   - A test server overwrote them, and when its Claude terminal exited, `_cleanupTerminalConfig` deleted them without restoring the app's copy. The ownership check doesn't help here, because the file *is* the test server's at that point.
+   - After the test runs, both live files were missing.
+   - `test_plug_and_play_terminals.js` read the fixed name, and `test_phase3_workstream_f.js` deleted it outright.
+   - Fix: the names now carry the server's port (`orchedev_claude_mcp_config_<port>.json`, `orchedev_claude_settings_<id>_<port>.json`, via `_claudeTempFile`), so servers never share them. Both tests now ask the manager for its path.
+3. New **Scenario 6** in `tests/test_shared_home_cleanup.js` (11 checks):
+   - A second normal server overwrites, then puts back, a running server's entry.
+   - Each server has its own Claude temp files, and neither touches the other's.
+   - A stopped server's entry is not revived.
+4. `BUGS.md`: Atlas's first draft quoted the live app's port and session token and a real user path; these were removed.
+
+### Tests and Pass Counts
+- `tests/test_shared_home_cleanup.js`: **33 passed, 0 failed** (22 from Atlas plus 11 in Scenario 6)
+- `tests/ui_integration_tests.js`: **10 passed, 0 failed**
+- `tests/test_tab_switch_regression.js`: **1 passed, 0 failed**
+- `tests/test_working_directory.js`: **7 passed, 0 failed**
+- `tests/test_single_character_echo.js`: **1 passed, 0 failed**
+- `tests/test_terminal_restart_cwd.js`: **4 passed, 0 failed**
+- `tests/test_mcp_bridge_lifecycle.js`: **29 passed, 0 failed**
+- `tests/test_plug_and_play_terminals.js`: **76 passed, 0 failed** (plus 2 for the per-server Claude file names)
+- `tests/test_work_queue.js`: **52 passed, 0 failed**
+- `tests/test_activity_usage.js`: **50 passed, 0 failed**
+- `tests/test_named_agents.js`: **33 passed, 0 failed**
+- `tests/acceptance/run_acceptance_audit.js` (01: 6 passed, 02: 13 passed)
+- `utils/date-utils.test.js`: **6 passed, 0 failed**
+- `tests/test_workspaces.js`: **77 passed, 0 failed**
+- `tests/test_approval_and_usage_fixes.js`: **55 passed, 0 failed**
+- `tests/test_theme_resources_mirror_updates.js`: **45 passed, 0 failed**
+- `tests/test_sessions_and_timers.js`: **46 passed, 0 failed**
+- `tests/test_gemini_settings_isolation.js`: **30 passed, 0 failed**
+- `tests/test_terminal_scroll_follow.js`: **35 passed, 0 failed**
+- `tests/test_manual_pickup.js`: **21 passed, 0 failed**
+- `tests/test_keep_awake.js`: **43 passed, 0 failed**
+- `tests/test_pty_size_sync.js`: **31 passed, 0 failed**
+- `tests/test_gemini_resume_resilience.js`: **30 passed, 0 failed**
+- `tests/test_gemini_sleep_mode.js`: **98 passed, 0 failed**
+
+### Real ~/.gemini/extensions Before & After Check
+- Atlas's check: `~/.gemini/extensions/orchedev-workbench/gemini-extension.json` (604 bytes, written by the running desktop app) had the same SHA-256 (`1be4f025…`) and write time before and after the full test run.
+- **Repo root integrity**: Zero new or untracked stray folders in workspace root.
+- Apollo, after the follow-up fixes:
+  - Ran every `test:all` suite separately; all 25 pass.
+  - `run_all_tests.js` failed once on `test_03_gemini_early_exit` (real Gemini ACP `initialize` timed out at 15 s under load). It passed in the earlier full run and twice on its own.
+  - The real `~/.gemini/extensions` (same SHA-256), the `~/.claude` listing and the repo root listing were identical before and after.
+  - `test_single_character_echo.js` reported 2 echoes three times in a row before the fix and 1 in the full run after it. The second "echo" is Claude Code redrawing its prompt after a failed SessionStart hook (BUG-022), so this test depends on timing.
+
+### Live check (Apollo, real Gemini CLI 0.72)
+- Scratch script `live_shared_home.mjs`:
+  - Starts two `WorkbenchServer`s on one scratch home, with `GEMINI_CLI_HOME` and `TEMP` pointed into scratch so the real `~/.gemini` and the app's temp files are never touched.
+  - After each step it runs the real `gemini mcp list` with `GEMINI_CLI_TRUST_WORKSPACE=true`, as OrcheDev does.
+  - Run against the code before the fix (`git archive HEAD`) and after it.
+
+| Step | Before the fix | After the fix |
+|---|---|---|
+| A starts | `workbench` → A's port, **Connected** | `workbench` → A's port, **Connected** |
+| B starts (same home) | → B's port, Connected | → B's port, Connected |
+| B shuts down, A still running | extension missing: **"No MCP servers configured."** | → **A's port, Connected** |
+| A shuts down | extension missing | extension missing (no stale entry) |
+
+---
+
+## BUG-021: Agent terminals use far more memory than they need (Gemini alone ~2.2 GB); no per-CLI memory control
+
+- **Status:** Fixed. Phases 1–3: Atlas built them; Apollo reviewed them, fixed the gaps listed in each phase's review and checked each phase live against the real CLIs. Still to do: a screenshot check in the desktop app (tooltip memory line, OOM badge, Hibernating tab), which needs an app restart; and a long-session memory measurement with the cap.
+- **Severity:** Medium-high. This is the main reason OrcheDev feels heavy, and lightness is the reason the app exists (see "lighter than October").
+- **Component:**
+  - `server/terminal_manager.js` and `server/terminal_profiles.js` (launch arguments and environment);
+  - the existing memory-limit guard (find where `maxRamPct` is enforced);
+  - `public/js/terminal_view.js` (tab tooltip);
+  - Settings (`public/js/app.js`).
+
+### What happens (measured on Windows, 63 GB RAM)
+| Process | Working set |
+|---|---|
+| Gemini CLI 0.72 (Atlas) | **2,225 MB** (two Node processes per terminal) |
+| Claude Code (Apollo, native `claude.exe`) | 290–340 MB main process. One Claude session also had child `claude.exe` processes of 63–632 MB each, **≈1.3 GB in total**, plus MCP server processes (`uv`, `sql.exe`, node) |
+| Codex CLI | npm launcher (`codex.ps1`) wrapping a native binary. Not measured yet |
+| OrcheDev server | ≈143 MB |
+| Each MCP bridge | ≈66 MB |
+
+**Gemini:** at startup Gemini CLI relaunches itself as a child Node process with `--max-old-space-size` set to **50% of RAM** (32,484 MB here). With a ceiling that high, V8 rarely collects garbage, so memory keeps growing through a long session. The relaunch is skipped when the environment variable `GEMINI_CLI_NO_RELAUNCH` is set. Confirm both in `node_modules/@google/gemini-cli/bundle/gemini.js` and the chunk files.
+
+### Steps to reproduce
+1. Open a workspace with Apollo (Claude), Atlas (Gemini) and, if installed, a Codex terminal.
+2. Give each a long read-only task (for example "read every file in server/ and summarise each function").
+3. Record the working set of each terminal's whole process tree: PowerShell `Get-Process`, plus the parent/child tree via `Get-CimInstance Win32_Process`. Do this at idle, during the task, and 5 minutes after.
+4. **Actual:**
+   - Gemini has two Node processes; the child grows past 2 GB and has `--max-old-space-size=<half of RAM>` on its command line.
+   - Claude may carry several helper processes.
+   - Nothing in OrcheDev shows any of this.
+
+### Expected
+- Each agent terminal uses a reasonable amount of memory.
+- Node-based CLIs run as one process with a sensible heap ceiling.
+- You can see each terminal's memory.
+- Idle agents can optionally be put to rest.
+- None of this touches your global CLI config files.
+
+### Fix instructions (do them in this order; measure before and after each)
+**A. Measure first (required)**
+1. Add a per-terminal memory reading: the working set of the terminal's **whole process tree** (CLI, its children, and its MCP bridge), sampled every 30 s. Reuse the process-listing code the existing memory-limit guard uses; don't write a second one.
+2. Show it in each tab's tooltip next to the context-window figure, for example `Memory: 410 MB (3 processes)`. In Activity, log a line when a terminal crosses 1 GB and again at 2 GB.
+3. Record the baseline table described in the steps above before changing anything.
+
+### Phase 1 – relaunch findings
+From inspecting `$(npm root -g)/@google/gemini-cli/bundle/gemini.js` and `chunk-RPY2T6DX.js`:
+1. **Memory calculation:** If `settings?.advanced?.autoConfigureMemory !== false`, Gemini CLI calculates `targetMaxOldSpaceSizeInMB = Math.floor(os.totalmem() / (1024 * 1024) * 0.5)` (50% of machine RAM). If greater than the current heap limit, it constructs `--max-old-space-size=${targetMaxOldSpaceSizeInMB}`.
+2. **Relaunch trigger & supervisor:**
+   - Unless `process.env.GEMINI_CLI_NO_RELAUNCH` or `process.env.SANDBOX` is set, `run()` spawns a child Node process with `GEMINI_CLI_NO_RELAUNCH: "true"`, `stdio: ["inherit", "inherit", "inherit", "ipc"]`, and the calculated `--max-old-space-size` argument.
+   - The parent process acts as an IPC supervisor for:
+     - `admin-settings-update`: relays settings updates to parent.
+     - `auth-selected-type`: updates `GEMINI_CLI_AUTH_OVERRIDE` in env.
+     - `worktree-selected`: changes directory (`process.chdir`) and sets `GEMINI_CLI_WORKTREE_HANDLED=1`.
+     - Signal forwarding via `setupSignalForwarding(child)`.
+3. **What skipping the relaunch via `GEMINI_CLI_NO_RELAUNCH=true` leaves behind:**
+   - Single Node process per terminal: avoids double-process overhead and IPC channel.
+   - The heap size is controlled directly by OrcheDev's launch argument `--max-old-space-size=<MB>` rather than unbounded growth up to 50% of host RAM.
+   - The IPC supervisor features are not needed in OrcheDev: terminal CWD is managed by OrcheDev via ConPTY and workspace selection; authentication is handled interactively or through stored credentials; signals and resizes are handled by ConPTY directly.
+
+### Phase 1 step 1 – Apollo review
+- **Correction to finding 3:** the relaunch parent also *restarts* Gemini.
+  - Gemini's `relaunchApp()` exits with `RELAUNCH_EXIT_CODE = 199` and expects the parent to start it again.
+  - It is called after:
+    - Google sign-in ("Restarting Gemini CLI to continue");
+    - a folder-trust change (press "r");
+    - an IDE trust change;
+    - remote/admin settings updates.
+  - With `GEMINI_CLI_NO_RELAUNCH` there is no parent, so the terminal would just stop.
+  - Fix (`server/terminal_manager.js`): OrcheDev acts as that parent.
+    - A capped Gemini terminal that exits with 199 is started again, resuming its session (`TERMINAL:GEMINI_RELAUNCH`).
+    - An exit 199 is never treated as a BUG-018 resume failure.
+    - After 3 relaunches in a minute it stays down (`TERMINAL:GEMINI_RELAUNCH_LOOP`).
+- `TERMINAL:MEMORY_CAP_SKIPPED` is now logged only for launches that could be Node underneath (`.cmd` / `.bat` / `.ps1`) or for Gemini, not for every native CLI such as `claude.exe`.
+- `tests/test_terminal_memory.js`:
+  - It now uses the fake Gemini CLI and a temp home. Before, it resolved the real installed Gemini, and the fake could have written to the real `~/.gemini/tmp`.
+  - New Part 8 starts the fake for real. It checks:
+    - one node process with the cap and `GEMINI_CLI_NO_RELAUNCH` (from the fake's own `process.execArgv` and env);
+    - exit 199 → restarted with `--resume <same session>`, still capped;
+    - the loop guard;
+    - a normal exit is not restarted.
+  - The fake Gemini exits 199 when sent `relaunch`, and logs its env and execArgv.
+  - **49 passed** (3 runs in a row).
+- **Live check (real Gemini CLI 0.72):**
+  - Setup: launched through a `WorkbenchServer`, with `GEMINI_CLI_HOME`, the OrcheDev home and `TEMP` in a scratch folder. Measured 25 s after start (idle).
+  - Not covered: a real sign-in or trust relaunch, which needs credentials. That path is covered by the fake.
+
+| Setting | Gemini node processes | Heap limit on the command line | Working set (Gemini + MCP bridge) |
+|---|---|---|---|
+| 4096 MB (default) | **1** (187 MB) | `--max-old-space-size=4096` | **250 MB** (187 + 64) |
+| Off (= before) | 2 (126 + 186 MB) | `--max-old-space-size=32484` (half of RAM) | 375 MB (126 + 186 + 63) |
+
+  - At idle the saving is one process (about 125 MB).
+  - The main gain is the ceiling: V8 now collects garbage once the heap approaches 4 GB instead of 32 GB. The 2.2 GB long-session figure in the baseline table is what this addresses; measure it again after a long task.
+
+### Phase 1 step 2 – Atlas implementation
+1. **Per-terminal process tree memory reading:**
+   - Exported `queryProcessTable` and `sumProcessTree` from `server/resource_guard.js` so `TerminalManager` reuses the same OS probe rather than spawning duplicate PowerShell / ps calls.
+   - `TerminalManager.sampleMemory()` samples all running terminals on a single 30s tick. It sums the entire process tree (CLI, child processes, and MCP bridge), storing `{ memoryMb, processCount, sampledAt }` per terminal.
+   - `getStatus(id)` exposes `memory` (`{ memoryMb, processCount, sampledAt }` or `null` before first sample) and `outOfMemory: boolean`.
+2. **Tab Tooltip:**
+   - In `public/js/terminal_view.js`, `_renderTabActivity` appends `Memory: <MB> MB (<count> processes)` next to the context-window usage figure whenever a memory reading is present.
+3. **Activity Lines:**
+   - In `server/terminal_manager.js`, `onMemoryCrossing` detects 1 GB and 2 GB threshold crossings with hysteresis re-arming (re-arms below 0.9 GB / 1.8 GB).
+   - In `server/server.js`, broadcasts `workbench_event` with `level: 'WARN'`, `eventType: 'TERMINAL_MEMORY_HIGH'`, e.g. "Atlas is using 1.1 GB of memory (3 processes)".
+4. **Out of Memory Detection & Protection:**
+   - In `server/terminal_manager.js`, `ptyProcess.onExit` checks the last ~4 KB of the scrollback buffer for `"JavaScript heap out of memory"` or `"Reached heap limit"`.
+   - When matched, logs `TERMINAL:OUT_OF_MEMORY`, marks `outOfMemory: true` (persists on tab until next start), broadcasts a user toast and `workbench_event` (`TERMINAL_OUT_OF_MEMORY`), and strictly skips automatic restart.
+   - Preserves exit-199 relaunch behavior for non-OOM restarts.
+   - In `public/js/terminal_view.js`, displays an `OOM` danger badge on the tab button while `outOfMemory` is true.
+5. **Tests:**
+   - Extended `tests/test_terminal_memory.js`:
+     - Process tree sum with mock table (root + 2 children = 410 MB, 3 processes), memory null before sample and present after.
+     - Activity threshold crossings at 1 GB and 2 GB, verification of no duplicate firing while hovering, and hysteresis re-arming below 0.9 GB / 1.8 GB.
+     - Out of memory detection from output tail, event + toast firing, tab marking (`outOfMemory: true`), and verified no auto-restart.
+     - Exit 199 relaunch preservation.
+     - Tooltip formatting verification (`Memory: 410 MB (3 processes)`).
+   - Test results: `tests/test_terminal_memory.js`: **76 passed, 0 failed**.
+   - Verified that related suites pass:
+     - `tests/test_gemini_sleep_mode.js`: **98 passed, 0 failed**
+     - `tests/test_plug_and_play_terminals.js`: **76 passed, 0 failed**
+     - `tests/test_gemini_settings_isolation.js`: **30 passed, 0 failed**
+     - `tests/test_claude_hook_shells.js`: **14 passed, 0 failed**
+
+### Phase 1 step 2 – Apollo review
+- **Two process scans → one.**
+  - The RAM guard (`ResourceGuard.poll`, every 15 s) already ran the same PowerShell `Get-CimInstance Win32_Process` scan, and Atlas's sampler added a second scan every 30 s.
+  - Now the guard hands its table to `terminalManager.sampleMemory({ procTable })` every 30 s, using its own injectable clock. `startMemorySampler` is no longer started by the server; it stays for tests.
+- **A "node.exe + script.js" profile got no heap limit.**
+  - The Node-launch check only looked at `spec.prefixArgs`, which are set when the resolver unwraps an npm shim or a `.js` command. A profile with `command: node.exe, args: [script.js]` was skipped.
+  - It now also checks the profile's first argument. This is the case BUG-021 names explicitly: custom profiles that run a `.js` with node.
+- **Out-of-memory message.**
+  - It now reports the limit the terminal was *started* with (`heapCapMb` on the record, parsed from its own `--max-old-space-size`), not today's setting. With no limit, it says "Set a limit in Settings".
+  - It only counts on a non-zero exit, so a session that merely talked about "heap out of memory" doesn't trigger it on a clean exit.
+- **Tests** (`tests/test_terminal_memory.js`, **82 passed**):
+  - Part 8b: one guard scan feeds the terminal reading, at most every 30 s, and no second timer runs.
+  - Part 10b: a **real process** prints V8's `FATAL ERROR: Reached heap limit … JavaScript heap out of memory` and exits 134, under a 2048 MB limit. It shows:
+    - the event carries 2048;
+    - the terminal is not restarted;
+    - the tab is marked.
+  - Atlas's Part 10 used a hand-built record, now with its launch limit.
+- **Related suites pass:** resume 30, Sleep Mode 98, plug-and-play 76, activity 50, keep-awake 43, resources/mirror 45, shared home 33, hook shells 14.
+- **Live check (real Gemini CLI 0.72; scratch homes and TEMP):**
+  - After about 30 s, `getStatus('gemini').memory` = **301 MB, 3 processes**.
+  - An independent PowerShell walk of the same tree at 40 s: 256 MB, 3 processes (Gemini `node.exe`, the MCP bridge `node.exe`, `conhost.exe`). The gap is start-up memory settling between the two readings.
+  - Not checked in the desktop app: the tooltip line and the OOM badge. They need an app restart; a screenshot check is still to do.
+
+### Phase 2 – Claude & Codex implementation and findings
+
+#### Part A: Claude Code Process-Tree Measurements
+Measured on Windows (x64) via `WorkbenchServer` on an isolated temporary home directory after 30 seconds idle:
+
+| Launch configuration | Total Processes | Total Working Set | Breakdown |
+|---|---|---|---|
+| **Without `--strict-mcp-config`** (Default) | **3** | **372 MB** (390,070,272 bytes) | `claude.exe` (302 MB), OrcheDev MCP bridge `node.exe` (62 MB), `conhost.exe` (8 MB) |
+| **With `--strict-mcp-config`** | **3** | **365 MB** (383,041,536 bytes) | `claude.exe` (295 MB), OrcheDev MCP bridge `node.exe` (62 MB), `conhost.exe` (8 MB) |
+| **Difference / Savings** | 0 procs | **7 MB** | 7 MB saving at idle with remote/cloud MCP servers. Substantially higher when user has local stdio MCP servers (sqlite, uv, filesystem, docker) configured in user/project Claude settings |
+
+- **Process Classification:**
+  - `claude.exe`: Main CLI process (native Rust binary, 295–302 MB).
+  - `node.exe`: OrcheDev's own MCP bridge (`server/mcp/workbench_mcp_bridge.js`, 62 MB).
+  - `conhost.exe`: Windows Console Host process attached to ConPTY session (8 MB).
+  - Configured user MCP servers (`claude mcp list`): All of this user's own MCP servers were remote (HTTP/SSE) connectors rather than local stdio child processes. For users with local stdio servers, `--strict-mcp-config` prevents spawning those child processes.
+
+#### Part B: Opt-in `agents.strictMcp` Setting
+- Implemented `agents.strictMcp` boolean setting (default `false`).
+- Validated strictly as boolean in POST `/api/settings` (rejects non-boolean with 400).
+- Exposed in Settings dialog in `public/js/app.js` next to memory settings with help text:
+  *"Claude terminals load only OrcheDev's tools, not the MCP servers from your own Claude settings. Saves about 7 MB per Claude terminal (more if you have local MCP servers). Applies to terminals started after you change it."*
+- When `strictMcp` is enabled and the workbench is connected, Claude terminals (primary and extra instances) receive `--strict-mcp-config` after `--mcp-config`.
+- Disconnected terminals or other integrations (Gemini, Codex, shells) never receive the flag.
+
+#### Part C: Codex CLI Launcher Investigation
+- Codex CLI is installed at `C:\nvm4w\nodejs\codex.cmd`.
+- Inspected `codex.cmd`: it is an npm shim running `node.exe "%dp0%\node_modules\@openai\codex\bin\codex.js"`.
+- Inspected `@openai/codex/bin/codex.js`: it is a thin Node.js launcher whose sole purpose is resolving the prebuilt native binary (`vendor/x86_64-pc-windows-msvc/bin/codex.exe`) and spawning it via `child_process.spawn`.
+- Implemented `resolveNativeVendorBinary` in `server/terminal_profiles.js`:
+  - When resolving `codex` (via `.cmd`, `.bat`, or `.js`), it directly resolves the native prebuilt binary `codex.exe`.
+  - Spawning `codex.exe` directly completely eliminates the redundant Node.js wrapper process, saving ~42 MB of working set and 1 process per Codex terminal.
+  - Verified with `codex.exe --version` (`codex-cli 0.163.0`).
+
+#### Part D: Tests
+- Extended `tests/test_terminal_memory.js` with Part 13:
+  - 13.1: Default `strictMcp` is `false`; Claude does not get `--strict-mcp-config`.
+  - 13.2: POST `/api/settings` with `strictMcp: true` enables the flag; Claude launch receives `--strict-mcp-config` after `--mcp-config`.
+  - 13.3: Extra Claude terminals (`claude-2`) receive `--strict-mcp-config` when enabled.
+  - 13.4: Other integrations (Gemini, PowerShell) never receive `--strict-mcp-config`.
+  - 13.5: Disconnected workbench does not receive the flag.
+  - 13.6: POST `/api/settings` rejects non-boolean values (`"true"`, `1`, `null`, etc.) with HTTP 400.
+  - 13.7: `resolveCommand('codex')` unwraps directly to `codex.exe` without `node.exe` prefix arguments.
+- Test suite results:
+  - `tests/test_terminal_memory.js`: **99 passed, 0 failed**.
+  - All related suites pass: `test_gemini_sleep_mode` (98), `test_plug_and_play_terminals` (76), `test_gemini_settings_isolation` (30), `test_claude_hook_shells` (14).
+
+### Phase 2 – Apollo review
+- **Codex: the launcher's environment was missing.**
+  - Codex's own launcher (`@openai/codex/bin/codex.js`) does two things besides finding the binary. It sets `CODEX_MANAGED_PACKAGE_ROOT`, and it sets `CODEX_MANAGED_BY_NPM=1` (or the pnpm / bun / vite-plus variant, detected from the install layout). Codex uses these for its update handling.
+  - The direct launch didn't set them. `resolveNativeVendorBinary` now returns them, and `getTerminalConfig` puts them in the terminal's env.
+  - It now unwraps only plain npm installs (`…/node_modules/@openai/codex`, no `.modules.yaml`). pnpm, bun and vite-plus keep Codex's own launcher, so their package-manager detection isn't copied.
+- **Test 13.7 could not fail.** It used the real installed Codex, and both branches were `assert(true)`. It now builds fake install layouts and checks:
+  - npm → native binary and the launcher's two variables;
+  - pnpm → keeps the launcher;
+  - binary missing → keeps the launcher (which prints Codex's reinstall hint);
+  - a Codex terminal's config: native binary, launcher env, no Node heap flag.
+- Atlas's notes named the specific services in the user's own Claude config; generalised to "remote connectors".
+- **Strict MCP:** the code is fine (off by default, adds only `--strict-mcp-config`, only when OrcheDev's own `--mcp-config` is passed). On this machine it saves only about 7 MB, because the user's MCP servers are remote. The help text says so.
+- **Tests:**
+  - `tests/test_terminal_memory.js`: **102 passed**.
+  - Plug-and-play 76, activity 50, hook shells 14, Sleep Mode 98, named agents 33, work queue 52, workspaces 77.
+- **Live check (real Codex CLI 0.163.0 through a `WorkbenchServer`):**
+  - `CODEX_HOME`, the homes and `TEMP` were in a scratch folder, so the real `~/.codex` was not touched. Measured 20 s after start, twice each.
+  - Codex showed its prompt in every run.
+
+| Launch | Processes | Working set |
+|---|---|---|
+| Before (git HEAD: node launcher) | `node.exe` 49 MB + `codex.exe` 90 MB | 139 MB |
+| After (native binary) | `codex.exe` only | 55–56 MB |
+
+  - In a first, single run `codex.exe` alone read 128 MB. Its own size varies between runs. What is consistent is that the 49 MB node process is gone.
+
+### Phase 3 – Hibernate idle agents implementation (Atlas)
+
+1. **Setting `agents.hibernateMinutes`:**
+   - Values: `0` (Off, default), `15`, `30`, `60`.
+   - Validated strictly as finite numbers in POST `/api/settings` (rejects `null`, non-numbers, out-of-range values with HTTP 400).
+   - Exposed in Settings dialog in `public/js/app.js` with label *"Hibernate idle agents after"* and help text:
+     *"Stops an idle agent terminal to free its memory and wakes it with its conversation when work arrives or you click its tab. Applies from now on."*
+
+2. **Continuous Idle Check (every 30-60s or injectable `checkHibernation({ now })`):**
+   - Agent terminals (`claude`, `gemini`, `codex`, not shells) hibernate when ALL conditions hold continuously for the chosen minutes:
+     - Terminal status is `RUNNING`;
+     - `activity` is `idle`;
+     - Terminal work queue is empty;
+     - No active task running on this worker;
+     - No open sub-task it delegated (`fromAgent === id && !TERMINAL_STATES.has(state)`);
+     - No pending outbox deliveries queued for it;
+     - No prompt guard match on screen (`PROMPT_GUARD.test(getScreenTail(id, 1500))`);
+     - No user typing within timeout (`now - lastUserInputAt >= timeoutMs`);
+     - Has a `cliSessionId` to resume.
+   - On hibernate:
+     - Cleanly terminates process tree via `ProcessManager.terminateProcessTree`;
+     - Records hibernated state with `cliSessionId`, `cwd`, and `freedMb`;
+     - Logs `TERMINAL:HIBERNATE` with freed memory;
+     - Broadcasts `workbench_event` (`TERMINAL_HIBERNATED`, level `INFO`) and `terminal_status`;
+     - Tab tooltip displays *"Hibernating — click to wake"*, status dot is gray (`.status-dot-sm.hibernating`), and tab receives secondary `HIBERNATING` badge;
+     - Memory reading drops to `null` (0 MB in UI).
+
+3. **Wake-up Lifecycle:**
+   - Wakes on ANY trigger:
+     - Work queued for it in `WorkDispatcher` (`hardBlocker` wakes worker before delivery, returning `ERR_WAKING`);
+     - Delivery / report queued for it;
+     - User clicks tab (`switchTab`), types in terminal, or calls `POST /api/terminals/:id/(wake|start)`.
+   - On wake:
+     - Starts terminal with `resumeSessionId` set to its previous `cliSessionId` (preserving conversation history);
+     - Logs `TERMINAL:WAKE`;
+     - Clears hibernating state and restores memory sampling;
+     - Dispatches queued tasks seamlessly without dropped or failed tasks.
+
+4. **Tests (`tests/test_terminal_memory.js`, Part 14 – 134 passed in total):**
+   - 14.1 Setting validation: accepts 0, 15, 30, 60; rejects `null`, strings, invalid numbers with 400.
+   - 14.2 Idle timing: does not hibernate at T0 or before timeout expires.
+   - 14.3 Prompt guard on screen blocks hibernation.
+   - 14.4 Active task blocks hibernation.
+   - 14.5 All conditions holding for 15 minutes triggers hibernation: status `STOPPED`, `hibernating: true`, `memory: null`, `pid: null`, `TERMINAL_HIBERNATED` event fired.
+   - 14.6 REST `POST /api/terminals/:id/wake` wakes terminal with `resumeSessionId` preserved and fires `TERMINAL_WAKENED`.
+   - 14.7 Dispatcher `hardBlocker` wakes hibernating terminal when tasks arrive and returns `ERR_WAKING`.
+   - 14.8 Enqueuing outbox delivery automatically wakes hibernating recipient.
+   - All regression suites pass: `test_gemini_sleep_mode` (98), `test_plug_and_play_terminals` (76), `test_gemini_settings_isolation` (30), `test_claude_hook_shells` (14), `test_shared_home_cleanup` (33).
+
+### Phase 3 – Apollo review
+- **Open tabs went dead after a wake.**
+  - `hibernateTerminal` cleared the terminal's output and exit listeners, and the wake started a new process without them. A tab left open while the dispatcher woke its terminal got no output until it reattached.
+  - The hibernation record now keeps the listeners, and both wake paths (`wakeTerminal` and the wake inside `startTerminal`) reattach them, as restart and the BUG-018 fallback already do.
+- **The tests stubbed `startTerminal`**, which CLAUDE.md says doesn't count for lifecycle changes, and several required cases were missing.
+  - New `tests/test_hibernate.js` (**18 passed**, 3 runs in a row; in `test:all` and the release `TEST_GATE`) uses the real fake-Gemini process, intercom and dispatcher, with the hibernate check driven by explicit times. It covers:
+    - off by default;
+    - never while there is an open sub-task, a pending delivery or recent typing;
+    - hibernates, and the process is gone;
+    - a queued task wakes it with `--resume <same session>`, the open tab keeps its output, and the task stays `QUEUED_FOR_CLAIM` (not failed);
+    - a pending report wakes it;
+    - a failed resume (exit 42) falls back to a fresh start;
+    - a terminal the user stopped is not started by queued work.
+  - Found while writing it: cancelling a sub-task queues a report to its parent. That pending delivery correctly keeps the parent awake until it is delivered.
+- **The dispatcher path is sound.** A hibernating worker is woken instead of failed. While it starts, the normal `ERR_MCP_OFFLINE` blocker makes the work wait, and it is delivered once the bridge registers; nothing is dropped.
+  - Known limit: a terminal with auto pick-up off is not woken by the dispatcher. Its tab shows "Hibernating — click to wake".
+- **Suites:** work queue 52, manual pickup 21, named agents 33, Gemini resume 30, terminal memory 134, plug-and-play 76, sessions 46, activity 50.
+- **Live check (real Gemini CLI 0.72):**
+  - Setup: through a `WorkbenchServer`, in a scratch project, with the user's own sign-in. The shared extension was not written, and only the scratch project's session file was written.
+  - Results:
+    - Told Gemini to remember "PELICAN".
+    - It hibernated (process gone, status STOPPED).
+    - A queued task woke it with the **same session** (task still `QUEUED_FOR_CLAIM`).
+    - Asked "What word did I ask you to remember?" → **PELICAN**.
+
+**B. Per-CLI levers ("memory adapter" per CLI kind)**
+- **Node-based CLIs** (Gemini, and custom profiles that run a `.js` with node):
+  - Pass `--max-old-space-size=<MB>` as a **Node argument before the script path**. Never use `NODE_OPTIONS`: it would leak into every command the agent runs (npm, tests, other node tools).
+  - **Gemini:** also set `GEMINI_CLI_NO_RELAUNCH=true` in **that terminal's environment only**.
+    - First read what Gemini's relaunch does besides setting the heap (environment variables, DNS order, sandbox, stdin handling), and set anything still needed in OrcheDev's spawn.
+    - Report what you found.
+  - If a CLI is launched through a shim (`.cmd` / `.ps1`) where Node arguments can't be added, leave it alone. Log `TERMINAL:MEMORY_CAP_SKIPPED` with the reason. Never break the launch.
+- **Claude Code:**
+  - First find out what its child processes are: MCP servers from the user's global config, plugins, or subagents.
+  - If they are MCP servers, add an **opt-in** setting, "Load only OrcheDev's tools in agent terminals". It uses `--strict-mcp-config` together with OrcheDev's per-terminal `--mcp-config`. Default **off**, because users may rely on their own MCP servers. State the measured saving in the help text.
+  - Change nothing else about how Claude is launched.
+- **Codex CLI:**
+  - Measure it.
+  - If its npm launcher keeps a Node process alive next to the native binary, and the binary can be started directly, do that.
+  - Otherwise leave it alone and report.
+- Must work together with BUG-019: the Gemini launch also carries `--approval-mode`.
+
+**C. General features (all CLIs)**
+1. **Settings**, next to "Memory limit (% of RAM)":
+   - **Memory per Node-based agent terminal:** 2048 / **4096 (default)** / 6144 / 8192 MB / Off (CLI decides).
+   - **Load only OrcheDev's tools in agent terminals:** off by default.
+   - **Hibernate idle agents after:** **Off (default)** / 15 / 30 / 60 min. Call it "Hibernate", not "Sleep", to avoid confusion with Sleep Mode (BUG-019) and keep-awake (BUG-015).
+
+   Every setting applies to terminals started after the change, and its help text says so.
+2. **Out of memory:** if a capped terminal exits with a heap-limit error ("JavaScript heap out of memory", "Reached heap limit"), show it on the tab and in Activity, with the terminal, the cap, and "raise it in Settings". No restart loop.
+3. **Hibernate idle agents (opt-in).** An agent terminal hibernates when all of these hold for the chosen time:
+   - it is idle;
+   - its queue is empty;
+   - it has no active task, open sub-task or pending outbox message;
+   - you haven't typed in it.
+
+   Hibernating means stopping its process and showing "Hibernating — click to wake" on the tab. It wakes with the CLI's own resume (the session id OrcheDev already tracks) when:
+   - a task is queued for it;
+   - a message is due;
+   - you click the tab.
+
+   Requirements:
+   - The dispatcher treats a hibernating worker as "wake, then deliver", never as offline. Tasks must not fail or be dropped.
+   - The resume uses the BUG-018 safeguards: check the session exists; if resume fails, start fresh once.
+   - Log `TERMINAL:HIBERNATE` and `TERMINAL:WAKE`.
+4. **Never touch the user's global config** for any of this: `~/.gemini/settings.json`, `~/.claude/settings.json`, `~/.codex/config.toml`.
+
+### Acceptance criteria
+- Gemini terminals started by OrcheDev run as **one** Node process, with the configured heap cap on its command line. Measured idle and working memory is clearly lower than the 2,225 MB baseline; report the numbers.
+- `NODE_OPTIONS` is never added. Gemini sessions you start outside OrcheDev are unaffected (still relaunch with Gemini's default).
+- Every tab tooltip shows its process-tree memory, and the 1 GB / 2 GB Activity lines appear.
+- With the cap set to "Off", behaviour is exactly as today.
+- A heap-limit crash shows the clear message and does not loop.
+- Strict-MCP option:
+  - off by default;
+  - when on, Claude gets `--strict-mcp-config` with its other arguments unchanged;
+  - its children drop to the OrcheDev bridge only.
+- Hibernate:
+  - off by default;
+  - when on, an idle terminal with an empty queue hibernates after the timeout and its memory goes to ~0;
+  - a queued task, a pending report and a click each wake it with the conversation intact, and the task is delivered;
+  - it never hibernates with an active task, an open sub-task, pending outbox messages or a visible prompt.
+- A before/after memory table per CLI is recorded in this entry: process counts, idle, working, and 5 minutes after.
+
+### Tests (per the CLAUDE.md rule: real CLI, or a fake that behaves like one)
+New `tests/test_terminal_memory.js`, added to `package.json` `test:all` and the TEST_GATE in `scripts/release.mjs`:
+- **Launch arguments:**
+  - Node CLIs get the cap before the script; `NODE_OPTIONS` is untouched.
+  - Gemini gets `GEMINI_CLI_NO_RELAUNCH`; "Off" adds neither.
+  - Extra `gemini-2` terminals get the same.
+  - Shim-launched CLIs are skipped and logged, and still start.
+  - Claude gets `--strict-mcp-config` only when the option is on.
+  - Codex and shell terminals are unaffected unless part B found a lever.
+- **Memory reading:** the process-tree sum is correct, using a fake process lister.
+- **Out of memory:** a fake CLI that prints V8's heap-limit error and exits shows the message, with no restart loop.
+- **Hibernate** (fake CLI that supports resume and reports its session id):
+  - it sleeps after the timeout;
+  - a queued task, a pending report and a tab click each wake it and get delivered;
+  - it never hibernates with an active task, an open sub-task, pending outbox messages or a prompt on screen;
+  - a failed resume falls back to a fresh start once.
+- **Live (recorded here):**
+  - real Gemini: one process, cap on the command line, memory table;
+  - real Claude: the child-process inventory, with and without strict-MCP;
+  - Codex: findings.
+- Then run all offline suites; they must pass.
+
+---
+
+## BUG-022: OrcheDev's Claude activity hooks fail when Claude Code runs hooks in PowerShell
+
+- **Status:** Fixed (Apollo; checked live with Claude Code 2.1.337). Atlas's first attempt timed out with no change.
+- **Severity:** Medium.
+  - For Claude terminals, the working / waiting / idle activity came only from guessing at the screen, and the status-line plan-usage relay never ran.
+  - Every Claude session started with `SessionStart:startup hook failed`.
+- **Component:** `server/terminal_manager.js` (`_hookHandler`, `_statusLineCommand`, `_writeClaudeSettings`).
+
+### What happens
+- A Claude terminal started by OrcheDev shows `∷ SessionStart:startup hook failed` / `At line:1 char:28`.
+- Claude Code then redraws its prompt, which is why `test_single_character_echo.js` sometimes counted a typed character twice.
+
+### Root cause (confirmed)
+- `_hookCommand` built `"C:/nvm4w/nodejs/node.exe" "D:/…/agent_hook.mjs" --agent …` for every hook and for the status line.
+- Claude Code runs hook commands in Git Bash, or in PowerShell when it does not find Git Bash.
+  - Atlas read Claude Code 2.1.337's own code: it looks for Git Bash in `CLAUDE_CODE_GIT_BASH_PATH`, `C:\Program Files\Git\bin\bash.exe`, `C:\Program Files (x86)\Git\bin\bash.exe`, then `bash` on PATH.
+  - Git here is a per-user install (`%LOCALAPPDATA%\Programs\Git`, where only `cmd\` is on PATH), so it chose PowerShell.
+  - Any user with a per-user Git, or no Git, hits this.
+- In PowerShell, a quoted path followed by another string is a parse error (char 28 = the 26-character quoted node path plus a space).
+- The code comment said the form was "safe in bash, cmd and PowerShell"; that was wrong.
+- The existing tests (`test_activity_usage.js`) ran `agent_hook.mjs` directly and never ran the generated command in a shell, so this went unnoticed.
+
+### Probe (real Claude Code 2.1.337, scratch `--settings`)
+| SessionStart hook form | Ran? |
+|---|---|
+| `"node.exe" "script" …` (old) | No: "hook failed" |
+| `& "node.exe" "script" …` | Yes (but would break in Git Bash) |
+| `node.exe "script" …` (unquoted first word) | Yes |
+| exec form `{ command: node.exe, args: [script, …] }` | Yes |
+
+- The status line also ran with an unquoted first word.
+- Documented behaviour (code.claude.com/docs/en/hooks and /statusline):
+  - Hooks accept an exec form (`args`) that starts the program with no shell.
+  - The status line has no exec form or `shell` field, and runs in Git Bash, or PowerShell without it.
+
+### Fix
+- **Hooks** use the exec form: `{ type: 'command', command: process.execPath, args: [agent_hook.mjs, --agent, id, --port, p, --token, t, --event, E] }` (`_hookHandler`).
+  - No shell parses it, whichever one Claude Code picks.
+  - It also skips one PowerShell start per hook.
+- **Status line** (`_statusLineCommand`) starts with the node path unquoted, in forward slashes. Git Bash, PowerShell and cmd all parse that the same way.
+  - A node path with spaces uses its 8.3 short name.
+  - If there is none, it falls back to the old quoted form and logs `TERMINAL:STATUSLINE_PATH_SPACES`. The hooks still work in that case.
+- `_isOurClaudeSettingsFile` (BUG-020 ownership check) now looks for this server's token and port anywhere in the file, since the hook args are JSON array items.
+- **Known limit:** a Claude Code version without exec-form support would run bare `node` for each hook (no harm, 5 s timeout, no activity). 2.1.337 supports it.
+
+### Tests
+- New `tests/test_claude_hook_shells.js` (**14 passed**; in `test:all` and the release `TEST_GATE`):
+  - The generated settings use exec form, and the status line does not start with a quoted path or contain backslashes.
+  - PreToolUse and Stop hooks run as Claude runs exec form and drive the activity state (working, then idle).
+  - The generated status line runs in real **PowerShell, Git Bash and cmd**, and the usage reaches the server.
+  - Control: the old quoted form fails in PowerShell with "Unexpected token", so the test would catch a regression.
+  - A node path with spaces (`App Folder\node.exe`) uses its 8.3 short name; PowerShell runs it, and the hooks work.
+- `tests/test_activity_usage.js` Part 1 now checks the exec form: **50 passed**.
+
+### Live check (Apollo, real Claude Code 2.1.337)
+- Setup: a Claude terminal through a `WorkbenchServer` (temp home, the already-trusted repo folder), sent one prompt: "Reply with only the word ok".
+
+| | Before the fix (git HEAD) | After the fix |
+|---|---|---|
+| "hook failed" on screen | **yes** | no |
+| Activity states | working/screen → idle/screen → working/screen (screen guesses only) | working/screen → **idle/hook → working/hook → idle/hook** ("Finished, ready for your next message") |
+| Status line relay | nothing reported | context 13%, plan windows 5h and Week reported |
+- Full run after the fix, each `test:all` suite separately:
+  - 25 of 26 pass.
+  - `run_all_tests.js` failed once on `test_04_request_timeout` (real Gemini ACP `initialize` timeout under load, the same flake as BUG-020's `test_03`). It passed twice on its own.
+  - `test_single_character_echo.js` now reports exactly **1** echo on 4 runs out of 4 (the double echo came from the failed-hook redraw).
+  - The real `~/.gemini/extensions`, the `~/.claude` listing and the repo root were unchanged.

@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import { WorkbenchServer } from '../server/server.js';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,7 +32,8 @@ async function main() {
     }
   }
 
-  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('claude_disc_');
+  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   server.terminalManager.setProjectCwd(TEMP_WORKSPACE);
   console.log(`[Step 1] Workbench running on 127.0.0.1:${port}`);
@@ -98,6 +100,7 @@ async function main() {
   console.log('===============================================================\n');
 
   await server.shutdown();
+  cleanup();
 
   if (failed > 0) {
     process.exit(1);

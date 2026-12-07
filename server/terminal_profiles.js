@@ -168,9 +168,59 @@ export function parseNpmCmdShim(shimPath) {
   }
 }
 
+/**
+ * For npm packages that wrap a native vendor binary (such as @openai/codex wrapping codex.exe),
+ * resolve the native binary directly to avoid keeping a Node wrapper process alive (BUG-021 Phase 2).
+ */
+export function resolveNativeVendorBinary(jsEntry) {
+  if (!jsEntry || typeof jsEntry !== 'string') return null;
+  const isCodex = /[@/\\]openai[/\\]codex|codex\.js$/i.test(jsEntry);
+  if (isCodex) {
+    const packageRoot = path.resolve(path.dirname(jsEntry), '..');
+    const isWin = process.platform === 'win32';
+    const exeName = isWin ? 'codex.exe' : 'codex';
+    const triple = process.arch === 'x64'
+      ? (isWin ? 'x86_64-pc-windows-msvc' : process.platform === 'darwin' ? 'x86_64-apple-darwin' : 'x86_64-unknown-linux-musl')
+      : (isWin ? 'aarch64-pc-windows-msvc' : process.platform === 'darwin' ? 'aarch64-apple-darwin' : 'aarch64-unknown-linux-musl');
+    const platformPkg = isWin
+      ? (process.arch === 'x64' ? 'codex-win32-x64' : 'codex-win32-arm64')
+      : (process.platform === 'darwin'
+        ? (process.arch === 'x64' ? 'codex-darwin-x64' : 'codex-darwin-arm64')
+        : (process.arch === 'x64' ? 'codex-linux-x64' : 'codex-linux-arm64'));
+
+    const candidates = [
+      path.join(packageRoot, 'node_modules', '@openai', platformPkg, 'vendor', triple, 'bin', exeName),
+      path.join(packageRoot, 'vendor', triple, 'bin', exeName),
+      path.join(packageRoot, '..', platformPkg, 'vendor', triple, 'bin', exeName)
+    ];
+
+    // Only plain npm installs: the launcher detects pnpm / bun / vite-plus from the install
+    // layout and sets a different CODEX_MANAGED_BY_* variable; for those keep the launcher.
+    const nodeModulesDir = path.resolve(packageRoot, '..', '..');
+    if (path.basename(nodeModulesDir) !== 'node_modules' || fs.existsSync(path.join(nodeModulesDir, '.modules.yaml'))) {
+      return null;
+    }
+    let realRoot = packageRoot;
+    try { realRoot = fs.realpathSync(packageRoot); } catch (_) {}
+    for (const c of candidates) {
+      try {
+        if (fs.existsSync(c)) {
+          // The same variables Codex's own launcher (bin/codex.js) sets for the binary.
+          return { bin: path.normalize(c), env: { CODEX_MANAGED_PACKAGE_ROOT: realRoot, CODEX_MANAGED_BY_NPM: '1' } };
+        }
+      } catch (_) {}
+    }
+  }
+  return null;
+}
+
 function toLaunchSpec(candidate) {
   const ext = path.extname(candidate).toLowerCase();
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+    const native = resolveNativeVendorBinary(candidate);
+    if (native) {
+      return { file: native.bin, prefixArgs: [], resolvedPath: native.bin, env: native.env };
+    }
     // Script entry points (e.g. GEMINI_BUNDLE_PATH) always run under this node binary
     return { file: process.execPath, prefixArgs: [candidate], resolvedPath: candidate };
   }
@@ -180,12 +230,13 @@ function toLaunchSpec(candidate) {
   if (ext === '.exe' || ext === '.com') {
     return { file: candidate, prefixArgs: [], resolvedPath: candidate };
   }
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
-    return { file: process.execPath, prefixArgs: [candidate], resolvedPath: candidate };
-  }
   if (ext === '.cmd' || ext === '.bat') {
     const jsEntry = parseNpmCmdShim(candidate);
     if (jsEntry) {
+      const native = resolveNativeVendorBinary(jsEntry);
+      if (native) {
+        return { file: native.bin, prefixArgs: [], resolvedPath: native.bin, env: native.env };
+      }
       return { file: process.execPath, prefixArgs: [jsEntry], resolvedPath: jsEntry };
     }
     return { file: 'cmd.exe', prefixArgs: ['/d', '/c', candidate], resolvedPath: candidate };

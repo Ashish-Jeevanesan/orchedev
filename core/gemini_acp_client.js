@@ -31,12 +31,15 @@ export class GeminiAcpClient {
 
     return new Promise((resolve, reject) => {
       let isStarted = false;
+      const clientEnv = { ...process.env };
+      delete clientEnv.GEMINI_CLI;
+      delete clientEnv.GEMINI_CLI_IN_SHELL;
 
       this.managed = ProcessManager.spawnManaged({
         command: process.execPath,
         args: [this.bundlePath, '--acp'],
         cwd: this.cwd,
-        env: process.env,
+        env: clientEnv,
         onStdoutLine: (line) => this._handleStdoutLine(line),
         onStderrLine: (line) => this._handleStderrLine(line),
         onClose: (code, signal) => this._handleClose(code, signal),

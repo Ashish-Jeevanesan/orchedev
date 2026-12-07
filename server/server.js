@@ -97,10 +97,12 @@ export class WorkbenchServer {
     dispatch = true,
     usageScan = true,
     blankStart = false,
-    homeDir = null
+    homeDir = null,
+    prePrepare = true
   }) {
     this.cwd = cwd;
     this.homeDir = homeDir || os.homedir();
+    this.prePrepare = prePrepare !== false;
     this.usageScanning = usageScan; // scan ~/.codex and ~/.gemini for plan usage
     this.port = port;
     this.blankStart = !!blankStart;
@@ -131,11 +133,74 @@ export class WorkbenchServer {
     this.terminalManager = new TerminalManager({ cwd, profileStorePath, store: this.store, homeDir: this.homeDir });
     this.cliSessionRegistry = new CliSessionRegistry({ cwd, homeDir: this.homeDir });
     this.sessionPairings = new SessionPairings({ cwd });
-    this.transcriptMirror = new TranscriptMirror({ cwd });
+    this.transcriptMirror = new TranscriptMirror({ cwd, homeDir: this.homeDir });
     this.terminalManager.onGlobalExit((id) => {
       this._mirrorTerminal(id);
       this._releaseAgentPeer(id, 'Terminal process exited');
       this._recordSessionPairing();
+    });
+    this.terminalManager.onResumeFailure(({ id, resumeSessionId, exitCode }) => {
+      this.broadcastEvent('toast', {
+        message: `Resuming ${id} session failed (exit ${exitCode}). Started fresh session.`,
+        type: 'warning'
+      });
+      this.broadcastEvent('workbench_event', {
+        level: 'WARN',
+        eventType: 'TERMINAL_RESUME_FAILED',
+        summary: `Resuming ${id} session ${resumeSessionId ? resumeSessionId.slice(0, 8) : ''} failed (exit ${exitCode}); started fresh session`,
+        timestamp: Date.now()
+      });
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    });
+    this.terminalManager.onMemoryCrossing(({ id, name, memoryMb, processCount, summary }) => {
+      this.broadcastEvent('workbench_event', {
+        level: 'WARN',
+        eventType: 'TERMINAL_MEMORY_HIGH',
+        terminalId: id,
+        memoryMb,
+        processCount,
+        summary,
+        timestamp: Date.now()
+      });
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    });
+    this.terminalManager.onOutOfMemory(({ id, name, capMb }) => {
+      const message = capMb
+        ? `${name} ran out of memory (limit ${capMb} MB). Raise it in Settings → Memory per Node-based agent terminal.`
+        : `${name} ran out of memory. Set a limit in Settings → Memory per Node-based agent terminal.`;
+      this.broadcastEvent('toast', {
+        message,
+        type: 'error'
+      });
+      this.broadcastEvent('workbench_event', {
+        level: 'ERROR',
+        eventType: 'TERMINAL_OUT_OF_MEMORY',
+        terminalId: id,
+        capMb,
+        summary: message,
+        timestamp: Date.now()
+      });
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    });
+    this.terminalManager.onHibernate(({ id, name, freedMb, minutes }) => {
+      this.broadcastEvent('workbench_event', {
+        level: 'INFO',
+        eventType: 'TERMINAL_HIBERNATED',
+        terminalId: id,
+        summary: `${name} hibernated after ${minutes} min idle (freed ${freedMb} MB)`,
+        timestamp: Date.now()
+      });
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    });
+    this.terminalManager.onWake(({ id, name, reason }) => {
+      this.broadcastEvent('workbench_event', {
+        level: 'INFO',
+        eventType: 'TERMINAL_WAKENED',
+        terminalId: id,
+        summary: `${name} waking up from hibernation (${reason})`,
+        timestamp: Date.now()
+      });
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
     });
     this.coordinatorService = null;
     this.workspaceAuth = new WorkspaceAuthorizationService({ baseCwd: cwd });
@@ -151,13 +216,17 @@ export class WorkbenchServer {
     this._watchedGeminiTerminals = new Set();
     this._watchedClaudeTerminals = new Set();
     this._debounceMirrorTimers = new Map();
-    // "Sleep Mode": a human-operated toggle (header button, /api/gemini/sleep-mode) that
-    // widens Gemini's shell-prompt auto-approval beyond gemini_approval_policy.js's
-    // SAFE_CATEGORIES allowlist -- for unattended stretches (e.g. overnight) where no one
-    // is at the terminal to answer prompts. The untrusted-input-marker and
-    // DANGEROUS_PATTERNS vetoes in that policy are never affected by this flag. Off by
-    // default on every process start; never persisted across restarts.
+    // "Sleep Mode": a human-operated toggle (header button, /api/gemini/sleep-mode) for
+    // unattended stretches (e.g. overnight). Since BUG-019 it runs every Gemini terminal with
+    // --approval-mode yolo, so Gemini approves its own tool calls (edits and shell) and never
+    // waits for anyone; only the deny rules of OrcheDev's guard policy (gemini_guard_policy.js,
+    // passed with --policy) still refuse calls. Off: --approval-mode default and OrcheDev's
+    // prompt rules (gemini_approval_policy.js). Off on every process start; never persisted.
     this._geminiSleepMode = false;
+    // BUG-019: Gemini terminals waiting to switch --approval-mode until their turn ends.
+    this._geminiModePending = new Set();
+    this._geminiModeSwitching = new Set();
+    this._geminiModeTimer = null;
 
     this.osNotifier = new OsNotifier({ desktop: process.env.ORCHEDEV_DESKTOP === '1' });
     this.resourceGuard = null;
@@ -223,6 +292,10 @@ export class WorkbenchServer {
     });
     this.activity.start();
     if (this.dispatcher) this.dispatcher.activity = this.activity;
+    this.terminalManager.intercom = this.intercomService;
+    this.terminalManager.activity = this.activity;
+    this.terminalManager.store = this.store;
+    this.terminalManager.startHibernateCheck(30000);
     // Execution time limits pause while the worker is waiting for you (prompt or question)
     this.intercomService.waitingOnHuman = (task) => {
       try { return this.activity.compute(task.toAgent).state === 'waiting'; } catch (e) { return false; }
@@ -238,7 +311,8 @@ export class WorkbenchServer {
 
     this.usage = new UsageTracker({
       broadcast: (type, payload) => this.broadcastEvent(type, payload),
-      getSetting: (key) => this.store.getSetting(key, undefined)
+      getSetting: (key) => this.store.getSetting(key, undefined),
+      homeDir: this.homeDir
     });
     if (this.usageScanning !== false) this.usage.start();
 
@@ -269,11 +343,13 @@ export class WorkbenchServer {
           port: this.allocatedPort,
           sessionToken: this.sessionToken
         });
-        for (const id of ['claude', 'gemini']) {
-          try {
-            this.terminalManager.getTerminalConfig(id);
-          } catch (err) {
-            logger.warn('TERMINAL:PREPARE_SKIPPED', `Could not pre-prepare ${id} MCP configuration: ${err.message}`);
+        if (this.prePrepare) {
+          for (const id of ['claude', 'gemini']) {
+            try {
+              this.terminalManager.getTerminalConfig(id);
+            } catch (err) {
+              logger.warn('TERMINAL:PREPARE_SKIPPED', `Could not pre-prepare ${id} MCP configuration: ${err.message}`);
+            }
           }
         }
         console.log(`[WorkbenchServer] Listening strictly on 127.0.0.1:${this.allocatedPort}`);
@@ -307,6 +383,9 @@ export class WorkbenchServer {
             if (task?.toAgent) this._mirrorTerminal(task.toAgent);
           });
         }
+
+        // Per-terminal memory (BUG-021): the ResourceGuard's process listing feeds
+        // terminalManager.sampleMemory every 30 s, so there is one process scan, not two.
 
         resolve({
           port: this.allocatedPort,
@@ -571,6 +650,132 @@ export class WorkbenchServer {
     }
   }
 
+  // ── Sleep Mode → Gemini --approval-mode (BUG-019) ─────────────────────────────────────
+  // Sleep Mode on: every Gemini terminal runs with --approval-mode yolo; off: default.
+  // A running Gemini cannot change its launch flag, so a terminal in the wrong mode is
+  // restarted with --resume <its own session>, but only while it is idle. A terminal that is
+  // working, waiting or on a task is switched when that ends (checked every 2 s).
+
+  _desiredGeminiApprovalMode() {
+    return this._geminiSleepMode ? 'yolo' : 'default';
+  }
+
+  _logGeminiApprovalMode(terminalId, mode, reason, extra = {}) {
+    const summary = `${terminalId}: Gemini approval mode ${mode} (${reason})`;
+    logger.info('GEMINI_APPROVAL_MODE', summary, { terminalId, mode, reason, ...extra });
+    this.broadcastEvent('workbench_event', {
+      level: 'INFO',
+      eventType: 'GEMINI_APPROVAL_MODE',
+      terminalId,
+      mode,
+      reason,
+      summary,
+      ...extra,
+      timestamp: Date.now()
+    });
+  }
+
+  /** Gemini terminals that are running in a different approval mode from the one wanted. */
+  _geminiTerminalsInWrongMode() {
+    const desired = this._desiredGeminiApprovalMode();
+    const out = [];
+    for (const inst of this.terminalManager.instances.values()) {
+      if (inst.integration !== 'gemini') continue;
+      const st = this.terminalManager.getStatus(inst.id);
+      if (st?.status === 'RUNNING' && st.approvalMode && st.approvalMode !== desired) out.push(inst.id);
+    }
+    return out;
+  }
+
+  _geminiTerminalIsIdle(id) {
+    if (this.intercomService?.getActiveTask?.(id)) return false;
+    if (this._geminiApprovalBlocks.has(id)) return false;
+    try {
+      const state = this.activity ? this.activity.compute(id).state : 'idle';
+      return state === 'idle';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  _reconcileGeminiApprovalModes(reason) {
+    const desired = this._desiredGeminiApprovalMode();
+    const wrong = this._geminiTerminalsInWrongMode();
+    for (const id of wrong) {
+      if (this._geminiModeSwitching.has(id)) continue;
+      if (this._geminiTerminalIsIdle(id)) {
+        this._geminiModePending.delete(id);
+        this._switchGeminiApprovalMode(id, desired, reason).catch((err) => {
+          logger.error('GEMINI_APPROVAL_MODE:SWITCH_FAILED', `Could not switch ${id} to ${desired}: ${err.message}`, { terminalId: id });
+        });
+      } else if (!this._geminiModePending.has(id)) {
+        this._geminiModePending.add(id);
+        this._logGeminiApprovalMode(id, desired, `${reason}; waiting for the current turn or task to finish`, { pending: true });
+      }
+    }
+    for (const id of [...this._geminiModePending]) {
+      if (!wrong.includes(id)) this._geminiModePending.delete(id);
+    }
+    if (this._geminiModePending.size > 0 && !this._geminiModeTimer) {
+      this._geminiModeTimer = setInterval(() => this._reconcileGeminiApprovalModes('turn finished'), 2000);
+      this._geminiModeTimer.unref?.();
+    } else if (this._geminiModePending.size === 0 && this._geminiModeTimer) {
+      clearInterval(this._geminiModeTimer);
+      this._geminiModeTimer = null;
+    }
+  }
+
+  async _switchGeminiApprovalMode(id, mode, reason) {
+    this._geminiModeSwitching.add(id);
+    try {
+      const st = this.terminalManager.getStatus(id);
+      const sessionId = st?.cliSessionId || null;
+      // BUG-018: resume only the terminal's own session, and only if its file still exists
+      // with a real user message. Check BEFORE stopping the process. A session nobody typed
+      // into is deleted by Gemini when it exits, so that one gets a fresh start instead.
+      let resumeSessionId = null;
+      if (sessionId && this.cliSessionRegistry.isSessionResumable('gemini', sessionId)) {
+        const restored = this.transcriptMirror.restoreGemini(sessionId, this.currentProjectCwd);
+        if (restored?.exists !== false) resumeSessionId = sessionId;
+      }
+      this._releaseAgentPeer(id, `Switching Gemini approval mode to ${mode}`);
+      await this.terminalManager.restartTerminal(id, resumeSessionId ? { resumeSessionId } : {});
+      this._recordSessionPairing();
+      this._logGeminiApprovalMode(id, mode, reason, {
+        resumed: !!resumeSessionId,
+        sessionId: resumeSessionId,
+        note: resumeSessionId ? `resumed session ${resumeSessionId.slice(0, 8)}` : 'fresh session (nothing to resume)'
+      });
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    } finally {
+      this._geminiModeSwitching.delete(id);
+    }
+  }
+
+  /** Called when Sleep Mode changes. */
+  _onGeminiSleepModeChanged() {
+    const mode = this._desiredGeminiApprovalMode();
+    this.terminalManager.setGeminiApprovalMode(mode);
+    const reason = this._geminiSleepMode ? 'Sleep Mode turned on' : 'Sleep Mode turned off';
+    // A permission prompt already on screen would keep that terminal "waiting" for ever, so it
+    // is approved once now (Sleep Mode means: do not wait for the human).
+    if (this._geminiSleepMode) {
+      for (const [id, blk] of [...this._geminiApprovalBlocks.entries()]) {
+        this._geminiApprovalBlocks.delete(id);
+        this.terminalManager.write(id, '1\r');
+        this.terminalManager.resetOutputWatch(id);
+        logger.info('GEMINI_APPROVAL:AUTO_APPROVED', `Approved the prompt already waiting in ${id} because Sleep Mode was turned on`, {
+          terminalId: id, command: blk?.command || null, reason: 'sleep-mode-turned-on'
+        });
+        this.broadcastEvent('gemini_approval', {
+          terminalId: id, decision: 'AUTO_APPROVED', command: blk?.command || null,
+          reason: 'sleep-mode-turned-on', sleepMode: true, timestamp: Date.now()
+        });
+      }
+    }
+    this._reconcileGeminiApprovalModes(reason);
+  }
+
   /**
    * When the workbench itself kills a terminal, its MCP bridge is force-killed too and cannot
    * send a clean disconnect. Mark the peer offline right away so a replacement session can
@@ -642,6 +847,9 @@ export class WorkbenchServer {
       persistent: !this.store.isMemory,
       geminiDailyLimit: Number(this.store.getSetting('usage.geminiDailyLimit', 1000)) || 1000,
       maxRamPct: this.resourceGuard ? this.resourceGuard.getCapPct() : 70,
+      nodeHeapMb: this.terminalManager ? this.terminalManager.getNodeHeapMb() : 4096,
+      strictMcp: this.terminalManager ? this.terminalManager.getStrictMcp() : (this.store ? this.store.getSetting('agents.strictMcp', false) === true : false),
+      hibernateMinutes: this.terminalManager ? this.terminalManager.getHibernateMinutes() : (this.store ? Number(this.store.getSetting('agents.hibernateMinutes', 0)) : 0),
       keepAwake: this.keepAwakeService ? this.keepAwakeService.getStatus() : {
         enabled: this.store.getSetting('power.keepAwake', true) !== false,
         held: false,
@@ -822,7 +1030,7 @@ export class WorkbenchServer {
 
         // Start or attach to existing terminal with scrollback replay
         try {
-          this.terminalManager.startTerminal(terminalId, { cols: 80, rows: 24 }, currentDataHandler, currentExitHandler);
+          this.terminalManager.startTerminal(terminalId, {}, currentDataHandler, currentExitHandler);
           this._recordSessionPairing();
           this._scheduleWorkspaceAutoSave();
         } catch (err) {
@@ -950,9 +1158,9 @@ export class WorkbenchServer {
       }));
     }
 
-    // Gemini Sleep Mode: human-operated toggle for unattended shell auto-approval.
-    // See the _geminiSleepMode field comment in the constructor and
-    // gemini_approval_policy.js for exactly what this does and does not bypass.
+    // Gemini Sleep Mode: human-operated toggle that switches Gemini terminals to
+    // --approval-mode yolo (on) or default (off). See the _geminiSleepMode field comment in
+    // the constructor and _onGeminiSleepModeChanged().
     if (pathname === '/api/gemini/sleep-mode' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ enabled: this._geminiSleepMode }));
@@ -980,6 +1188,7 @@ export class WorkbenchServer {
             enabled: this._geminiSleepMode,
             timestamp: Date.now()
           });
+          this._onGeminiSleepModeChanged();
         }
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1414,7 +1623,7 @@ export class WorkbenchServer {
     }
 
     // 3c. Terminal lifecycle control
-    const termActionMatch = pathname.match(/^\/api\/terminals\/([a-zA-Z0-9_-]+)\/(start|restart|terminate|clear)$/);
+    const termActionMatch = pathname.match(/^\/api\/terminals\/([a-zA-Z0-9_-]+)\/(start|restart|terminate|clear|wake)$/);
     if (termActionMatch && req.method === 'POST') {
       const termId = termActionMatch[1].toLowerCase();
       const action = termActionMatch[2];
@@ -1424,7 +1633,7 @@ export class WorkbenchServer {
         return res.end(JSON.stringify({ error: `Unknown terminal '${termId}'`, code: 'ERR_UNKNOWN_TERMINAL' }));
       }
 
-      if (this.blankStart && !this.activeWorkspaceId && (action === 'start' || action === 'restart')) {
+      if (this.blankStart && !this.activeWorkspaceId && (action === 'start' || action === 'restart' || action === 'wake')) {
         res.writeHead(409, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'No workspace open', code: 'ERR_NO_WORKSPACE' }));
       }
@@ -1446,8 +1655,16 @@ export class WorkbenchServer {
           currentProjectCwd: this.currentProjectCwd
         });
 
-        if (action === 'start') {
-          this.terminalManager.startTerminal(termId);
+        if (action === 'wake') {
+          await this.terminalManager.wakeTerminal(termId, 'user requested wake');
+          this._recordSessionPairing();
+          this._scheduleWorkspaceAutoSave();
+        } else if (action === 'start') {
+          if (this.terminalManager.isHibernating(termId)) {
+            await this.terminalManager.wakeTerminal(termId, 'user started terminal');
+          } else {
+            this.terminalManager.startTerminal(termId);
+          }
           this._recordSessionPairing();
           this._scheduleWorkspaceAutoSave();
         } else if (action === 'restart') {
@@ -1491,21 +1708,26 @@ export class WorkbenchServer {
     // Lists all saved CLI conversation sessions for this project, and the available agent terminals
     if (pathname === '/api/sessions' && req.method === 'GET') {
       try {
-        const sessions = await this.cliSessionRegistry.list();
+        const currentSessions = {};
         const terminals = [];
         for (const inst of this.terminalManager.instances.values()) {
           if (inst.integration && inst.integration !== 'none') {
             const st = this.terminalManager.getStatus(inst.id);
             const activeTask = this.intercomService?.getActiveTask?.(inst.id);
+            if (st?.status === 'RUNNING' && st?.cliSessionId) {
+              currentSessions[st.cliSessionId] = inst.id;
+            }
             terminals.push({
               id: inst.id,
               name: inst.name || inst.label || inst.id,
               integration: inst.integration,
               status: st?.status || 'STOPPED',
-              busy: !!activeTask
+              busy: !!activeTask,
+              currentSessionId: st?.cliSessionId || null
             });
           }
         }
+        const sessions = await this.cliSessionRegistry.list(null, { currentSessions });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ sessions, terminals }));
       } catch (err) {
@@ -1593,6 +1815,16 @@ export class WorkbenchServer {
             targetId = targetInst.id;
           }
 
+          const currentStatus = this.terminalManager.getStatus(targetId);
+          if (currentStatus?.status === 'RUNNING' && currentStatus?.cliSessionId === sessionId) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+              error: `Terminal '${targetInst?.name || targetId}' is already running this session`,
+              code: 'ERR_SESSION_CURRENT',
+              terminalId: targetId
+            }));
+          }
+
           const activeTask = this.intercomService?.getActiveTask?.(targetId);
           if (activeTask && !force) {
             res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -1603,19 +1835,30 @@ export class WorkbenchServer {
             }));
           }
 
+          // Pre-check the session exists and has >= 1 user message before terminating anything
+          const isResumable = this.cliSessionRegistry.isSessionResumable(agent, sessionId);
+          if (!isResumable) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+              error: 'That session no longer exists',
+              code: 'ERR_SESSION_NOT_FOUND',
+              sessionId
+            }));
+          }
+
           logger.info('API:SESSION_RESUME_REQUEST', `Resuming ${agent} session ${sessionId} in terminal '${targetId}'`, { agent, sessionId, targetId, force });
 
           if (agent === 'claude') {
             const resClaude = this.transcriptMirror.restoreClaude(sessionId, this.currentProjectCwd);
             if (!resClaude.exists) {
               res.writeHead(404, { 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ error: `Claude session ${sessionId} transcript not found locally or in mirrored sessions` }));
+              return res.end(JSON.stringify({ error: 'That session no longer exists', code: 'ERR_SESSION_NOT_FOUND' }));
             }
           } else if (agent === 'gemini') {
             const resGemini = this.transcriptMirror.restoreGemini(sessionId, this.currentProjectCwd);
             if (!resGemini.exists) {
               res.writeHead(404, { 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ error: `Gemini session ${sessionId} chat not found locally or in mirrored sessions` }));
+              return res.end(JSON.stringify({ error: 'That session no longer exists', code: 'ERR_SESSION_NOT_FOUND' }));
             }
           }
 
@@ -1916,6 +2159,29 @@ export class WorkbenchServer {
           }
           this.store.setSetting('resources.maxRamPct', n);
           this.resourceGuard?.poll();
+        }
+        if (data.nodeHeapMb !== undefined) {
+          const n = Math.round(Number(data.nodeHeapMb));
+          if (![0, 2048, 4096, 6144, 8192].includes(n)) {
+            return this._json(res, 400, { error: 'nodeHeapMb must be 0, 2048, 4096, 6144, or 8192' });
+          }
+          this.store.setSetting('resources.nodeHeapMb', n);
+        }
+        if (data.strictMcp !== undefined) {
+          if (typeof data.strictMcp !== 'boolean') {
+            return this._json(res, 400, { error: 'strictMcp must be a boolean' });
+          }
+          this.store.setSetting('agents.strictMcp', data.strictMcp);
+        }
+        if (data.hibernateMinutes !== undefined) {
+          if (typeof data.hibernateMinutes !== 'number' || !Number.isFinite(data.hibernateMinutes)) {
+            return this._json(res, 400, { error: 'hibernateMinutes must be 0, 15, 30, or 60' });
+          }
+          const n = Math.round(data.hibernateMinutes);
+          if (![0, 15, 30, 60].includes(n)) {
+            return this._json(res, 400, { error: 'hibernateMinutes must be 0, 15, 30, or 60' });
+          }
+          this.store.setSetting('agents.hibernateMinutes', n);
         }
         if (data.keepAwake !== undefined) {
           const val = !!data.keepAwake;
@@ -2824,6 +3090,7 @@ export class WorkbenchServer {
     this.keepAwakeService?.dispose();
     this.keepAwakeService = null;
     this.activity?.stop();
+    if (this._geminiModeTimer) { clearInterval(this._geminiModeTimer); this._geminiModeTimer = null; }
     this.usage?.stop();
     await this.terminalManager.shutdownAll();
     if (this.coordinatorService) {

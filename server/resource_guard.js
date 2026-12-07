@@ -22,6 +22,7 @@ export const DEFAULT_MAX_RAM_PCT = 70;
 export const MIN_RAM_PCT = 50;
 export const MAX_RAM_PCT = 90;
 const DEFAULT_INTERVAL_MS = 15 * 1000;
+const TERMINAL_SAMPLE_MS = 30 * 1000; // per-terminal memory reading (BUG-021)
 const REBROADCAST_MS = 60 * 1000;
 // Fractions of the limit. Hysteresis keeps the state from flapping near a boundary.
 const WARN_AT = 0.85;
@@ -44,6 +45,69 @@ export function parseProcessTable(stdout, { kilobytes = false } = {}) {
     entries.push({ pid, ppid, bytes: kilobytes ? size * 1024 : size });
   }
   return entries;
+}
+
+/**
+ * Queries OS process table. Returns an array of { pid, ppid, bytes }.
+ */
+export function queryProcessTable({ execFn = defaultExec, platform = process.platform, logError = null } = {}) {
+  const isWin = platform === 'win32';
+  const file = isWin ? 'powershell.exe' : 'ps';
+  const args = isWin
+    ? ['-NoProfile', '-NonInteractive', '-Command',
+      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)" }']
+    : ['-A', '-o', 'pid=,ppid=,rss='];
+  return new Promise((resolve) => {
+    try {
+      execFn(file, args, { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+        if (err || !stdout) {
+          if (err && logError) logError(err);
+          return resolve([]);
+        }
+        resolve(parseProcessTable(stdout, { kilobytes: !isWin }));
+      });
+    } catch (e) {
+      if (logError) logError(e);
+      resolve([]);
+    }
+  });
+}
+
+/**
+ * Returns { bytes, count } representing the sum of working set bytes and process count
+ * for the given root PIDs and all their descendants in procTable.
+ */
+export function sumProcessTree(rootPids, procTable, { fallback = null, selfRss = () => process.memoryUsage().rss } = {}) {
+  const fb = () => (fallback === null ? selfRss() : fallback);
+  const pidsArr = rootPids ? Array.from(rootPids) : [];
+  if (!Array.isArray(procTable) || procTable.length === 0) return { bytes: fb(), count: pidsArr.length };
+
+  const byPid = new Map();
+  const childrenByParent = new Map();
+  for (const entry of procTable) {
+    byPid.set(entry.pid, entry.bytes);
+    if (entry.pid === entry.ppid) continue; // PID 0 / malformed self-parent
+    if (!childrenByParent.has(entry.ppid)) childrenByParent.set(entry.ppid, []);
+    childrenByParent.get(entry.ppid).push(entry.pid);
+  }
+
+  const seen = new Set();
+  const queue = Array.from(pidsArr);
+  while (queue.length > 0) {
+    const pid = queue.pop();
+    if (seen.has(pid)) continue; // also guards against cycles from PID reuse
+    seen.add(pid);
+    for (const child of childrenByParent.get(pid) || []) {
+      if (!seen.has(child)) queue.push(child);
+    }
+  }
+
+  let sum = 0;
+  for (const pid of seen) {
+    const bytes = byPid.get(pid);
+    if (typeof bytes === 'number') sum += bytes;
+  }
+  return { bytes: sum > 0 ? sum : fb(), count: seen.size };
 }
 
 export class ResourceGuard {
@@ -132,6 +196,11 @@ export class ResourceGuard {
           usedBytes = this.selfRss(); // probe failed: keep going with what we know
         } else {
           usedBytes = this._sumProcessTrees(new Set([this.serverPid, ...terminalPids.values()]), table);
+          // BUG-021: the same listing gives each terminal's memory (tooltip, 1 GB / 2 GB lines).
+          if (this.terminalManager.sampleMemory && this.now() - (this._lastTerminalSampleAt || 0) >= TERMINAL_SAMPLE_MS - 1000) {
+            this._lastTerminalSampleAt = this.now();
+            try { await this.terminalManager.sampleMemory({ procTable: table }); } catch (e) {}
+          }
           for (const [id, pid] of terminalPids) {
             const bytes = this._sumProcessTrees(new Set([pid]), table, { fallback: 0 });
             const inst = this.terminalManager.getInstance ? this.terminalManager.getInstance(id) : null;
@@ -204,58 +273,15 @@ export class ResourceGuard {
   }
 
   _queryProcessTable() {
-    const isWin = this.platform === 'win32';
-    const file = isWin ? 'powershell.exe' : 'ps';
-    const args = isWin
-      ? ['-NoProfile', '-NonInteractive', '-Command',
-        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)" }']
-      : ['-A', '-o', 'pid=,ppid=,rss='];
-    return new Promise((resolve) => {
-      try {
-        this.execFn(file, args, { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-          if (err || !stdout) {
-            if (err) this._logProbeError(err);
-            return resolve([]);
-          }
-          resolve(parseProcessTable(stdout, { kilobytes: !isWin }));
-        });
-      } catch (e) {
-        this._logProbeError(e);
-        resolve([]);
-      }
+    return queryProcessTable({
+      execFn: this.execFn,
+      platform: this.platform,
+      logError: (err) => this._logProbeError(err)
     });
   }
 
   /** Bytes used by the given root PIDs and all their descendants (each PID counted once). */
   _sumProcessTrees(rootPids, procTable, { fallback = null } = {}) {
-    const fb = () => (fallback === null ? this.selfRss() : fallback);
-    if (!Array.isArray(procTable) || procTable.length === 0) return fb();
-
-    const byPid = new Map();
-    const childrenByParent = new Map();
-    for (const entry of procTable) {
-      byPid.set(entry.pid, entry.bytes);
-      if (entry.pid === entry.ppid) continue; // PID 0 / malformed self-parent
-      if (!childrenByParent.has(entry.ppid)) childrenByParent.set(entry.ppid, []);
-      childrenByParent.get(entry.ppid).push(entry.pid);
-    }
-
-    const seen = new Set();
-    const queue = Array.from(rootPids);
-    while (queue.length > 0) {
-      const pid = queue.pop();
-      if (seen.has(pid)) continue; // also guards against cycles from PID reuse
-      seen.add(pid);
-      for (const child of childrenByParent.get(pid) || []) {
-        if (!seen.has(child)) queue.push(child);
-      }
-    }
-
-    let sum = 0;
-    for (const pid of seen) {
-      const bytes = byPid.get(pid);
-      if (typeof bytes === 'number') sum += bytes;
-    }
-    return sum > 0 ? sum : fb();
+    return sumProcessTree(rootPids, procTable, { fallback, selfRss: this.selfRss }).bytes;
   }
 }

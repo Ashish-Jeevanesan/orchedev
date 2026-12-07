@@ -219,13 +219,15 @@ async function run() {
     const claude2 = tm.createInstance({ profileId: 'claude' });
     assert(claude2.id === 'claude-2', 'Second Claude instance gets id claude-2');
     const c2 = tm.getTerminalConfig('claude-2', tempWorkspace);
-    const c2File = path.join(os.tmpdir(), 'orchedev_claude_mcp_config_claude-2.json');
+    const c2File = tm._claudeConfigPath('claude-2');
+    assert(path.basename(c2File) === `orchedev_claude_mcp_config_claude-2_${tm.workbenchPort}.json`, 'claude-2 MCP config file name carries the server port (BUG-020)');
     assert(c2.args.includes(c2File) && fs.existsSync(c2File), 'claude-2 gets its own MCP config file');
     const c2Args = JSON.parse(fs.readFileSync(c2File, 'utf8')).mcpServers.workbench.args;
     assert(c2Args.includes('claude-2') && c2Args.includes('--role') && c2Args.includes('both'), 'claude-2 bridge uses its own agent id with role both');
 
     tm.getTerminalConfig('claude', tempWorkspace);
-    const primaryClaudeFile = path.join(os.tmpdir(), 'orchedev_claude_mcp_config.json');
+    const primaryClaudeFile = tm._claudeConfigPath('claude');
+    assert(path.basename(primaryClaudeFile) === `orchedev_claude_mcp_config_${tm.workbenchPort}.json`, 'Primary Claude MCP config file name carries the server port (BUG-020)');
     const primaryArgs = JSON.parse(fs.readFileSync(primaryClaudeFile, 'utf8')).mcpServers.workbench.args;
     assert(!primaryArgs.includes('--role') && primaryArgs.includes('claude'), 'Primary Claude config unchanged (no role override)');
     assert(!fs.existsSync(path.join(tempWorkspace, '.workbench')), 'Project folder not polluted with Claude MCP configs');
@@ -282,7 +284,7 @@ async function run() {
     // ──────────────────────────────────────────────────────────────────────
     console.log('\n[Part 3] REST API, live terminals and env isolation');
     // ──────────────────────────────────────────────────────────────────────
-    server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, profileStorePath, agentApproval: 'required', dispatch: false });
+    server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, profileStorePath, homeDir: path.join(tmpRoot, 'home'), agentApproval: 'required', dispatch: false });
     const { port, sessionToken } = await server.start();
     const H = { 'Content-Type': 'application/json', 'X-Session-Token': sessionToken };
     const api = async (method, url, body) => {

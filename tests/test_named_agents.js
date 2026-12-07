@@ -68,13 +68,15 @@ async function run() {
   console.log('  Named Agent Terminals Suite');
   console.log('===============================================================');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orchedev_names_'));
-  const geminiSettingsPath = path.join(tmp, 'home', '.gemini', 'settings.json');
+  const tmpHome = path.join(tmp, 'home');
+  fs.mkdirSync(tmpHome, { recursive: true });
+  const geminiSettingsPath = path.join(tmpHome, '.gemini', 'settings.json');
 
   // ── Part 1: naming rules ──
   console.log('\n[Part 1] Names, suggestions, lookups and renames');
   const store = new WorkStore({ dbPath: path.join(tmp, 'names.db') });
   const profileStorePath = path.join(tmp, 'profiles.json');
-  let tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath, store, geminiSettingsPath });
+  let tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath, store, geminiSettingsPath, homeDir: tmpHome });
   assert(tm.getInstance('claude').name === 'Claude' && tm.getInstance('gemini').name === 'Gemini', 'Primary terminals are named Claude and Gemini by default');
   assert(tm.suggestName('Gemini CLI') === NAME_POOL[0], `First suggestion is ${NAME_POOL[0]}`);
   const g2 = tm.createInstance({ profileId: 'gemini', name: 'Orion' });
@@ -98,7 +100,7 @@ async function run() {
   assert(entry && entry.args.includes('--name') && entry.args.includes('Vega') && cfg.args.includes('workbench-gemini-2'), 'The MCP bridge is told the terminal\'s name');
   await tm.shutdownAll();
 
-  tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath, store, geminiSettingsPath });
+  tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath, store, geminiSettingsPath, homeDir: tmpHome });
   assert(tm.getInstance('gemini-2').name === 'Vega' && tm.getInstance('gemini-3').name === 'Atlas', 'Names of extra terminals survive a restart');
   assert(tm.getInstance('claude').name === 'Architect', 'A renamed primary terminal keeps its name after a restart');
   await tm.shutdownAll();
@@ -111,7 +113,7 @@ async function run() {
   fs.mkdirSync(serverCwd, { recursive: true });
   const server = new WorkbenchServer({
     cwd: serverCwd, port: 0, dbPath: path.join(tmp, 'q.db'), profileStorePath: path.join(tmp, 'p2.json'),
-    dispatch: false, usageScan: false, agentApproval: 'auto'
+    dispatch: false, usageScan: false, agentApproval: 'auto', homeDir: tmpHome
   });
   const { port, sessionToken } = await server.start();
   const H = { 'Content-Type': 'application/json', 'X-Session-Token': sessionToken };

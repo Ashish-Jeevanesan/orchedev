@@ -364,7 +364,8 @@ async function runTests() {
     const tm = new TerminalManager({
       cwd: process.cwd(),
       store: null,
-      geminiSettingsPath: path.join(os.tmpdir(), 'dummy_gemini_settings.json')
+      geminiSettingsPath: path.join(os.tmpdir(), 'dummy_gemini_settings.json'),
+      homeDir: path.join(os.tmpdir(), 'dummy_home')
     });
 
     tm._outputWatch.set('gemini', {

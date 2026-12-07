@@ -9,8 +9,9 @@ import { claudeProjectDirName, resolveClaudeProjectDir } from './cli_session_reg
 import { logger } from './logger.js';
 
 export class TranscriptMirror {
-  constructor({ cwd }) {
+  constructor({ cwd, homeDir = null }) {
     this.cwd = cwd; // Workspace root
+    this.homeDir = homeDir || os.homedir();
   }
 
   getClaudeMirrorDir() {
@@ -100,7 +101,7 @@ export class TranscriptMirror {
     if (!cliSessionId) return false;
     const targetCwd = projectCwd || this.cwd;
     const normCwd = path.resolve(targetCwd).toLowerCase();
-    const geminiTmp = path.join(os.homedir(), '.gemini', 'tmp');
+    const geminiTmp = path.join(this.homeDir, '.gemini', 'tmp');
 
     if (!fs.existsSync(geminiTmp)) return false;
 
@@ -181,7 +182,7 @@ export class TranscriptMirror {
     const targetCwd = projectCwd || this.cwd;
     const resolvedTarget = path.resolve(targetCwd);
     const normCwd = resolvedTarget.toLowerCase();
-    const geminiTmp = path.join(os.homedir(), '.gemini', 'tmp');
+    const geminiTmp = path.join(this.homeDir, '.gemini', 'tmp');
 
     if (!fs.existsSync(geminiTmp)) {
       fs.mkdirSync(geminiTmp, { recursive: true });
@@ -307,7 +308,7 @@ export class TranscriptMirror {
     let transcriptPath = null;
 
     if (agent === 'claude' || !agent) {
-      const localDir = path.join(os.homedir(), '.claude', 'projects', claudeProjectDirName(targetCwd));
+      const localDir = path.join(this.homeDir, '.claude', 'projects', claudeProjectDirName(targetCwd));
       const localFile = path.join(localDir, `${sessionId}.jsonl`);
       if (fs.existsSync(localFile)) {
         transcriptPath = localFile;
@@ -320,7 +321,7 @@ export class TranscriptMirror {
     }
 
     if (!transcriptPath && (agent === 'gemini' || !agent)) {
-      const geminiTmp = path.join(os.homedir(), '.gemini', 'tmp');
+      const geminiTmp = path.join(this.homeDir, '.gemini', 'tmp');
       if (fs.existsSync(geminiTmp)) {
         const normCwd = path.resolve(targetCwd).toLowerCase();
         try {

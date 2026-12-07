@@ -5,6 +5,7 @@ import { WorkbenchServer } from '../server/server.js';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
@@ -13,7 +14,8 @@ async function run() {
   console.log('  Working Project Directory Selection Verification Suite');
   console.log('===============================================================\n');
 
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup: cleanupHome } = makeTempHome('workdir_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   const report = { passed: false, checks: [] };
 
@@ -204,6 +206,7 @@ async function run() {
     report.error = err.message;
   } finally {
     await server.shutdown();
+    cleanupHome();
     // Cleanup temporary test directories
     try {
       fs.rmSync(tempProjectDir1, { recursive: true, force: true });

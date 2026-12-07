@@ -34,7 +34,12 @@
     "test:pnp": "node tests/test_plug_and_play_terminals.js",
     "test:queue": "node tests/test_work_queue.js",
     "test:workspaces": "node tests/test_workspaces.js",
-    "test:all": "node tests/run_all_tests.js && node tests/ui_integration_tests.js && node tests/test_tab_switch_regression.js && node tests/test_working_directory.js && node tests/test_single_character_echo.js && node tests/test_terminal_restart_cwd.js && node tests/test_mcp_bridge_lifecycle.js && node tests/test_plug_and_play_terminals.js && node tests/test_work_queue.js && node tests/test_activity_usage.js && node tests/test_named_agents.js && node tests/acceptance/run_acceptance_audit.js && node --test utils/date-utils.test.js && node tests/test_workspaces.js && node tests/test_approval_and_usage_fixes.js && node tests/test_theme_resources_mirror_updates.js && node tests/test_sessions_and_timers.js && node tests/test_gemini_settings_isolation.js && node tests/test_terminal_scroll_follow.js && node tests/test_manual_pickup.js && node tests/test_keep_awake.js",
+    "test:all": "node tests/run_all_tests.js && node tests/ui_integration_tests.js && node tests/test_tab_switch_regression.js && node tests/test_working_directory.js && node tests/test_single_character_echo.js && node tests/test_terminal_restart_cwd.js && node tests/test_mcp_bridge_lifecycle.js && node tests/test_plug_and_play_terminals.js && node tests/test_work_queue.js && node tests/test_activity_usage.js && node tests/test_named_agents.js && node tests/acceptance/run_acceptance_audit.js && node --test utils/date-utils.test.js && node tests/test_workspaces.js && node tests/test_approval_and_usage_fixes.js && node tests/test_theme_resources_mirror_updates.js && node tests/test_sessions_and_timers.js && node tests/test_gemini_settings_isolation.js && node tests/test_terminal_scroll_follow.js && node tests/test_manual_pickup.js && node tests/test_keep_awake.js && node tests/test_pty_size_sync.js && node tests/test_gemini_resume_resilience.js && node tests/test_gemini_sleep_mode.js && node tests/test_shared_home_cleanup.js && node tests/test_claude_hook_shells.js && node tests/test_terminal_memory.js && node tests/test_hibernate.js",
+    "test:memory": "node tests/test_terminal_memory.js",
+    "test:shared_home": "node tests/test_shared_home_cleanup.js",
+    "test:pty_size": "node tests/test_pty_size_sync.js",
+    "test:sleep": "node tests/test_gemini_sleep_mode.js",
+    "test:gemini_resume": "node tests/test_gemini_resume_resilience.js",
     "test:power": "node tests/test_keep_awake.js",
     "test:pickup": "node tests/test_manual_pickup.js",
     "test:scroll": "node tests/test_terminal_scroll_follow.js",
@@ -43,7 +48,9 @@
     "test:activity": "node tests/test_activity_usage.js",
     "test:names": "node tests/test_named_agents.js",
     "test:fixes": "node tests/test_approval_and_usage_fixes.js",
-    "test:theme_resources": "node tests/test_theme_resources_mirror_updates.js"
+    "test:theme_resources": "node tests/test_theme_resources_mirror_updates.js",
+    "test:hook_shells": "node tests/test_claude_hook_shells.js",
+    "test:hibernate": "node tests/test_hibernate.js"
   },
   "dependencies": {
     "@homebridge/node-pty-prebuilt-multiarch": "^0.14.1",

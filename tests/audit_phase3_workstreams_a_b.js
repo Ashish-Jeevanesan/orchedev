@@ -14,6 +14,7 @@ import {
   TaskSecurityError
 } from '../server/intercom_service.js';
 import { WorkbenchServer } from '../server/server.js';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -435,7 +436,8 @@ async function runAudit() {
     // CHECK 9: Actual loopback listening address and dynamic port registration
     // ------------------------------------------------------------------------
     {
-      const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0 });
+      const { homeDir, cleanup } = makeTempHome('audit_ab_');
+      const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, homeDir });
       const { port, sessionToken } = await server.start();
 
       const addr = server.server.address();
@@ -481,6 +483,8 @@ async function runAudit() {
         `Bound strictly to ${addr.address}:${addr.port}. /api/health returned HTTP 200. External origin returned HTTP ${badOriginRes.status} Forbidden. Valid session token authenticated: ${validAuthJson.authenticated}.`,
         'Server binds exclusively to loopback 127.0.0.1 (not 0.0.0.0) with OS-assigned port 0.'
       );
+      await server.shutdown();
+      cleanup();
     }
   } finally {
     // Clean up temporary fixture directory

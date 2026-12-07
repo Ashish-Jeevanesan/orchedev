@@ -3,6 +3,7 @@
 
 import { WorkbenchServer } from '../server/server.js';
 import { WebSocket } from 'ws';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
@@ -54,7 +55,8 @@ async function run() {
   console.log('  Regression Test: Terminal Tab Switching & Buffer Persistence');
   console.log('===============================================================\n');
 
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('tab_switch_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   const report = { passed: false, checks: [] };
 
@@ -153,6 +155,7 @@ async function run() {
     report.error = err.message;
   } finally {
     await server.shutdown();
+    cleanup();
   }
 
   if (!report.passed) process.exit(1);

@@ -2,6 +2,7 @@
 // Verification of Unified Human-Approved Workflow
 
 import { WorkbenchServer } from '../server/server.js';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const TARGET_DIR = 'C:\\pmt\\bit\\SpineIT-ERP';
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
@@ -11,7 +12,8 @@ async function main() {
   console.log('  Testing Unified Human-Approved Workflow in C:\\pmt\\bit\\SpineIT-ERP');
   console.log('===============================================================\n');
 
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('verify_wf_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
 
   try {
@@ -109,6 +111,7 @@ async function main() {
     }
   } finally {
     await server.shutdown();
+    cleanup();
   }
 }
 

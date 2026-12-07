@@ -3,12 +3,14 @@
 
 import { WorkbenchServer } from '../server/server.js';
 import { WebSocket } from 'ws';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
 async function testEcho() {
   console.log('[ECHO TEST] Starting server...');
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('single_char_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
 
   console.log(`[ECHO TEST] Server started on port ${port}`);
@@ -56,6 +58,7 @@ async function testEcho() {
 
   ws.close();
   await server.shutdown();
+  cleanup();
 
   console.log(`[ECHO TEST RESULT] Character '${targetChar}' was echoed ${charEchoCount} times over WebSocket.`);
 

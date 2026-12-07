@@ -91,15 +91,17 @@ async function run() {
 
   // ── Part 1: Claude launch config carries the hook + status line settings ──
   console.log('\n[Part 1] Claude terminals get activity hooks and the usage relay');
-  const tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath: path.join(tmp, 'p0.json'), geminiSettingsPath: path.join(tmp, 'home', '.gemini', 'settings.json') });
+  const tm = new TerminalManager({ cwd: PROJECT_ROOT, profileStorePath: path.join(tmp, 'p0.json'), geminiSettingsPath: path.join(tmp, 'home', '.gemini', 'settings.json'), homeDir: path.join(tmp, 'home') });
   tm.setWorkbenchConnection({ port: 65001, sessionToken: 'b'.repeat(48) });
   const cfg = tm.getTerminalConfig('claude', tmp);
   const si = cfg.args.indexOf('--settings');
   assert(si > -1, 'Claude is launched with --settings');
   const settings = JSON.parse(fs.readFileSync(cfg.args[si + 1], 'utf8'));
-  const stopCmd = settings.hooks.Stop[0].hooks[0].command;
+  const stopHook = settings.hooks.Stop[0].hooks[0];
   assert(['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop'].every(e => settings.hooks[e]), 'Hooks registered for prompt, tools, notifications and stop');
-  assert(stopCmd.includes('agent_hook.mjs') && stopCmd.includes('--agent claude') && stopCmd.includes('--event Stop') && !stopCmd.includes('\\'), 'Hook command targets this terminal and uses forward slashes');
+  // BUG-022: exec form (command + args), so no shell (PowerShell or Git Bash) parses it.
+  const stopArgs = stopHook.args || [];
+  assert(stopHook.command === process.execPath && stopArgs[0].endsWith('agent_hook.mjs') && stopArgs.join(' ').includes('--agent claude') && stopArgs.join(' ').includes('--event Stop'), 'Hook runs node directly (exec form) and targets this terminal');
   assert(settings.statusLine && settings.statusLine.command.includes('--statusline'), 'Status line relays usage');
   await tm.shutdownAll();
   assert(!fs.existsSync(cfg.args[si + 1]), 'Settings file removed on shutdown');
@@ -110,7 +112,7 @@ async function run() {
   fs.writeFileSync(echoScript, ECHO_AGENT);
   const server = new WorkbenchServer({
     cwd: PROJECT_ROOT, port: 0, dbPath: path.join(tmp, 'q.db'), profileStorePath: path.join(tmp, 'p.json'),
-    dispatch: { tickMs: 60000 }, usageScan: false
+    dispatch: { tickMs: 60000 }, usageScan: false, homeDir: path.join(tmp, 'home')
   });
   const { port, sessionToken } = await server.start();
   const H = { 'Content-Type': 'application/json', 'X-Session-Token': sessionToken };

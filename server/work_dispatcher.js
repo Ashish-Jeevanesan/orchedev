@@ -97,12 +97,20 @@ export class WorkDispatcher {
   _enqueue({ terminalId, correlationId, kind, message }) {
     const id = this.store.enqueueDelivery({ terminalId, correlationId, kind, message });
     this.store.addEvent({ correlationId, type: 'NOTIFICATION_QUEUED', actor: 'dispatcher', summary: `${kind} queued for ${terminalId}` });
+    if (typeof this.terminals?.isHibernating === 'function' && this.terminals.isHibernating(terminalId)) {
+      this.terminals.wakeTerminal(terminalId, `${kind} delivery queued`);
+    }
     if (this.broadcast) this.broadcast('dispatch_status', this.getStatus());
     return id;
   }
 
   _handleTransition({ task, to, hasWaiters }) {
     if (this.broadcast) this.broadcast('dispatch_status', this.getStatus());
+    if (to === DelegationState.QUEUED_FOR_CLAIM && task.toAgent) {
+      if (typeof this.terminals?.isHibernating === 'function' && this.terminals.isHibernating(task.toAgent)) {
+        this.terminals.wakeTerminal(task.toAgent, 'task queued in work queue');
+      }
+    }
     if (!TERMINAL_STATES.has(to)) return;
     if (to === DelegationState.REJECTED) return; // the parent already got the rejection inline (it was waiting)
     // A parent blocked inside a waiting tool call receives the result inline; don't double-notify.
@@ -246,6 +254,10 @@ export class WorkDispatcher {
     }
     const act = this.terminals.getActivity(terminalId);
     if (!act || act.status !== 'RUNNING') {
+      if (typeof this.terminals?.isHibernating === 'function' && this.terminals.isHibernating(terminalId)) {
+        this.terminals.wakeTerminal(terminalId, 'work queued');
+        return { reason: 'waking from hibernation', code: 'ERR_WAKING' };
+      }
       return { reason: 'terminal not running', code: 'ERR_TERMINAL_STOPPED' };
     }
     const peer = this.intercom.activePeers.get(terminalId);
@@ -297,6 +309,10 @@ export class WorkDispatcher {
     const inst = this.terminals.getInstance(terminalId);
     if (!inst) {
       return { ok: false, reason: 'Terminal not found', code: 'ERR_NO_TERMINAL' };
+    }
+
+    if (typeof this.terminals?.isHibernating === 'function' && this.terminals.isHibernating(terminalId)) {
+      await this.terminals.wakeTerminal(terminalId, 'pick-up requested');
     }
 
     const hard = this.hardBlocker(terminalId, { allowWhileWorking: false });
@@ -411,6 +427,10 @@ export class WorkDispatcher {
       }
       const inst = this.terminals.getInstance(d.terminalId);
       if (inst.autoPickup === false) continue;
+      if (typeof this.terminals?.isHibernating === 'function' && this.terminals.isHibernating(d.terminalId)) {
+        await this.terminals.wakeTerminal(d.terminalId, `${d.kind} delivery queued`);
+        continue;
+      }
       // Every outbox message is for a terminal that is mid-task by design: advice goes to a
       // worker on its task, and a report goes to a parent whose own task is waiting for it
       // (blocking on that task would deadlock). The other checks still wait for its turn to end.
@@ -444,6 +464,10 @@ export class WorkDispatcher {
       if (inst.role === 'delegator') continue; // has no claim_task tool; never wake it for work
       const queue = this.intercom.getInbox(inst.id);
       if (queue.length === 0) continue;
+      if (typeof this.terminals?.isHibernating === 'function' && this.terminals.isHibernating(inst.id)) {
+        await this.terminals.wakeTerminal(inst.id, 'task waiting in work queue');
+        continue;
+      }
       if (this.idleBlocker(inst.id)) continue;
 
       const peer = this.intercom.activePeers.get(inst.id);

@@ -176,6 +176,13 @@ export class SessionsViewController {
         ? `<span class="badge badge-xs badge-outline">${s.messageCount} turns</span>`
         : '';
 
+      const actionHtml = s.current
+        ? `<span class="badge badge-sm badge-info badge-outline session-current-badge" title="Session is currently running in a terminal">Current</span>`
+        : `<button class="${btnClass}"
+          data-session-id="${this._escape(s.id)}"
+          data-agent="${this._escape(s.agent)}"
+          data-status="${this._escape(cached?.status || '')}">${btnLabel}</button>`;
+
       return `
       <div class="session-row">
         ${badgeHtml}
@@ -183,10 +190,7 @@ export class SessionsViewController {
           <div class="session-title">${this._escape(s.title)}</div>
           <div class="session-meta">${timeAgo(s.lastActiveAt)} ${turnsHtml}</div>
         </div>
-        <button class="${btnClass}"
-          data-session-id="${this._escape(s.id)}"
-          data-agent="${this._escape(s.agent)}"
-          data-status="${this._escape(cached?.status || '')}">${btnLabel}</button>
+        ${actionHtml}
       </div>
     `;
     }).join('');
@@ -201,10 +205,14 @@ export class SessionsViewController {
     const agent = btn.dataset.agent;
     if (!sessionId || !agent) return;
 
-    // Check available terminals with this integration
-    const matching = this.terminals.filter((t) => t.integration === agent);
+    // Check available terminals with this integration that are not currently running this session
+    const matching = this.terminals.filter((t) => t.integration === agent && t.currentSessionId !== sessionId);
     if (matching.length === 0) {
-      this.onToast(`Open a ${agent} terminal first to resume this session`, 'warning');
+      if (this.terminals.some((t) => t.integration === agent && t.currentSessionId === sessionId)) {
+        this.onToast(`This session is already running in ${agent} terminal`, 'info');
+      } else {
+        this.onToast(`Open a ${agent} terminal first to resume this session`, 'warning');
+      }
       return;
     }
 

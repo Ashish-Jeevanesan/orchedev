@@ -36,6 +36,10 @@ const TEST_GATE = [
   'node tests/test_activity_usage.js',
   'node tests/test_named_agents.js',
   'node --test utils/date-utils.test.js',
+  'node tests/test_shared_home_cleanup.js',
+  'node tests/test_claude_hook_shells.js',
+  'node tests/test_hibernate.js',
+  'node tests/test_terminal_memory.js',
   ...(fs.existsSync('tests/test_workspaces.js') ? ['node tests/test_workspaces.js'] : []),
 ];
 

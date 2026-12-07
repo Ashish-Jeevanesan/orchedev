@@ -3,6 +3,7 @@
 
 import { WorkbenchServer } from '../server/server.js';
 import { WebSocket } from 'ws';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
@@ -11,9 +12,11 @@ async function benchmark() {
   console.log('  Agent Workbench Performance & Resource Benchmark');
   console.log('===============================================================\n');
 
+  const { homeDir, cleanup } = makeTempHome('bench_perf_');
+
   // 1. Cold Startup Measurement
   const t0 = performance.now();
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   const coldStartupMs = (performance.now() - t0).toFixed(2);
   console.log(`[1] Cold Application Startup:      ${coldStartupMs} ms`);
@@ -97,6 +100,7 @@ async function benchmark() {
   // 5. Shutdown and Process Cleanup Duration
   const tShut = performance.now();
   await server.shutdown();
+  cleanup();
   const shutdownMs = (performance.now() - tShut).toFixed(2);
   console.log(`[5] Shutdown & Cleanup Duration:   ${shutdownMs} ms`);
 

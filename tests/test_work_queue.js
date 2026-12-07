@@ -216,7 +216,9 @@ async function partTwoDispatcher(tmpRoot) {
   fs.writeFileSync(echoScript, ECHO_AGENT);
   const dispatch = { tickMs: 300, outputQuietMs: 900, userQuietMs: 900, injectGapMs: 1200, wakeRetryMs: 4000 };
 
-  let server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, dbPath, profileStorePath, dispatch });
+  const homeDir = path.join(tmpRoot, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
+  let server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, dbPath, profileStorePath, homeDir, dispatch });
   let { port, sessionToken } = await server.start();
   const H = () => ({ 'Content-Type': 'application/json', 'X-Session-Token': sessionToken });
   const api = async (method, url, body) => {
@@ -314,7 +316,7 @@ async function partTwoDispatcher(tmpRoot) {
     await server.shutdown();
 
     // ── Restart on the same database ──
-    server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, dbPath, profileStorePath, dispatch });
+    server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, dbPath, profileStorePath, homeDir, dispatch });
     ({ port, sessionToken } = await server.start());
     const terms = (await api('GET', '/api/terminals')).data;
     assert(terms[parent.id] && terms[worker.id] && terms[parent.id].autoPickup === false, 'Extra terminals and their auto-run setting are restored');

@@ -97,6 +97,14 @@ function extractClaudeSessionMeta(filePath) {
   return { title, messageCount };
 }
 
+// True for the setup message Gemini CLI stores as "type":"user" when a session starts:
+// every text part is a <session_context> block.
+function isGeminiContextMessage(obj) {
+  const parts = Array.isArray(obj?.content) ? obj.content : [obj?.content];
+  const texts = parts.map((p) => (typeof p === 'string' ? p : p?.text)).filter((t) => typeof t === 'string');
+  return texts.length > 0 && texts.every((t) => t.trim().startsWith('<session_context>'));
+}
+
 export class CliSessionRegistry {
   constructor({ cwd, homeDir = os.homedir() } = {}) {
     this.cwd = cwd;
@@ -104,7 +112,24 @@ export class CliSessionRegistry {
     this._codexCache = new Map();
   }
 
-  async list(agent = null) {
+  async list(agent = null, options = {}) {
+    const currentSessions = options?.currentSessions || {};
+    const isCurrent = (id) => {
+      if (!currentSessions) return false;
+      if (currentSessions instanceof Set) return currentSessions.has(id);
+      if (Array.isArray(currentSessions)) return currentSessions.includes(id);
+      if (currentSessions instanceof Map) return currentSessions.has(id);
+      return typeof currentSessions === 'object' && !!currentSessions[id];
+    };
+    const getTerminalId = (id) => {
+      if (!currentSessions) return null;
+      if (currentSessions instanceof Map) return currentSessions.get(id) || null;
+      if (typeof currentSessions === 'object' && !Array.isArray(currentSessions) && !(currentSessions instanceof Set)) {
+        return currentSessions[id] || null;
+      }
+      return null;
+    };
+
     const results = [];
     if (!agent || agent === 'claude') results.push(...this._listClaude());
     if (!agent || agent === 'gemini') results.push(...(await this._listGemini()));
@@ -117,6 +142,13 @@ export class CliSessionRegistry {
       if (/^\[OrcheDev test\]/i.test(s.title)) return false;
       return true;
     });
+
+    for (const s of filtered) {
+      if (isCurrent(s.id)) {
+        s.current = true;
+        s.currentTerminalId = getTerminalId(s.id);
+      }
+    }
 
     filtered.sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime());
     return filtered;
@@ -137,8 +169,10 @@ export class CliSessionRegistry {
           } catch (e) {
             continue;
           }
+          if (stat.size === 0) continue;
           const id = f.replace(/\.jsonl$/, '');
           const meta = extractClaudeSessionMeta(fullPath);
+          if ((meta.messageCount || 0) < 1) continue;
           const title = meta.title || `Claude session — ${stat.mtime.toLocaleString()}`;
           const existing = sessionsMap.get(id);
           if (!existing || new Date(stat.mtime).getTime() > new Date(existing.lastActiveAt).getTime()) {
@@ -199,7 +233,9 @@ export class CliSessionRegistry {
             if (obj?.$set?.summary) {
               title = obj.$set.summary;
             }
-            if (obj?.type === 'user') {
+            // Gemini CLI writes its own "type":"user" <session_context> message the moment a
+            // session starts, before anyone types; that one is not a user message.
+            if (obj?.type === 'user' && !isGeminiContextMessage(obj)) {
               messageCount++;
               if (!title && Array.isArray(obj.content)) {
                 for (const part of obj.content) {
@@ -214,7 +250,7 @@ export class CliSessionRegistry {
           }
         } catch (e) {}
 
-        if (sessionId) {
+        if (sessionId && messageCount >= 1 && fileStat.size > 0) {
           const existing = sessionsMap.get(sessionId);
           if (!existing || new Date(fileStat.mtime).getTime() > new Date(existing.lastActiveAt).getTime()) {
             sessionsMap.set(sessionId, {
@@ -285,7 +321,7 @@ export class CliSessionRegistry {
 
   async _listGemini() {
     const diskSessions = this._listGeminiFromDisk();
-    if (diskSessions && diskSessions.length > 0) {
+    if (diskSessions !== null) {
       return diskSessions;
     }
 
@@ -388,6 +424,11 @@ export class CliSessionRegistry {
             }
           }
 
+          if (messageCount < 1) {
+            this._codexCache.set(f.path, { mtimeMs: f.mtimeMs, session: null });
+            continue;
+          }
+
           const lastActiveAt = payload.timestamp || f.mtime.toISOString();
           const session = {
             id: payload.id,
@@ -412,5 +453,28 @@ export class CliSessionRegistry {
 
   _listCodex() {
     return this._listCodexFromDisk();
+  }
+
+  /**
+   * Verifies that a session file exists on disk for this project and has at least 1 user message.
+   */
+  isSessionResumable(agent, sessionId) {
+    if (!sessionId || !agent) return false;
+    const ag = String(agent).toLowerCase().trim();
+    const sid = String(sessionId).trim();
+
+    if (ag === 'gemini') {
+      const diskSessions = this._listGeminiFromDisk() || [];
+      return diskSessions.some((s) => s.id === sid && (s.messageCount || 0) >= 1);
+    }
+    if (ag === 'claude') {
+      const claudeSessions = this._listClaude() || [];
+      return claudeSessions.some((s) => s.id === sid && (s.messageCount || 0) >= 1);
+    }
+    if (ag === 'codex') {
+      const codexSessions = this._listCodexFromDisk() || [];
+      return codexSessions.some((s) => s.id === sid && (s.messageCount || 0) >= 1);
+    }
+    return false;
   }
 }

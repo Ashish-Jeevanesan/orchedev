@@ -211,7 +211,8 @@ async function runTests() {
     const tm = new TerminalManager({
       cwd: process.cwd(),
       store: null,
-      geminiSettingsPath: path.join(os.tmpdir(), 'dummy_gemini_settings.json')
+      geminiSettingsPath: path.join(os.tmpdir(), 'dummy_gemini_settings.json'),
+      homeDir: path.join(os.tmpdir(), 'dummy_home')
     });
 
     let outputSeen = null;
@@ -230,13 +231,15 @@ async function runTests() {
   {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orchedev_items_'));
     const cwd = path.join(tmp, 'workspace');
+    const tmpHome = path.join(tmp, 'home');
     fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(tmpHome, { recursive: true });
     const writes = [];
     const origWrite = process.stdout.write.bind(process.stdout);
     const prevDesktop = process.env.ORCHEDEV_DESKTOP;
     const server = new WorkbenchServer({
       cwd, port: 0, dbPath: path.join(tmp, 'q.db'), profileStorePath: path.join(tmp, 'p.json'),
-      dispatch: false, usageScan: false, agentApproval: 'auto'
+      dispatch: false, usageScan: false, agentApproval: 'auto', homeDir: tmpHome
     });
     const { port, sessionToken } = await server.start();
     const api = async (method, url, body) => {

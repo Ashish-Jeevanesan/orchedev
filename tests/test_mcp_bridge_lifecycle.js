@@ -6,6 +6,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -112,7 +113,8 @@ async function runTests() {
     try { fs.unlinkSync(testTasksFile); } catch (e) {}
   }
 
-  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, agentApproval: 'required' /* this suite exercises the human approval gate for agent tasks */ });
+  const { homeDir, cleanup: cleanupHome } = makeTempHome('bridge_life_');
+  const server = new WorkbenchServer({ cwd: PROJECT_ROOT, port: 0, homeDir, agentApproval: 'required' /* this suite exercises the human approval gate for agent tasks */ });
   const { port, sessionToken } = await server.start();
   console.log(`[Setup] Workbench server running on 127.0.0.1:${port}`);
 
@@ -300,6 +302,7 @@ async function runTests() {
     await claudeClient.stop();
     await geminiClient.stop();
     await server.shutdown();
+    cleanupHome();
   }
 }
 

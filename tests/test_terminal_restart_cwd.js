@@ -6,6 +6,7 @@ import { WebSocket } from 'ws';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { makeTempHome } from './helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
@@ -14,7 +15,8 @@ async function run() {
   console.log('  Testing Terminal Restart with Working Directory Change');
   console.log('===============================================================\n');
 
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup: cleanupHome } = makeTempHome('restart_cwd_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   const checks = [];
 
@@ -141,6 +143,7 @@ async function run() {
     ws.close();
   } finally {
     await server.shutdown();
+    cleanupHome();
     try { fs.rmSync(tempProjectDir, { recursive: true, force: true }); } catch (e) {}
   }
 

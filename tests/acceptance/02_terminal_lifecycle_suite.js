@@ -7,6 +7,7 @@ import { execSync } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { makeTempHome } from '../helpers/temp_home.js';
 
 const CWD = 'D:\\Ashish_P\\AI-Tools\\custom-OCT';
 
@@ -25,9 +26,19 @@ function isPidAlive(pid) {
   }
 }
 
+async function waitForPidDead(pid, timeoutMs = 3000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  return !isPidAlive(pid);
+}
+
 async function run() {
   console.log('--- Acceptance Suite 2: Interactive Terminal Lifecycle ---');
-  const server = new WorkbenchServer({ cwd: CWD, port: 0 });
+  const { homeDir, cleanup } = makeTempHome('accept02_');
+  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
   const { port, sessionToken } = await server.start();
   const checks = [];
 
@@ -80,10 +91,9 @@ async function run() {
         headers: { 'X-Session-Token': sessionToken }
       })).json();
 
-      await new Promise(r => setTimeout(r, 600));
       const pid2 = rRestart1.pid;
-      const pid1Dead = !isPidAlive(pid1);
       const pid2Alive = isPidAlive(pid2);
+      const pid1Dead = await waitForPidDead(pid1);
 
       checks.push({
         test: `${termId}: Restart when running terminates old PID and spawns new PID`,
@@ -99,7 +109,7 @@ async function run() {
       })).json();
 
       await new Promise(r => setTimeout(r, 600));
-      const pid2Dead = !isPidAlive(pid2);
+      const pid2Dead = await waitForPidDead(pid2);
 
       checks.push({
         test: `${termId}: Terminate terminates process tree completely`,
@@ -173,6 +183,7 @@ async function run() {
 
   } finally {
     await server.shutdown();
+    cleanup();
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (e) {}
   }
 
