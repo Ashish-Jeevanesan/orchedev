@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.7.1] - 2026-12-07
 
 ### Fixed
 - **OrcheDev 0.7.0 was stuck on "Loading workspace…" and never opened.** A mistake in one of the app's page scripts stopped the whole window from loading, so no workspace or terminal could start. The app now opens normally.
