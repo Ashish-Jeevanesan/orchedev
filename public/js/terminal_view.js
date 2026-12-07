@@ -977,7 +977,6 @@ export class TerminalViewController {
     const state = ['working', 'waiting', 'idle', 'stopped'].includes(a.state) ? a.state : 'idle';
     for (const s of ['working', 'waiting', 'idle', 'stopped']) btn.classList.toggle(`act-${s}`, s === state);
     btn.dataset.activity = state;
-    const sess = this.sessions[id];
     const name = sess && sess.label ? sess.label : id;
     const headline = state === 'working' ? 'Working' : state === 'waiting' ? 'Waiting for you' : state === 'idle' ? 'Idle' : 'Not running';
     const ctx = (this.contextUsage || {})[id];

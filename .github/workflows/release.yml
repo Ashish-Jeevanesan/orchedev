@@ -90,6 +90,8 @@ jobs:
           workspaces: src-tauri -> target
       - name: Install build tools
         run: npm ci --no-audit --no-fund
+      - name: Check every front-end and server file parses (BUG-023)
+        run: node tests/test_frontend_syntax.js
       - name: Stage server and Node runtime
         run: node scripts/desktop/prepare.mjs --target ${{ matrix.target }}
       - name: Check update signing

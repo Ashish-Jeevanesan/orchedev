@@ -9,7 +9,17 @@ This is the playbook an agent follows when asked to **"add a release"**, "ship a
    - Ask before committing anything you did not write, and never commit `.workbench/`, `data/`, `.gemini/`, session files, tokens or `*.key` files.
    - Commits use the repo's own git identity (`git config user.email` in this repo). Do not change it.
 2. **Preview.** Run `npm run release -- --dry-run`. It prints the next version, every commit since the last tag, the current notes, and whether auto-update is live.
-3. **Check it works.** The release command runs the offline test suites itself. If you changed UI, also open the app in a browser and look at the screens you touched.
+3. **Check it works.**
+   - The release command runs the offline test suites itself, including:
+     - `test_frontend_syntax.js`, which checks that every file parses and every import resolves;
+     - `test_ui_smoke.js`, which loads the real UI in headless Chrome or Edge and fails on any page error.
+   - The release fails if no browser is found. Set `CHROME_PATH` if yours isn't in the usual place.
+   - **Required, every release:** run `npm start`, open the app, and confirm:
+     - it gets past "Loading workspace…" to the start screen;
+     - a workspace opens and its terminals come online;
+     - the browser console (F12) shows no red errors.
+
+     Say in your report that you did this. 0.7.0 shipped with a page that never loaded (BUG-023).
 3b. **Update the docs and website** for anything users will notice:
    - `README.md`: the features list and any screenshots of changed screens.
    - `website/index.html`: the feature sections. Download links and the version number are fetched live from GitHub, so leave those alone.

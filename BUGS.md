@@ -1711,3 +1711,76 @@ New `tests/test_terminal_memory.js`, added to `package.json` `test:all` and the 
   - `run_all_tests.js` failed once on `test_04_request_timeout` (real Gemini ACP `initialize` timeout under load, the same flake as BUG-020's `test_03`). It passed twice on its own.
   - `test_single_character_echo.js` now reports exactly **1** echo on 4 runs out of 4 (the double echo came from the failed-hook redraw).
   - The real `~/.gemini/extensions`, the `~/.claude` listing and the repo root were unchanged.
+
+---
+
+## BUG-023: 0.7.0 is stuck on "Loading workspace…": a JavaScript syntax error stops the whole UI from loading
+
+- **Status:** **Fixed in 0.7.1** (2026-12-07). Found right after updating to **0.7.0** on Windows; every 0.7.0 install was affected.
+- **Fix:** removed the duplicate `const sess` in `_renderTabActivity`.
+- **Guards added:**
+  - `tests/test_frontend_syntax.js` (91 checks): every `public/js` module parses, every relative import resolves to an existing export, every `server/` and `scripts/` file parses. It also includes a self-test that a duplicate `const` is rejected.
+  - `tests/test_ui_smoke.js`: loads the real UI in headless Chrome or Edge with a temp home and fails on any page exception or console error, or if the start panel doesn't appear.
+  - Both are in the release TEST_GATE (with `REQUIRE_BROWSER=1`) and in `npm run test:all`.
+  - The syntax check also runs in the GitHub Actions release build before the installers are built.
+  - `RELEASING.md` now makes the in-browser load check a required, reported step.
+- **Proof the guards work:** with the 0.7.0 `terminal_view.js` put back, the syntax suite fails (90/91) and the smoke test fails 3 of its 4 checks: it reports `SyntaxError: Identifier 'sess' has already been declared (terminal_view.js:979)`, the page stays on "Loading workspace…", and there is no start panel. With the fix, both pass (91/91 and 4/4).
+- **Severity:** Critical. The app opens to a dead UI:
+  - the header stays on "Loading workspace…" with no start screen;
+  - no workspace can be opened, so no terminals start;
+  - the Claude Code and Gemini CLI tabs show `MCP OFFLINE`.
+- **Introduced by:** commit `8692927` (BUG-021 hibernate idle agents), in `public/js/terminal_view.js`.
+
+### What happens
+- The server starts normally. `desktop.log` shows `Listening strictly on 127.0.0.1:<port>`, and `GET /` and `/js/app.js` return 200.
+- Then nothing: no workspace is ever requested.
+- The WebView console (read through the remote-debugging port) shows, at page load:
+  ```
+  SyntaxError: Identifier 'sess' has already been declared
+  ```
+- `public/js/terminal_view.js` is an ES module imported by `app.js`. A syntax error in any module makes the whole module graph fail to load, so `app.js` never runs.
+
+### Root cause
+`_renderTabActivity(id)` in `public/js/terminal_view.js` now declares `const sess` twice in the same function:
+- **line 970:** `const sess = this.sessions[id];`, added in `8692927` for the "Hibernating — click to wake" tooltip;
+- **line 980:** `const sess = this.sessions[id];`, which was already there.
+
+`node --input-type=module --check < public/js/terminal_view.js` fails with the same error. This applies to both the repo copy and the installed `%LOCALAPPDATA%\OrcheDev\app\public\js\terminal_view.js`.
+
+### Steps to reproduce
+1. Install 0.7.0, or run `npm start` from `bde634e`.
+2. Open OrcheDev.
+3. **Actual:** the header shows "Loading workspace…" forever, there is no start screen, and the terminals are offline.
+4. To confirm without a debugger, run `node --input-type=module --check < public/js/terminal_view.js` and get `SyntaxError: Identifier 'sess' has already been declared`.
+
+### Expected
+The app loads to the workspace start screen, and opening a workspace starts its terminals.
+
+### Fix (small; ship as 0.7.1 immediately)
+1. In `_renderTabActivity`, remove the second `const sess = this.sessions[id];` at line ~980 and keep using the `sess` declared at the top of the function. Don't rename it into a new variable.
+2. Run a module syntax check of **every** file in `public/js/` and `server/` before committing.
+
+### Why it shipped, and the guard to add
+- The release test gate (`scripts/release.mjs` TEST_GATE) runs only server-side Node suites. None of them loads the browser modules, so a front-end syntax error passes every gate.
+- `tests/ui_integration_tests.js` is in `npm run test:all` but **not** in the release gate.
+- The release playbook's browser check was skipped or didn't catch it.
+
+Required changes:
+1. **Syntax gate:** add a step to TEST_GATE that runs `node --input-type=module --check` on every `public/js/*.js` and `node --check` on every `server/**/*.js`. It fails the release on any error.
+2. **UI smoke test in the gate:** a headless browser test (Playwright) that starts the server with a temp data folder and loads `/#token=…`. It asserts:
+   - no `pageerror` / uncaught exception;
+   - the workspace start screen appears within 10 s;
+   - opening a temp workspace starts at least one terminal.
+
+   Add it to TEST_GATE so it runs on every release.
+3. **RELEASING.md:** make "open the app in a browser and confirm it loads with no console errors" a required, checked step before `npm run release`. The agent must report it.
+
+### Acceptance criteria
+- `node --input-type=module --check` passes for every file in `public/js/`.
+- 0.7.1 opens to the start screen. Opening the ORcheDev workspace starts Apollo and Atlas, and both reach `MCP ONLINE`.
+- The release gate fails when a deliberate syntax error is added to any `public/js` file (prove this once, then revert).
+- The headless UI smoke test is part of TEST_GATE and passes.
+
+### Note for installed users
+The desktop updater runs in the Rust shell, not in the broken page. So 0.7.0 users can still get 0.7.1 from the tray menu **Check for Updates…**, or automatically within about 20 seconds of starting the app. Until then, the only way to use OrcheDev is to reinstall 0.6.0 from GitHub Releases.
+
