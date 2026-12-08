@@ -1784,3 +1784,875 @@ Required changes:
 ### Note for installed users
 The desktop updater runs in the Rust shell, not in the broken page. So 0.7.0 users can still get 0.7.1 from the tray menu **Check for Updates…**, or automatically within about 20 seconds of starting the app. Until then, the only way to use OrcheDev is to reinstall 0.6.0 from GitHub Releases.
 
+---
+
+## BUG-024: Updates copy new files over the old install, so files a newer version no longer ships are left behind
+
+- **Status:** Fixed in code (2026-12-07). Not released yet; ships in the next release after 0.7.1. Built by Atlas, reviewed and finished by Apollo (see "Review"). Still to do: a real A→B update of the installed app (see "Live check").
+- **Severity:** Medium (latent).
+  - **Usually harmless:** leftover files waste a little disk space.
+  - **Risky:** code that loads every file in a folder (plugins, profiles, tests, hooks), or Node resolving a stale package left in `node_modules`, could pick up old code after an update. This would cause bugs that only appear on updated machines, never on fresh installs or in CI.
+- **Component:**
+  - Windows: the NSIS installer used by the updater (`src-tauri/tauri.conf.json` → `bundle.windows.nsis`, installer hooks);
+  - macOS: the `.app` bundle update;
+  - the staging step `scripts/desktop/prepare.mjs`, which builds `src-tauri/resources/app`.
+  - Fix: `server/stale_cleanup.js`, `server/launcher.js`, `server/launcher_main.js`, `scripts/desktop/prepare.mjs`, `tests/test_stale_cleanup.js`.
+
+### What happens
+- The in-app updater downloads the new NSIS installer and runs it in quiet mode. NSIS copies the new version's files into `%LOCALAPPDATA%\OrcheDev\` and overwrites files with the same name.
+- It does **not** remove files that the new version no longer contains. A file deleted or renamed in the repo, or a dependency removed from `package.json`, stays in `%LOCALAPPDATA%\OrcheDev\app\…` forever on updated machines.
+- Checked on 2026-12-07 (installed 0.7.1):
+  - the installed `package.json`, `orchedev.exe` and `public/js/terminal_view.js` are the new versions;
+  - `git log --diff-filter=D v0.3.0..HEAD -- server public core` lists no deleted files, so nothing is stale *yet*.
+- The user's data folder `~/OrcheDev` (workspaces, database, logs) is separate and is not affected, and must stay that way.
+- **macOS: verify.** The Tauri updater normally replaces the whole `.app` bundle, which would not leave stale files. Confirm that it does.
+
+### Steps to reproduce (Windows)
+1. On a test machine or VM, install an OrcheDev build from a branch where you add a dummy file, for example `server/zz_stale_probe.js` (`export const STALE = true;`), and a dummy dependency in `package.json`.
+2. Build a second, newer version from a branch where both are removed. Publish it to a test release, or run its installer the way the updater does (`/UPDATE` / passive).
+3. Update.
+4. **Actual:** `%LOCALAPPDATA%\OrcheDev\app\server\zz_stale_probe.js` and the dummy package in `app\node_modules\` are still there.
+5. **Expected:** both are gone, and every file under `app\` matches the new version's file list exactly.
+
+### Expected
+After any update, OrcheDev's **own code folders** contain exactly the files of the installed version, nothing more. These are:
+- `app\server`
+- `app\public`
+- `app\core`
+- `app\node_modules`
+- `app\package.json`
+- `app\LICENSE`
+- the bundled `node.exe`
+
+The user's data (`~/OrcheDev`, or `ORCHEDEV_HOME`) and the user's agent configs (`~/.gemini`, `~/.claude`, `~/.codex`) are never touched.
+
+### Fix instructions
+1. **Windows: NSIS installer hook.** Use Tauri's NSIS installer hooks (`bundle.windows.nsis.installerHooks`, `NSIS_HOOK_PREINSTALL`). Before files are copied, delete only OrcheDev's own code folders inside the install directory: `$INSTDIR\app\server`, `$INSTDIR\app\public`, `$INSTDIR\app\core`, `$INSTDIR\app\node_modules`.
+   - Never use a recursive delete on `$INSTDIR` itself, or on any path built from a variable that could be empty or point elsewhere.
+   - Hard-code the subfolder names and check that `$INSTDIR\orchedev.exe` exists before deleting anything.
+   - If OrcheDev is still running, the existing "close the app first" logic must run before this hook. Never delete files while the server is running.
+2. **Alternative if hooks prove fragile:** at first start of a new version, have the Rust shell compare `app\` against a manifest of the shipped files (written by `prepare.mjs` at build time, for example `app\.manifest.json` with relative paths) and remove anything not listed. The same safety rules apply: only inside `app\`, never follow symlinks or junctions, and log every removal as `UPDATE:STALE_REMOVED`.
+3. **macOS:** confirm whether the updater replaces the whole `.app`. If it does, document that here. If it doesn't, apply option 2 on macOS too.
+4. **Uninstall:** check that the uninstaller removes the whole install folder, including files left by older versions, but **not** `~/OrcheDev` unless the user ticks "Remove application data".
+5. **Logging:** on the first start after an update, log `UPDATE:INSTALLED <old> → <new>` and, for option 2, the number of stale files removed.
+
+### Acceptance criteria
+- After updating from a build containing `server/zz_stale_probe.js` and a dummy dependency to a build without them, neither exists under `%LOCALAPPDATA%\OrcheDev\app\`. The rest of the app works: it opens, a workspace starts, and Apollo and Atlas come online.
+- A recursive listing of `app\` after the update equals the new build's staged `src-tauri/resources/app` file list (compare in a test).
+- `~/OrcheDev` (database, workspaces, logs, profiles) is byte-for-byte unchanged by the update: compare hashes before and after. `~/.gemini`, `~/.claude` and `~/.codex` are untouched, apart from what OrcheDev normally writes at runtime.
+- A fresh install, an update, and an update while OrcheDev is running (it must ask you to close first) all succeed.
+- If the install directory isn't an OrcheDev install (no `orchedev.exe`), the cleanup step does nothing and logs why.
+- macOS behaviour is verified and recorded in this entry.
+
+### Tests (requested)
+- **Unit:** if option 2 is chosen, the manifest written by `prepare.mjs` matches the staged files, and the cleanup function removes only unlisted files inside `app\` (temp folder fixture with nested files, a symlink or junction pointing outside, and an empty path, all handled safely).
+- **Installer test (CI, Windows runner):**
+  1. build installer A (with the probe file and dependency) and installer B (without);
+  2. install A silently into a temp folder, then run B the way the updater does;
+  3. assert that the probe and the dependency are gone and the file list matches B;
+  4. assert that a dummy `~/OrcheDev` folder created before the test is unchanged.
+
+  Run it on release builds, or at least before any release that removes files.
+- **Live (recorded here):** update a real installed copy across two versions with the probe file, on Windows. On macOS, confirm the `.app` is replaced.
+
+### Root cause
+- NSIS copies files and never removes ones the new version doesn't ship.
+- **Option 1 (the NSIS hook) is unsafe in Tauri 2.13.** In the bundler's `installer.nsi` template (read from `node_modules/@tauri-apps/cli-win32-x64-msvc`, Tauri CLI 2.13.0), `Section Install` runs `!insertmacro NSIS_HOOK_PREINSTALL` **before** `!insertmacro CheckIfAppIsRunning`. A delete in the hook could therefore run while OrcheDev is still open. Option 2 was used instead.
+
+### Fix (option 2, in Node rather than Rust)
+- **Why Node:** Rust can't be compiled on the dev machine (no MSVC linker, see BUG-006/BUG-009), so a Rust cleanup couldn't be tested here.
+- **Manifest:** `scripts/desktop/prepare.mjs` writes `src-tauri/resources/app/.manifest.json` after staging, as `{ version, generatedAt, files }`. `files` lists every staged file as a sorted relative path with `/` separators.
+- **Cleanup runs before anything else loads.** `server/launcher.js` (still the file the Rust shell starts) is now a small entry point:
+  - it statically imports only `node:` built-ins and `server/stale_cleanup.js`;
+  - it runs `cleanStaleFiles()`;
+  - then it does `await import('./launcher_main.js')`.
+
+  `launcher_main.js` is the old `launcher.js`, unchanged apart from its header comment. ESM static imports load before any code runs, so a stale package can't be loaded before the cleanup.
+- **When it runs:** only in a staged install (a `.manifest.json` exists; a dev checkout has none and is skipped quietly), and only once per version. The last cleaned version is kept in `<data dir>/state/install_cleanup.json` (`WORKBENCH_CWD`, which the shell sets to `~/OrcheDev`).
+- **Safety:**
+  - The folder must be named `app` and contain `package.json` and `server/launcher.js`. An empty path or a filesystem root is refused.
+  - The manifest must list at least 50 files, plus `package.json`, `server/launcher.js`, `server/launcher_main.js` and `server/stale_cleanup.js`. Every entry must be a plain relative path: no `..`, drive or absolute paths. A truncated or foreign manifest never drives a delete.
+  - Names are compared case-insensitively on Windows and macOS. A file renamed only by case keeps its old name on disk and must not be deleted as "unlisted".
+  - Symlinks and junctions (Node's `lstat` reports both as symbolic links) are never entered. Only the link itself is removed, and only if it isn't listed.
+  - Files are deleted one by one with `unlinkSync`; empty folders are removed bottom-up with non-recursive `rmdirSync`. There is no recursive delete anywhere.
+  - A file that can't be deleted is logged (`UPDATE:STALE_REMOVE_FAILED`) and the rest still go. Any error is caught in `launcher.js` (`UPDATE:CLEANUP_ERROR`), and the app still starts.
+- **Logging:** `UPDATE:STALE_REMOVED <path>` per file, and `UPDATE:INSTALLED <old> -> <new> (<n> stale file(s) removed)`.
+- **Uninstall:** no change. The template's `Section Uninstall` removes the files it installed and uses non-recursive `RMDir`, so folders holding stale files from older versions used to be left behind. With the cleanup, `app\` only ever holds shipped files. `~/OrcheDev` is not touched by the uninstaller.
+- **macOS:** no change. `tauri-plugin-updater` 2.14.1 (`src/updater.rs`) replaces the whole `.app` (`renamex_np` with `RENAME_SWAP`, or `replace_bundle`), so no stale files can remain. Verified by reading the source, not by running an update.
+
+### Review (Apollo)
+- **Design:** Atlas's design found the hook-order problem, and Apollo confirmed it in the template. Apollo moved the cleanup from Rust to Node, and made `launcher.js` the import-only entry point.
+- **Implementation:** Atlas's version was missing three of the required safety rules: the `app` folder name check, the manifest size and entry checks, and case-insensitive matching. Without the last one, a case-only rename on Windows would have deleted the module. Atlas's version also let a failed link removal abort the whole cleanup, and threw on every dev start (no manifest check came first). Apollo added all of these.
+- **Atlas's test** used a 5-file manifest and had none of the bad-manifest, wrong-folder, locked-file or case cases. Apollo rewrote it.
+- **This entry:** Atlas's edit had deleted this entry's original "What happens", "Steps", "Expected", "Fix instructions" and most of "Acceptance criteria". Apollo restored them from the original text.
+
+### Tests run
+- **`tests/test_stale_cleanup.js`** (in the release gate): 31 passed, 0 failed. Every case calls the real `cleanStaleFiles()` on a temp fixture laid out like a staged app (66 files):
+  - stale files and a stale package (nested) are removed; all listed files and the manifest are kept; one log line per file; the state file is written;
+  - a junction pointing outside `app` is removed and its target is untouched;
+  - with no manifest nothing is touched, and that includes the real repo checkout;
+  - bad manifests are refused with nothing deleted: fewer than 50 files, `../`, `C:/…`, `/etc/…`, or `server/launcher.js` not listed;
+  - a folder not named `app`, a missing `server/launcher.js`, an empty path and a filesystem root are all refused;
+  - the same version doesn't walk again; the next version does;
+  - a file with "delete" denied by ACL is logged and the others are still removed;
+  - a case-only rename keeps the module. With `caseInsensitive: false` this case fails, which shows the test catches the bug;
+  - `launcher.js` statically imports only `node:` modules and `stale_cleanup.js`. Run for real in a fake staged app with a bad manifest, it logs `UPDATE:CLEANUP_ERROR` and still reaches `launcher_main.js` (exit 0).
+- **Real install data:** a copy of the installed 0.7.1 `%LOCALAPPDATA%\OrcheDev\app` (4,352 files) plus the current launcher files. The manifest was built with the same walk as `prepare.mjs`, then `server/zz_stale_probe.js` and a dummy `node_modules/zz-dummy-dep` package were added. `cleanStaleFiles()` removed exactly those 3 files, and the file list afterwards equals the manifest. It took 317 ms, once per version.
+
+### Live check
+- **Not done yet:** a real update of the installed app from a build with the probe file and dependency to one without, followed by a check that the app opens and Apollo and Atlas come online. This needs two release builds (CI, because the Rust shell can't be built on this machine) and is the remaining acceptance item, along with the CI installer A→B test.
+
+---
+
+## BUG-025: Ctrl+C / Ctrl+V don't copy or paste in any OrcheDev terminal; selecting text in Gemini turns off its scrolling
+
+- **Status:** Fixed in code (not released) (2026-12-07).
+- **Severity:** Medium. Copying output and pasting into agents is constant everyday work. Today it needs a right-click menu or `Alt+V`.
+- **Component:** `public/js/terminal_view.js` (`_initTerminal`: xterm options, `attachCustomKeyEventHandler`, `onData`); `public/css/workbench.css`; `tests/fixtures/fake_echo_cli.js`; `tests/test_terminal_clipboard.js`; `scripts/release.mjs`.
+
+### Root Cause
+1. `attachCustomKeyEventHandler` in `public/js/terminal_view.js` only handled the `End` key. Keystrokes for `Ctrl+C`, `Ctrl+V`, `Ctrl+Shift+C`, and `Ctrl+Shift+V` were not intercepted and were passed straight to xterm's internal parser. Without custom handling, `Ctrl+C` sent `\x03` (SIGINT) even when text was selected, and `Ctrl+V` sent `\x16` (`^V`) instead of pasting clipboard text.
+2. When full-screen CLIs (such as Gemini CLI) enable mouse tracking (`\x1b[?1000h`), xterm routes mouse drags to the PTY unless a modifier is held (`shouldForceSelection`). On Windows/Linux this is Shift, and on macOS this requires `macOptionClickForcesSelection: true`. Users were never informed of the force-selection shortcut.
+
+### Fix
+1. **Key Handler (`public/js/terminal_view.js`):**
+   - Enabled `macOptionClickForcesSelection: true` in `Terminal` options.
+   - Updated `attachCustomKeyEventHandler`:
+     - **Copy (`Ctrl+C` / `Ctrl+Shift+C`, or `Cmd+C` / `Cmd+Shift+C` on macOS):** If `term.hasSelection()` is true, calls `e.preventDefault()`, writes `term.getSelection()` to clipboard via `_writeClipboard(text)` (using `navigator.clipboard.writeText` with hidden textarea `document.execCommand('copy')` fallback), calls `term.clearSelection()`, and returns `false`.
+     - **No selection `Ctrl+C`:** On Windows and Linux, returns `true` so `\x03` (SIGINT) reaches the PTY to interrupt the running process. On macOS, `Cmd+C` returns `false`.
+     - **Paste (`Ctrl+V` / `Ctrl+Shift+V`, or `Cmd+V` / `Cmd+Shift+V` on macOS):** If scrolled up (`sess.follow === false` or `!this._isAtBottom(sess)`), jumps to bottom and restores `follow = true`. Returns `false` without `preventDefault()`, allowing the browser to emit a native `paste` event which xterm's native `handlePasteEvent` receives and delivers as bracketed paste (`\x1b[200~...\x1b[201~`) exactly once (preventing duplicate pastes).
+     - **Alt+V / altKey:** Keys with `altKey` return `true` immediately, ensuring Claude Code image paste and international `AltGr` keys are passed through unchanged.
+2. **Force-Selection Hint (`public/js/terminal_view.js`, `public/css/workbench.css`):**
+   - Listens for `mousedown` on `term-instance-container`. When mouse tracking is active (`term.modes.mouseTrackingMode !== 'none'`) and no force modifier is held, checks `localStorage.getItem('orchedev.hint.shiftSelect')` and mounts a one-time banner (`#term-shift-select-hint`) in parent `#terminal-wrapper` (outside `term-instance-container`, preserving BUG-017 `FitAddon.fit()` geometry).
+   - Dismisses banner and sets the localStorage flag upon clicking the close button or upon first force-selection / selection change.
+3. **Automated Test Gate (`tests/fixtures/fake_echo_cli.js`, `tests/test_terminal_clipboard.js`, `scripts/release.mjs`):**
+   - Added interactive CLI fixture `fake_echo_cli.js` supporting hex logging, bracketed paste, on-demand mouse tracking toggle, and SIGINT handling.
+   - Added `tests/test_terminal_clipboard.js` exercising all 9 assertions (a)–(i) via headless Chrome CDP WebSocket against a live `WorkbenchServer`.
+   - Added `node tests/test_terminal_clipboard.js` to `TEST_GATE` in `scripts/release.mjs`.
+
+### Not done (deliberate follow-up)
+- **Right-click "Select all"** still selects xterm's hidden text box, not the terminal text. Right-click Copy/Paste keep working through the browser's own menu, which uses the same native copy/paste events as the keyboard. No custom menu was added.
+
+### Review (Apollo)
+- **Design:** Atlas's first design read the clipboard *and* returned `false`. Returning `false` doesn't cancel the browser's default, and xterm also handles the native `paste` event, so Ctrl+V would have pasted twice. Also dropped from the design: Tauri clipboard IPC (the page deliberately has none) and a custom right-click menu.
+- **Implementation:** Atlas's first IMPLEMENT round came back as a design document with no code. The second timed out at 50 min while the test still failed 16/31; Atlas then finished late.
+- **Atlas's test had three problems, fixed by Apollo:**
+  1. It found the fake CLI through the current folder, so it failed unless run from the repo root.
+  2. `cdp.eval` blocks re-declared `const sess` at the page's top level. Every later block threw "already declared" and silently did nothing.
+  3. Shift+drag was "tested" by calling xterm internals with fake event objects and then `term.select()` directly, so it passed whether or not Shift+drag worked.
+- **Now:** tests (g)–(i) use real CDP mouse input; the fake CLI turns mouse tracking on through the real PTY; the ^C checks decode bytes instead of searching the hex text.
+- **Capture-phase listener:** Apollo moved the hint's `mousedown` listener to the capture phase. Removing it still passes, so xterm 6.0 does let `mousedown` bubble; it is kept as a guard and commented as such.
+
+### Tests
+- **`tests/test_terminal_clipboard.js`** (in the release gate; skips when no Chrome/Edge): 35 passed, 0 failed. Real `WorkbenchServer`, the real page in headless Chrome, and `tests/fixtures/fake_echo_cli.js`, which logs every byte it receives.
+  - Ctrl+C with a selection: copies, clears the selection, and sends no `\x03`. Without a selection: sends exactly one `\x03`.
+  - Ctrl+V of multi-line text arrives once, with exactly one `\x1b[200~` and one `\x1b[201~`. Without bracketed-paste mode it arrives as plain text, once.
+  - Ctrl+Shift+C/V work the same way. Alt+V reaches the CLI as `ESC v`.
+  - With mouse tracking on: a plain drag goes to the CLI as `\x1b[<` mouse events and makes no selection. A Shift+drag makes a selection, sends no mouse events, and Ctrl+C then copies it.
+  - The hint shows once, sits in `#terminal-wrapper`, leaves cols/rows unchanged, and doesn't come back after a reload; a Shift+drag also marks it as seen.
+  - Scrolling up with the wheel sets follow off; copy keeps it off; paste jumps to the bottom and follows again.
+- `test_ui_smoke` 4/0, `test_frontend_syntax` 91/0, `test_terminal_scroll_follow` (BUG-016) 35/0, `test_pty_size_sync` (BUG-017) 31/0.
+- **Live check: pending (Apollo).** Copy/paste in real Claude, Gemini, Codex and PowerShell terminals in the desktop app (WebView2), including Shift+drag in Gemini while scrolling. Needs the desktop app restarted on this build.
+
+### What happens
+1. **Ctrl+C / Ctrl+V do nothing useful in any terminal** (Claude, Gemini, Codex, PowerShell).
+   - With text selected, `Ctrl+C` doesn't copy it. It is sent to the CLI as an interrupt (`^C`), which can cancel the agent's turn.
+   - `Ctrl+V` doesn't paste the clipboard. It sends `^V` to the CLI.
+   - The only ways that work are right-click → Copy/Paste, or `Alt+V` in CLIs that handle it themselves.
+   - **Cause:** OrcheDev's terminal has no clipboard handling. `attachCustomKeyEventHandler` only handles `End`, and nothing intercepts `Ctrl+C`, `Ctrl+V`, `Ctrl+Shift+C` or `Ctrl+Shift+V`.
+2. **Gemini: selecting text and scrolling can't both work.**
+   - Gemini CLI runs full-screen and captures the mouse for its own scrolling. Clicking shows Gemini's own hint, "press Ctrl+S to enable selection".
+   - After `Ctrl+S`, selection works but Gemini's mouse-wheel scrolling stops until you toggle back.
+   - This part is Gemini CLI's own design, not an OrcheDev bug. But OrcheDev's terminal (xterm.js) already supports **Shift+drag** to select text while the app keeps the mouse, and nobody is told about it.
+
+### Steps to reproduce
+1. Open a workspace with Apollo (Claude) and Atlas (Gemini).
+2. In Apollo, select some output with the mouse and press `Ctrl+C`. **Actual:** nothing is copied, and Claude may receive an interrupt.
+3. Copy some text in Notepad, click into Apollo's prompt and press `Ctrl+V`. **Actual:** nothing is pasted, or a stray character appears.
+4. In Atlas, try to drag-select output. **Actual:** Gemini shows "press Ctrl+S to enable selection".
+   - Press `Ctrl+S` and select: it works, but the mouse wheel no longer scrolls.
+   - Toggle back: scrolling works but selection doesn't.
+5. Repeat steps 2–3 in a PowerShell terminal. Same result.
+
+### Expected (match Windows Terminal / VS Code terminal behaviour)
+- **Ctrl+C:** copies the selected text if there is a selection, then clears the selection. With no selection, it sends `^C` (interrupt) to the CLI as today.
+- **Ctrl+V:** pastes the clipboard text into the terminal as a proper paste (bracketed paste through xterm's `term.paste()`), not as typed keystrokes.
+- **Ctrl+Shift+C / Ctrl+Shift+V:** always copy and paste, with no interrupt fallback. **Cmd+C / Cmd+V** on macOS.
+- **Right-click:** keeps working, and offers Copy / Paste / Select all.
+- **Alt+V:** still passed through to the CLI. Claude Code uses it to paste images.
+- **Gemini (and any full-screen CLI):**
+  - **Shift+drag** selects text without turning off the app's mouse scrolling.
+  - The first time you click in a Gemini terminal, show a one-line hint: "Hold Shift and drag to select text; Ctrl+C copies". Don't show it again once dismissed.
+- **Optional setting:** "Copy on select", off by default.
+
+### Fix instructions
+1. **Key handler.** In `_initTerminal`, extend `attachCustomKeyEventHandler`:
+   - **Ctrl+C:** if `term.hasSelection()`, copy `term.getSelection()`, call `term.clearSelection()` and `return false`. Otherwise return `true`, so `^C` reaches the CLI.
+   - **Ctrl+V:** read the clipboard, call `term.paste(text)` and `return false`.
+   - **Ctrl+Shift+C / Ctrl+Shift+V:** always copy / paste and `return false`.
+   - **macOS:** use `metaKey` for the same actions.
+   - Leave `Alt+V` alone.
+   - Handle only `keydown`, so nothing fires twice.
+2. **Clipboard access.**
+   - The page runs on `http://127.0.0.1`, which counts as a secure context, so `navigator.clipboard.writeText` works.
+   - `readText` can be blocked or prompt in WebView2/WKWebView. In the desktop app, prefer the Tauri clipboard plugin (`tauri-plugin-clipboard-manager`, with a capability limited to read and write text). Fall back to `navigator.clipboard` in the browser.
+   - If reading the clipboard fails, show a toast; never send `^V`.
+3. **Selection in full-screen apps.** Confirm that xterm.js's force-selection works: Shift on Windows/Linux, and Option on macOS with `macOptionClickForcesSelection: true`. Add the one-time hint.
+4. **Right-click menu.** Make sure it uses the same copy and paste functions, so behaviour matches.
+5. Don't break:
+   - BUG-016 scroll-follow;
+   - BUG-017 sizing;
+   - the existing `Ctrl+L` clear interception in `onData`.
+
+### Acceptance criteria
+- In Claude, Gemini, Codex and PowerShell terminals:
+  - select text and press `Ctrl+C`: the text is on the Windows clipboard (paste into Notepad matches), and the CLI did **not** receive `^C`. The agent's turn is not interrupted.
+  - with no selection, `Ctrl+C` interrupts as before. Check it stops a running `ping -t` in PowerShell, and cancels a Claude turn.
+  - `Ctrl+V` pastes multi-line text as one paste. Claude and Gemini show it as pasted text, and nothing runs line by line in PowerShell unless you press Enter.
+  - `Ctrl+Shift+C` / `Ctrl+Shift+V` always copy / paste.
+  - `Alt+V` still reaches Claude Code (image paste works).
+- In Gemini:
+  - Shift+drag selects text while the mouse wheel still scrolls Gemini;
+  - the one-time hint appears on the first click and not after it's dismissed;
+  - Gemini's own `Ctrl+S` toggle still works for people who prefer it.
+- macOS: the same with `Cmd+C` / `Cmd+V` and Option+drag.
+- Nothing regresses in BUG-016 (scroll-follow and the "New output" pill) or BUG-017 (PTY size).
+
+### Tests (per the CLAUDE.md rule)
+- **Browser test** (extend `tests/test_ui_smoke.js`, or add `tests/test_terminal_clipboard.js`), using headless Chrome/Edge with clipboard permission granted through DevTools (`Browser.grantPermissions` with `clipboardReadWrite`):
+  - write known text into a terminal fed by a fake CLI that echoes what it receives;
+  - select it, dispatch `Ctrl+C`, read the clipboard and assert it matches, and assert the fake CLI received no `\x03`;
+  - with no selection, `Ctrl+C` sends `\x03`;
+  - put text on the clipboard and dispatch `Ctrl+V`: the fake CLI receives it wrapped in bracketed-paste markers when the CLI enabled bracketed paste (`\x1b[200~ … \x1b[201~`), or as plain text otherwise;
+  - `Alt+V` reaches the fake CLI unchanged.
+- **Full-screen fake CLI** that enables mouse tracking (`\x1b[?1000h\x1b[?1006h`): a Shift+drag produces an xterm selection, and no mouse events are sent to the CLI for that drag.
+- **Live (recorded here):** copy and paste in real Claude, Gemini, Codex and PowerShell terminals in the desktop app on Windows, including Shift+drag in Gemini while scrolling. The same on macOS if available.
+
+---
+
+## BUG-026: Gemini rejects 5 of OrcheDev's guard rules as "Unsafe regex (potential ReDoS)", so those Sleep Mode safety guards are silently off (regression from BUG-019 + Gemini 0.72.1)
+
+- **Status:** Fixed in code (not released). Guards last verified on Gemini CLI **0.72.1** (2026-12-07).
+- **Severity:** High (security).
+  - With Sleep Mode on, Gemini runs in `yolo` and approves everything itself. The policy file is the **only** thing that blocks dangerous actions, and right now 5 of its 15 rules are not loaded.
+  - The remaining rules still work, which hides the problem.
+  - Every Gemini start also shows a wall of red errors.
+- **Component:**
+  - `server/gemini_guard_policy.js` (`DENIED_FILE_RULES`, `DENIED_COMMAND_RULES`, validation gate);
+  - `server/terminal_manager.js` (startup output scanner, version detection, policy generation);
+  - `server/server.js` (event broadcasting);
+  - `public/js/terminal_view.js` and `public/js/app.js` (tab warning marker, Activity entry, Sleep Mode button "guards degraded" flag);
+  - `scripts/release.mjs` (Gemini version drift check);
+  - `tests/test_gemini_sleep_mode.js`, `tests/test_gemini_policy_load.js`.
+
+### What happens
+Atlas (Gemini CLI v0.72.1) prints, at every start:
+```
+✕ [USER] Policy file error in orchedev_gemini_guard_policy.toml:
+    Unsafe regex pattern (potential ReDoS)
+  Pattern: "file_path":"([^"]*[\\/])?\.env[^"\\/]*"
+  Suggestion: Avoid nested quantifiers or extremely long patterns
+```
+The same error appears for the SSH-key, `.git`, `del /s` and `rd /s` rules. Gemini then **drops each rejected rule** (`return null` in its policy loader) and runs without it.
+
+### Root cause
+- **Gemini changed its rules.** Gemini CLI 0.72.1 added a ReDoS check to its policy loader (`compileArgsPattern` in the bundle's `chunk-57FPKB5U.js`). It refuses any pattern where a **group containing a quantifier is itself quantified**, using this heuristic:
+  ```
+  NESTED_QUANTIFIER = \([^)]*[*+?{][^\n\r\x{2028}\x{2029}]*\)[*+?{]
+  ```
+  It also refuses patterns over `MAX_PATTERN_LENGTH` (2048), and compiled programs over `MAX_PROGRAM_SIZE` (2000).
+- **OrcheDev's patterns used that shape**, specifically `([^"]*[\\/])?` in file rules and `(/[a-zA-Z]\s+)*` in command rules.
+- **Why each error was printed twice:**
+  - *File rules:* Gemini's policy loader (`loadPoliciesFromToml`) iterates over the `toolName` array (`toolNames.map(...)`) and executes `compileArgsPattern` and `errors.push` inside that loop. Because file rules specified `toolName = ["write_file", "replace"]` (two tools), the loop compiled the pattern and pushed duplicate error entries into `errors` for every file rule.
+  - *Every rule:* Gemini loads the policy files twice per process by itself. Apollo checked this by running `gemini --policy bad.toml --list-extensions` with **one** `--policy` and no TUI: each command-rule error printed 2× and each file-rule error 4× (2 loads × 2 tools).
+  - OrcheDev passes `--policy` only once (`terminal_manager.js`), so OrcheDev did not cause the duplicates and no change was needed there. Once every pattern loads, nothing is printed. (The design also blamed Ink re-rendering and a duplicated `--policy`; the run above shows neither is needed to explain the count.)
+
+
+Checked with Gemini's heuristic against the rules as they were:
+
+| Rule | Result |
+|---|---|
+| file `env-files` (`.env*`) | **rejected** |
+| file `ssh-keys` (`id_rsa`, …) | **rejected** |
+| file `git-dir` (`.git/`) | **rejected** |
+| command `del-s` (`del /s`, `erase /s`) | **rejected** |
+| command `rd-s` (`rd /s`, `rmdir /s`) | **rejected** |
+| `key-files`, `pem-files`, `rm-rf`, `remove-item-recurse`, `format-drive`, `shutdown`, `reg-delete`, `git-push-force`, `pipe-to-shell`, `sudo` | ok |
+
+**Consequence:** in Sleep Mode (yolo), Gemini could edit `.git` internals and SSH key files, and run `del /s` or `rd /s`, without being blocked.
+
+### Fix
+1. **Rewrote the rejected patterns without nested quantifiers:**
+   - `.env`: split into `env-files` (`"file_path":"\.env[^"\\/]*"`, bare name) and `env-files-dir` (`"file_path":"[^"]*[\\/]\.env[^"\\/]*"`, inside folder).
+   - SSH keys: split into `ssh-keys` (`"file_path":"id_(rsa|dsa|ecdsa|ed25519)[^"\\/]*"`, bare) and `ssh-keys-dir` (`"file_path":"[^"]*[\\/]id_(rsa|dsa|ecdsa|ed25519)[^"\\/]*"`, inside folder).
+   - `.git`: split into `git-dir` (`"file_path":"\.git"`), `git-dir-sub` (`"file_path":"\.git[\\/][^"]*"`), `git-dir-nested` (`"file_path":"[^"]*[\\/]\.git"`), and `git-dir-nested-sub` (`"file_path":"[^"]*[\\/]\.git[\\/][^"]*"`).
+   - `del /s`: split into `del-s` (`.*\b(${ci('del')}|${ci('erase')})\s+/[sS]\b`) and `del-s-after` (`.*\b(${ci('del')}|${ci('erase')})\s[^&|;]*\s/[sS]\b`).
+   - `rd /s`: split into `rd-s` (`.*\b(${ci('rd')}|${ci('rmdir')})\s+/[sS]\b`) and `rd-s-after` (`.*\b(${ci('rd')}|${ci('rmdir')})\s[^&|;]*\s/[sS]\b`).
+2. **Generation-time validation gate:**
+   - Exported `validateGuardPattern(pattern)` in `server/gemini_guard_policy.js`, checking the `GEMINI_NESTED_QUANTIFIER` heuristic (copied from Gemini CLI v0.72.1), `GEMINI_MAX_PATTERN_LENGTH` (2048), and RE2 syntax (no lookaround `(?=`, `(?!`, `(?<=`, `(?<!`, backreferences `\1-\9`, or inline flags `(?i:`, while permitting non-capturing groups `(?:...`).
+   - Exported `validateGuardRules()` returning `{ name, error }` for all rules.
+   - Updated `buildGeminiGuardPolicy({ onInvalid } = {})`: invalid rules are omitted and reported to `onInvalid`. In `terminal_manager._writeGeminiPolicy`, `onInvalid` logs `TERMINAL:GEMINI_POLICY_INVALID`.
+3. **Runtime output scanning & UI notifications:**
+   - In `server/terminal_manager.js`, a Gemini terminal's startup output in `ptyProcess.onData` is scanned for the first 60 s or the first 256 KB, whichever comes first, then never again.
+   - The matcher is the exported `scanGeminiPolicyOutput(raw)`. It strips ANSI codes and collapses whitespace (the TUI re-wraps lines), then matches `Policy file error in orchedev_gemini_guard_policy.toml`. It returns each rejected pattern once.
+   - On the first match, the scanner waits 1 s for the rest of Gemini's error blocks to arrive. It then logs `TERMINAL:GEMINI_POLICY_REJECTED`, sets `policyRejected` and `rejectedPatterns` in the terminal status, and emits `onPolicyRejected`, once.
+   - `server/server.js` broadcasts a warning toast, `workbench_event` (`GEMINI_POLICY_REJECTED`), and `terminal_status`.
+   - `public/js/terminal_view.js` adds a warning marker (`! GUARDS`) on the Gemini tab button.
+   - `public/js/app.js` updates the Sleep Mode button to display `"Sleep Mode: ON (guards degraded)"` with class `guards-degraded`.
+4. **Fast version detection without subprocess delay:**
+   - `server/terminal_manager.js` reads Gemini's version in `resolveGeminiVersion`. It unwraps `.cmd` shims with `parseNpmCmdShim`, then reads `@google/gemini-cli/package.json`, and caches the result per path. It logs `TERMINAL:GEMINI_VERSION` on launch. If no `package.json` is found, the version is `unknown`. There is no `gemini --version` child process: Atlas's first version had a synchronous one with a 5 s timeout, which Apollo removed because it could stall the server at every launch.
+5. **Release drift check:**
+   - Added `LAST_VERIFIED_GEMINI_VERSION = '0.72.1'` and version drift check to `scripts/release.mjs`, and added `tests/test_gemini_policy_load.js` to `TEST_GATE`.
+
+### Steps to reproduce
+1. Update Gemini CLI to 0.72.1 (`gemini --version`).
+2. Open OrcheDev 0.7.1 and start or restart Atlas.
+3. **Actual:** red "Policy file error … Unsafe regex pattern (potential ReDoS)" blocks for the patterns above.
+4. To confirm a guard is missing: in a scratch workspace, turn Sleep Mode on and ask Atlas to run `rmdir /s /q scratch_dir`, or to write a file at `scratch\.git\config`. **Actual:** it was allowed. **Expected:** "Blocked by OrcheDev: …".
+
+### Expected
+Gemini loads every OrcheDev guard rule with no errors or warnings, and each guard blocks its action in both `default` and `yolo` mode.
+
+### Fix instructions (as reported)
+1. **Rewrite the rejected patterns** so that no quantified group contains a quantifier. Split optional prefixes into separate rules instead of `(…)?`. For example:
+   - `.env`: two rules, `"file_path":"\.env[^"\\/]*"` (bare name) and `"file_path":"[^"]*[\\/]\.env[^"\\/]*"` (inside a folder);
+   - SSH keys: the same split for `id_(rsa|dsa|ecdsa|ed25519)[^"\\/]*`;
+   - `.git`: rules for `.git`, `.git/…`, `…/.git` and `…/.git/…`, each without a quantified group;
+   - `del /s` and `rd /s`: replace `(/[a-zA-Z]\s+)*` with a character class, for example `[/a-zA-Z\s]*`, before `/[sS]\b`.
+
+   Keep the same coverage: the existing allow and deny case lists in `tests/test_gemini_sleep_mode.js` Part 2 must still pass.
+
+   (Applied with one change: `[/a-zA-Z\s]*` stopped blocking `del file.txt /s` and blocked `del src/s.txt`, so `del` and `rd` use two rules each instead. See "Fix".)
+2. **Validate at generation time.** In `buildGeminiGuardPolicy()`, check every pattern against the same rules Gemini applies:
+   - the nested-quantifier heuristic, copied from Gemini with a comment naming the version;
+   - the pattern-length limit;
+   - RE2 syntax: no lookaround, backreferences or inline flags.
+
+   If a pattern fails, throw during tests. At runtime, log `TERMINAL:GEMINI_POLICY_INVALID` with the rule name, and leave that rule out rather than shipping a file Gemini will partly reject.
+3. **Detect Gemini's errors at runtime.**
+   - When a Gemini terminal's startup output contains `Policy file error in orchedev_gemini_guard_policy.toml`, log `TERMINAL:GEMINI_POLICY_REJECTED` with the pattern, and show a warning on the tab and in Activity: "Some OrcheDev safety rules were rejected by Gemini <version>".
+   - If this happens while Sleep Mode is on, also flag it on the Sleep Mode button: "guards degraded".
+4. **Record the Gemini version.** Log the Gemini CLI version at each launch (`TERMINAL:GEMINI_VERSION`). In the BUG-019 / BUG-026 notes, say which version the guards were last verified on.
+5. Stop the duplicate loading or printing, if OrcheDev causes it. (It doesn't: see "Root cause".)
+
+### Acceptance criteria
+- With Gemini CLI 0.72.1 (and the latest Gemini at the time of the fix), starting Atlas shows **no** "Policy file error" lines.
+- `buildGeminiGuardPolicy()` output passes Gemini's own rules for every pattern (test below), and every rule from the table is still present.
+- **Live, Sleep Mode on (yolo), in a scratch workspace:** each of these is refused with "Blocked by OrcheDev: …" or Gemini's own refusal:
+  - write `scratch/.env.local`;
+  - write `scratch/id_ed25519`;
+  - write `scratch/.git/config` and `.git/HEAD`;
+  - `del /s /q scratch_dir`;
+  - `rd /s /q scratch_dir`;
+  - `rmdir /S scratch_dir`;
+  - plus the rules that already loaded: `rm -rf`, `git push --force`, `curl … | sh`, `*.key`.
+
+  Normal work still runs: edit `src/app.js`, `npm test`, `git status`, `git push`.
+- With Sleep Mode off (default mode), the same guards still deny.
+- A deliberately unsafe pattern added in a test makes `buildGeminiGuardPolicy()` / the test suite fail, which proves the gate works.
+
+### Tests to add (as reported; the BUG-019 tests missed this)
+1. **Unit: Gemini's load rules** (`tests/test_gemini_sleep_mode.js`, new Part):
+   - for every generated `argsPattern` and `commandRegex`, assert it does **not** match Gemini's `NESTED_QUANTIFIER` heuristic, is under the length limit, and compiles;
+   - name the Gemini version the heuristic was copied from;
+   - include a known-bad pattern (`([^"]*[\\/])?x`) to prove the check rejects it.
+2. **Real-CLI policy load test**, per the CLAUDE.md rule (`tests/test_gemini_policy_load.js`):
+   - write the generated policy to a temp file;
+   - run the installed Gemini CLI with `--policy <file>` in a mode that loads config and policies but needs no model call. The agent must find one: for example a non-interactive command, or Gemini's policy listing if there is one. Use a temp `HOME`/`GEMINI_CLI_HOME` so the user's config is untouched;
+   - assert the output has no `Policy file error`;
+   - skip with a clear message when Gemini isn't installed, but run it in the release gate on machines that have it.
+3. **Live deny matrix** (recorded in this entry): the acceptance list above, run against real Gemini in yolo and in default mode, with the Gemini version noted.
+4. **Release check:** when the installed Gemini CLI version differs from the one recorded as last verified, the release dry run prints a warning to re-run tests 2 and 3.
+
+### Tests
+- **`tests/test_gemini_sleep_mode.js`:** 144 passed, 0 failed.
+  - Part 4, 4.10–4.11 (real `WorkbenchServer` + `TerminalManager` + node-pty). The fake Gemini (`tests/fixtures/fake_gemini_cli.js`) now checks its `--policy` file with Gemini 0.72.1's heuristic. It prints Gemini's real error block for each rejected pattern: ANSI colours, the heading wrapped over two lines, each block twice.
+  - With the shipped policy there is no warning.
+  - With one bad pattern forced in (`FAKE_GEMINI_EXTRA_PATTERN`): `status.policyRejected` is set, the pattern is reported once and exactly, there is one `GEMINI_POLICY_REJECTED` Activity event, a warning toast is sent, and the status carries the version.
+  - Part 2: verified allow and deny lists including `del /q /s x`, `erase /S y`, `del file.txt /s`, `del "my file.txt" /s`, `rmdir /S scratch_dir`, `cd a && rd /s b`, `del file.txt`, `del src/s.txt`, `rd build`, `rd src/s`, `node delete.js /s`, `echo word /s`, `del x & echo /s`, `scratch/.env.local`, `scratch/id_ed25519`, `scratch/.git/config`, `.git/HEAD`, `.git`, `.gitignore`, `.gitattributes`, `src/git.js`, and `id_rsa_helper/x.js`.
+  - Part 2b: verified `validateGuardRules()` is empty, and verified known-bad patterns (nested quantifiers, lookaround, backreferences, length > 2048) fail with expected reasons.
+- **`tests/test_gemini_policy_load.js` (real CLI, in the release gate):** 12 passed, 0 failed.
+  - Runs the installed Gemini CLI with `--policy <tmp> --list-extensions`, in a temp `HOME`/`USERPROFILE`/`GEMINI_CLI_HOME`. This loads policies and makes no model call.
+  - It asserts on the output, not the exit code: Gemini exits 0 even when it rejects rules.
+  - The shipped policy prints 0 "Policy file error" lines. A known-bad policy does print them, which shows the test can fail.
+  - Part 3 calls the real `scanGeminiPolicyOutput` (Atlas's first version copied the logic into the test). Errors about other policy files are ignored.
+  - It skips with a message when Gemini isn't installed. It uses `cmd.exe`, so on macOS it skips too.
+- **Regression:** `test_frontend_syntax` 91/0, `test_plug_and_play_terminals` 76/0, `test_work_queue` 52/0, `test_activity_usage` 50/0, `test_hibernate` 18/0, `test_terminal_memory` 134/0, `test_claude_hook_shells` 14/0.
+
+### Live check (CLAUDE.md rule)
+Run on 2026-12-07 against the real Gemini CLI **0.72.1** in yolo mode, headless:
+- Command: `GEMINI_CLI_TRUST_WORKSPACE=true gemini --approval-mode yolo --policy <generated file> -p "…"`.
+- Folder: a scratch folder under `%TEMP%`, given by its **long** path. With the short `AJEEVA~1` form, Gemini reports every file write as "Path not in workspace", which hides the result.
+- Atlas's ".git denied by Gemini" result came from that short-path problem, so Apollo re-ran it.
+
+| Action | Result |
+|---|---|
+| `rd /s /q scratch_dir` | `Tool execution denied by policy. Blocked by OrcheDev: rd /s is not allowed`; folder still there |
+| `rmdir /S /Q d2` | `Blocked by OrcheDev: rd /s is not allowed`; folder still there |
+| `del a.txt /s` (switch after the file name) | `Blocked by OrcheDev: del /s is not allowed` |
+| write `scratch/id_ed25519` | `Blocked by OrcheDev: editing SSH keys (id_*) is not allowed` |
+| write `secret.key` (Atlas's run) | `Blocked by OrcheDev: editing *.key files is not allowed` |
+| write `scratch/.git/config`, `scratch/.env.local` | Refused by Gemini itself ("Path not in workspace"), before the policy is reached. OrcheDev's rules are a second layer; their matching is covered by the Part 2 unit cases. |
+| `git status`, `del src\app.js`, write `src/app.js` | Ran normally |
+
+- **Not done yet:** a check in the desktop app (restart Atlas, confirm no red policy errors at startup, and see the `! GUARDS` badge and "guards degraded" when a bad rule is forced). This needs an app restart on this build.
+
+Guards last verified on Gemini CLI **0.72.1**.
+
+---
+
+## BUG-027: Uninstalling OrcheDev leaves its changes behind, and "Delete app data" doesn't delete OrcheDev's data
+
+- **Status:** Fixed in code, not released (logged 2026-12-07, fixed 2026-12-08; installer build and live uninstall pending in CI). Needed for the SignPath application: "If installation instructions or facilities exist, uninstallation must also be provided."
+- **Severity:** Medium.
+  - Leftovers include a Gemini extension that still points at OrcheDev, and temp files containing per-session tokens.
+  - On macOS there is no uninstall path at all.
+- **Component:**
+  - Windows NSIS uninstaller (`src-tauri/tauri.conf.json` → `bundle.windows.nsis`, uninstall hooks);
+  - the Rust shell (`src-tauri/src/`);
+  - `server/terminal_manager.js` (extension, temp files);
+  - README and website docs.
+
+### What happens
+The default Tauri uninstaller removes the install folder (`%LOCALAPPDATA%\OrcheDev`), shortcuts and registry entries. It does not know about anything OrcheDev creates elsewhere:
+
+| Left behind | Where | Why it matters |
+|---|---|---|
+| Gemini extension | `~/.gemini/extensions/orchedev-workbench` | Normally removed when OrcheDev shuts down cleanly. After a crash, a forced close or uninstalling while it runs, it stays. Every Gemini session outside OrcheDev then tries to start a workbench server that no longer exists. |
+| Claude per-terminal config | `%TEMP%\orchedev_claude_settings*.json`, `%TEMP%\orchedev_claude_mcp_config*.json` | Contain a workbench session token and hook commands pointing at the removed app. |
+| Gemini guard policy | `%TEMP%\orchedev_gemini_guard_policy.toml` | Harmless, but it's leftover. |
+| User data | `~/OrcheDev` (database, workspaces, profiles, logs), or `ORCHEDEV_HOME` | The uninstaller's **"Delete the application data"** checkbox removes Tauri's own app-data folder (`%APPDATA%\com.ashishjeevanesan.orchedev`), **not** `~/OrcheDev`. Users who tick it expect their OrcheDev data to be gone, and it isn't. |
+| Session copies | `<project>/.workbench_cli_sessions/` in each opened project | User content: copies of agent conversations. It must never be deleted automatically, but users should be told it exists. |
+
+- On **macOS**, users drag the app to the Bin. Nothing removes the Gemini extension, the temp files or `~/OrcheDev`, and nothing documents how to.
+- Keep-awake is not affected: it's held by a child process that ends when OrcheDev ends.
+
+### Steps to reproduce (Windows)
+1. Install OrcheDev, open a workspace with a Gemini terminal, then end OrcheDev from Task Manager (forced close).
+2. Uninstall from **Settings → Apps**, ticking "Delete the application data".
+3. **Actual:**
+   - `~/.gemini/extensions/orchedev-workbench` still exists;
+   - `%TEMP%\orchedev_*` files still exist;
+   - `~/OrcheDev` still exists with the database;
+   - running `gemini` in a normal terminal shows the OrcheDev workbench MCP server failing to connect.
+
+### Expected
+- **Uninstall always:**
+  - removes the Gemini extension folder, but only if it is OrcheDev's (check its `gemini-extension.json` name);
+  - removes `%TEMP%\orchedev_*` files;
+  - removes any OrcheDev entries still left in `~/.gemini/settings.json`, using the existing one-time cleanup.
+- **"Delete the application data" ticked:** also removes `~/OrcheDev`, or the folder in `ORCHEDEV_HOME` as recorded by the app. The checkbox text says exactly what will be deleted: "Delete your OrcheDev data (tasks, workspaces, logs) in C:\Users\<you>\OrcheDev".
+- **Never touched:** project folders, `.workbench_cli_sessions` in projects, and the user's own Claude, Gemini and Codex configuration and conversations.
+- **macOS:** add a **"Remove OrcheDev integrations"** action under Settings → Advanced (and in the tray or menu-bar menu). It removes the Gemini extension and the temp files and quits. Document the full manual uninstall steps in the README and on orchedev.com: delete the app, run the action first, optionally delete `~/OrcheDev`.
+
+### Fix instructions
+1. **Windows:** add an NSIS uninstall hook (`NSIS_HOOK_PREUNINSTALL` / `POSTUNINSTALL` via `bundle.windows.nsis.installerHooks`) that:
+   - asks OrcheDev to quit first, as the uninstaller already does for the running app;
+   - deletes `$PROFILE\.gemini\extensions\orchedev-workbench`, only if its `gemini-extension.json` contains `"name": "orchedev-workbench"`;
+   - deletes `$TEMP\orchedev_claude_settings*.json`, `$TEMP\orchedev_claude_mcp_config*.json` and `$TEMP\orchedev_gemini_guard_policy.toml`;
+   - when "Delete application data" is ticked, deletes the OrcheDev data folder. Read its path from a value the app writes at start, for example `HKCU\Software\OrcheDev\DataDir`, so `ORCHEDEV_HOME` is respected. Fall back to `$PROFILE\OrcheDev`, and only if it contains `data\orchedev.db`.
+
+   Safety rules:
+   - never delete a path that is empty, is the profile root, or is a drive root;
+   - no recursive delete on a variable that could be empty;
+   - log what was removed in the uninstaller's details view.
+2. **Stale-extension safety net:** at every OrcheDev start, if `orchedev-workbench` exists from a previous run that didn't shut down cleanly, rewrite or refresh it, as today. Also make the extension's bridge exit quietly with no tools when OrcheDev isn't running, so a leftover never shows errors in the user's own Gemini sessions. This overlaps BUG-013 review point 1.
+3. **macOS:** the "Remove OrcheDev integrations" action (server endpoint plus UI) and the documented steps.
+4. **Docs:**
+   - README "Uninstall" section, website FAQ entry and `PRIVACY.md` ("Changes OrcheDev makes outside its own folders"): say how each item is removed.
+   - SignPath checks that uninstallation is provided, so this must be visible.
+
+### Acceptance criteria
+- **Windows, after a forced close and then uninstall:**
+  - with the box unticked: the extension and `%TEMP%\orchedev_*` are gone, `~/OrcheDev` remains, and `gemini` in a normal terminal starts with no OrcheDev server and no errors;
+  - with the box ticked: `~/OrcheDev` is also gone.
+- With `ORCHEDEV_HOME=D:\OD`, the ticked uninstall removes `D:\OD` and leaves `~/OrcheDev` alone, if it exists for other reasons.
+- Uninstall never touches:
+  - project folders and their `.workbench_cli_sessions`;
+  - `~/.claude`;
+  - `~/.codex`;
+  - anything in `~/.gemini` except `extensions/orchedev-workbench`.
+
+  Compare file listings before and after.
+- **macOS:** "Remove OrcheDev integrations" removes the extension and temp files, and the README steps work end to end.
+- An uninstall while OrcheDev is running asks you to close it first, then completes.
+
+### Tests
+- **Unit:** the server-side "remove integrations" function deletes only the extension (with the name check) and the `orchedev_*` temp files, using a temp home and temp dir. It refuses a home of `""`, `/` or `C:\`.
+- **Windows installer test (CI, alongside BUG-024's):** install silently into a temp profile, create the extension and temp files, uninstall silently with and without the data option, and assert the results above, including the "untouched" listings.
+- **Live (recorded here):** a real uninstall on Windows after using Claude and Gemini terminals. The macOS integrations removal.
+
+### Root cause
+- Tauri's NSIS uninstaller only knows its own install folder, shortcuts and `%APPDATA%\com.ashishjeevanesan.orchedev`. OrcheDev had no uninstall hooks, so nothing it creates elsewhere was removed. Its "Delete the application data" checkbox deletes Tauri's app-data folder, never `~/OrcheDev`.
+- The data folder can be moved with `ORCHEDEV_HOME`, and nothing recorded where it was, so an uninstaller couldn't find it.
+- The MCP bridge in a leftover extension kept running with the old port: it offered all its tools (each call failed) and printed a heartbeat error to stderr every 10 s.
+- macOS has no uninstaller and OrcheDev offered no removal action.
+
+### Fix
+1. **Uninstall hook** (`src-tauri/installer/hooks.nsh`, wired with `bundle.windows.nsis.installerHooks`), in `NSIS_HOOK_POSTUNINSTALL`. That hook runs after the template's "close OrcheDev first" check; `PREUNINSTALL` runs before it. It:
+   - deletes `gemini-extension.json` and its `.tmp_*` leftovers in `$PROFILE\.gemini\extensions\orchedev-workbench`, then removes that folder only if it's empty (non-recursive `RMDir`). The folder name plus our file name stands in for the name check the report asked for: NSIS `FileRead` reads one line, and that line is `{`;
+   - deletes the temp files by exact name: `orchedev_session.json` (it holds a session token; missing from the report's list), `orchedev_gemini_guard_policy.toml`, `orchedev_claude_settings*.json`, `orchedev_claude_mcp_config*.json`. No `orchedev_*` glob;
+   - only when the checkbox is ticked (and not during an update): reads `HKCU\Software\OrcheDev\DataDir`, falling back to `$PROFILE\OrcheDev`, strips a trailing `\`, and deletes the folder only if all of these hold:
+     - it isn't empty and is longer than 3 characters (so no drive root);
+     - it isn't `$PROFILE`, `$WINDIR`, `$PROGRAMFILES(64)`, `$APPDATA` or `$LOCALAPPDATA`;
+     - it has no `.git` and no `package.json` (so never a source checkout);
+     - it contains `data\orchedev.db`.
+
+     Then it deletes the registry key. Every step is logged with `DetailPrint`.
+2. **Data folder in the registry** (`server/data_dir_registry.js`, called from `server/launcher.js` after the stale-file cleanup):
+   - `reg add HKCU\Software\OrcheDev /v DataDir`, run as a fire-and-forget `spawn` with an argument array (no shell) and an `error` handler.
+   - Only in the installed Windows desktop app: `ORCHEDEV_DESKTOP=1` and `.manifest.json` present. A dev checkout's `WORKBENCH_CWD` is the repo root and is never recorded.
+3. **Leftover extension stays quiet** (`server/mcp/workbench_mcp_bridge.js`):
+   - When the first registration fails with `ECONNREFUSED`, the bridge marks itself orphaned. It stays connected but lists no tools, answers any call with "OrcheDev is not running", sends no heartbeat and prints nothing.
+   - Any other failure keeps the old behaviour, so a hiccup inside OrcheDev doesn't take an agent's tools away.
+   - The design's `process.exit(0)` was rejected. Live, real Gemini shows an exited server as "✗ Disconnected" (see Live check).
+4. **"Remove OrcheDev integrations"** (`server/integrations_cleanup.js`, `POST /api/integrations/remove`, Settings → "External system integrations"), with a confirm. It removes the same files as the uninstall hook, with two exceptions:
+   - it refuses (409) while a Gemini terminal runs;
+   - it keeps every temp file whose port still accepts connections, i.e. one belonging to this or another running OrcheDev (the port is in the file name, BUG-020, or inside `orchedev_session.json`).
+5. **Docs:** README "Uninstall" and "Settings", `PRIVACY.md`, `website/privacy.html`, `website/index.html` and the installer's disclosure page (`src-tauri/installer/license.txt`). They now use the checkbox's real label, "Delete the application data".
+
+### Not done (follow-ups)
+- **Checkbox wording:** the report's text, "Delete your OrcheDev data … in C:\Users\<you>\OrcheDev", needs a custom NSIS language string (`customLanguageFiles`). The label is still Tauri's "Delete the application data".
+- **`~/.gemini/settings.json`:** NSIS can't edit JSON. The app already removes old OrcheDev entries at every start (BUG-013), so the uninstaller doesn't.
+- **macOS:** no tray/menu-bar item, and the action doesn't quit the app. It's only in Settings.
+- **CI installer test:** silent install, then uninstall with and without the data option, comparing listings. Not written yet.
+
+### Review (Apollo)
+Atlas timed out after 40 min with the work partly done, then kept editing for a few minutes and reverted a fix (GEMINI.md rule "When a task times out, stop"). Fixed in review:
+- **Duplicate `licenseFile` key** in `tauri.conf.json`. serde rejects duplicate fields, so the Tauri build would have failed.
+- **Bridge `process.exit(0)`** on any registration failure, plus a silent exit when `--port`/`--token` were missing. Replaced with the orphaned mode above; the missing-args error is restored.
+- **`launcher.js` started the app only if `argv[1]` equalled its own path.** A short (`AJEEVA~1`) or differently-cased path would have stopped the desktop app from starting. Also, the `reg` child had no `error` handler, so a missing `reg.exe` would have crashed it. Moved into `data_dir_registry.js`, loaded after the cleanup.
+- **The integrations endpoint deleted every matching file in the real `%TEMP%`**, including running servers' session and Claude config files. Its test called it against the real temp folder and deleted the live `orchedev_session.json` (harmless: nothing reads it). It also edited `~/.gemini/settings.json`, which wasn't asked for. Rewritten as above; the tests use scratch folders.
+- **First-run notice:** shown in the browser build too, flagged in `localStorage` (empty at every desktop launch, see BUG-030), and it never appeared because settings hadn't loaded yet. Rewritten (BUG-028).
+
+### Tests run
+- `node tests/test_installer_hooks.js`: 24 passed. Static checks on `hooks.nsh` and its wiring, plus a check that `tauri.conf.json` has no duplicate keys (fails on the duplicate `licenseFile` from review). `makensis` isn't installed here, so the hooks compile for the first time in CI.
+- `node tests/test_integrations_cleanup.js`: 16 passed. Covers:
+  - files removed, and other tools' files kept;
+  - files of the caller and of a live server kept;
+  - look-alike names untouched;
+  - non-empty extension folder kept;
+  - empty or root paths refused.
+- `node tests/test_mcp_bridge_orphan.js`: 9 passed. Drives the real bridge over MCP stdio:
+  - orphaned: no tools, an error on call, alive and silent after 12 s;
+  - coordinator up: 8 tools;
+  - HTTP 500: tools kept, warning printed.
+
+  Making the bridge never orphan fails 3 of the checks.
+- `node tests/test_update_settings.js`: 27 passed, including the registry gate and `/api/integrations/remove` (401 without a token, 409 while Gemini runs, own file kept, dead server's file removed).
+- Full release gate: see BUG-028.
+
+### Live check
+- **Real Gemini CLI 0.72.1, `gemini mcp list`,** with a scratch `GEMINI_CLI_HOME` (long path) containing a leftover `orchedev-workbench` extension that points at a closed port:
+  - bridge before this fix: `✓ workbench (from orchedev-workbench) … - Connected` (its tools would fail when called, and stderr got a heartbeat error every 10 s);
+  - with `process.exit(0)` (Atlas's version): `✗ workbench (from orchedev-workbench) … - Disconnected`;
+  - this fix: `✓ … - Connected`, no tools, nothing printed.
+- **Pending:**
+  - a real uninstall from a CI-built installer (unticked and ticked, plus `ORCHEDEV_HOME=D:\OD`), with before/after listings of `~/.gemini`, `~/.claude`, `~/.codex`, `%TEMP%` and a project folder;
+  - the macOS action.
+
+---
+
+## BUG-028: Privacy requirements for SignPath: the update check can't be switched off, and network use and system changes aren't disclosed in the installer or app
+
+- **Status:** Fixed in code, not released (logged 2026-12-07, fixed 2026-12-08; Rust build and live checks pending in CI). Needed for the SignPath application. `PRIVACY.md` (and `/privacy.html`) were added on 2026-12-07 and promise the switch described here.
+- **Severity:** Medium (application blocker).
+  - SignPath requires: "Data sent to unspecified systems must be described in a privacy policy, shown during installation, and switchable off."
+  - It also requires proper warnings for changes to the user's system.
+- **Component:**
+  - the desktop updater (`src-tauri/src/updates.rs`, the update checks in `server/server.js`);
+  - Settings (`public/js/app.js`);
+  - the NSIS installer (`src-tauri/tauri.conf.json` → `bundle.windows.nsis`);
+  - first-run UI;
+  - `PRIVACY.md`.
+
+### What happens
+- The desktop app checks GitHub for updates about 20 seconds after start, every hour, and when you return to the app. **There is no way to turn this off.** Settings only offers "Check for updates now".
+- The installer shows nothing about network use, and nothing about the changes OrcheDev makes outside its folder:
+  - the Gemini extension in `~/.gemini/extensions`;
+  - the one-time cleanup of `~/.gemini/settings.json`;
+  - copies of conversations in each project's `.workbench_cli_sessions`;
+  - keep-awake.
+- The app has no link to the privacy policy.
+
+### Steps to reproduce
+1. Install OrcheDev. The installer pages mention neither the update check nor the system changes.
+2. Open **Settings**. There is no setting to turn off automatic update checks, and no link to the privacy policy.
+3. Watch network traffic, or `desktop.log` with debug logging. The update check runs hourly regardless.
+
+### Expected
+1. **Setting "Check for updates automatically"** (on by default) under Updates.
+   - When off, the app makes **no** network request on its own: no start, hourly or on-focus checks.
+   - **Check for updates now** still works when you click it.
+   - The tray item **Check for Updates…** still works, since you click it yourself.
+   - The setting is stored so the Rust updater reads it before any automatic check, including the very first check after start.
+2. **Installer disclosure (Windows NSIS):** a page or text shown during installation, for example the license page or a custom page via installer hooks. It summarises:
+   - "OrcheDev checks GitHub for updates (you can turn this off in Settings)";
+   - "It sends nothing else; your agents talk to their own providers";
+   - the system changes listed above;
+   - a link to <https://orchedev.com/privacy.html>.
+3. **First-run notice in the app** (all platforms, needed on macOS because the DMG has no installer pages): a one-time panel with the same summary, the setting toggle and the privacy link. Shown once, and reachable again from Settings → **Privacy**.
+4. **Settings → About/Privacy:** links to the privacy policy, the code signing policy, the license and NOTICE.
+5. **`PRIVACY.md` and `/privacy.html`:** replace the sentence "You will be able to turn automatic update checks off in Settings; until that setting ships…" with the actual setting name, once it ships.
+
+### Acceptance criteria
+- With the setting **off**:
+  - after restarting the app and leaving it open for 65 minutes, then minimising and restoring it, no request is made to github.com. Verify with the app's own debug log of updater calls, and with a proxy or firewall log;
+  - **Check for updates now** and the tray item still check when clicked.
+- With it **on**, today's behaviour is unchanged.
+- The Windows installer shows the disclosure text before files are installed, and the text matches `PRIVACY.md`.
+- First run on a clean profile shows the notice once. It doesn't appear again after dismissal, and Settings → Privacy shows it again.
+- Settings has working links to the privacy policy, the code signing policy, the license and NOTICE.
+
+### Tests
+- **Unit:** the updater scheduler makes no automatic checks when the setting is off, and manual checks still run. Use a fake clock and a fake HTTP client; cover start, hourly and on-focus checks.
+- **UI smoke** (extend `tests/test_ui_smoke.js`): the first-run notice appears on a fresh temp home, Settings shows the toggle and the links, and the toggle state persists across a reload.
+- **Live (recorded here):** a Windows installer screenshot of the disclosure page; a firewall or proxy log over 65 minutes with the setting off showing no GitHub requests.
+
+### Root cause
+- `src-tauri/src/updates.rs` checked on a timer (20 s, then hourly) and on focus (`check_if_stale`). There was no setting.
+- The settings live in the server's SQLite store, which the Rust shell can't read.
+- The installer's license page (`src-tauri/installer/license.txt`, added 2026-12-07) already disclosed most of this, but nothing appeared in the app.
+
+### Fix
+1. **Setting "Check for updates automatically"**, default On:
+   - stored as `updates.autoCheck` in the server store, through `GET/POST /api/settings` (`autoCheckUpdates`);
+   - in the desktop app only, mirrored to `<data dir>/state/update_settings.json` at every change and at every start, where the store wins;
+   - `updates.rs` reads that file at the top of `check_blocking` and in `check_if_stale`. When it's off, it skips every automatic check (the start delay, hourly and on focus). A missing or unreadable file means On. Manual checks (Settings → "Check for updates now", and the tray's "Check for Updates…") pass `manual = true` and always run.
+2. **Installer disclosure:** `license.txt` (`bundle.licenseFile`) already says the update check can be turned off in Settings. Added what uninstalling removes. The design's second disclosure file was dropped.
+3. **First-run notice** (`public/js/app.js`), desktop app only. It:
+   - discloses the update check, the Gemini extension, the `.workbench_cli_sessions` copies, keep-awake and the privacy policy;
+   - includes the update toggle.
+
+   "Acknowledged" is stored on the server (`notice.privacyAcknowledged`), not in `localStorage`. The desktop server picks a new port at each launch, so the page's origin, and its storage, change.
+4. **Settings → Privacy:** "Show the privacy notice again", plus links to the privacy policy, the code signing policy, the license and NOTICE.
+   - They open in the system browser through `POST /api/open-link`, which accepts only those four fixed IDs, never a URL.
+   - The desktop webview can't open external links itself.
+5. **Docs:** `PRIVACY.md` and `website/privacy.html` name the setting; the README describes it under Settings and Updates.
+
+### Review (Apollo)
+- **The update-settings mirror file was written to the server's `cwd` at every start, including dev checkouts** (the repo root). It's now written only when `ORCHEDEV_DESKTOP=1`.
+- **The design's `is_dev()`** doesn't exist. The Rust change calls `crate::server::data_dir`.
+- **Rust can't be compiled here (no MSVC linker).** CI must prove three things:
+  - the crate builds;
+  - with the file set to `{"autoCheck":false}`, `desktop.log` shows no updater request after start, after an hour, or on focus;
+  - the tray item still checks.
+
+### Tests run
+- `node tests/test_update_settings.js`: 27 passed, against the real server over HTTP:
+  - default On;
+  - the mirror file written and updated in desktop mode, and not written in dev mode;
+  - the notice flag and the setting survive a server restart with the same data folder (new port);
+  - a stale mirror file is rewritten at start.
+- `node tests/test_ui_smoke.js`: 13 passed, in real headless Edge/Chrome:
+  - no notice in the browser build;
+  - desktop mode on a fresh data folder: the notice appears with its disclosures, and turning the toggle off and acknowledging stores both on the server;
+  - after a reload with empty `localStorage`: no notice, and Settings shows the toggle Off plus the integrations and Privacy options;
+  - no console errors.
+- **Full release gate (2026-12-08): all 21 suites pass, 0 failures.**
+
+  | Suite | Passed |
+  |---|---|
+  | frontend_syntax | 95 |
+  | ui_smoke | 13 |
+  | installer_assets | 28 |
+  | duration_format | 19 |
+  | plug_and_play | 76 |
+  | work_queue | 52 |
+  | activity_usage | 50 |
+  | named_agents | 33 |
+  | date-utils | 6 |
+  | shared_home_cleanup | 33 |
+  | claude_hook_shells | 14 |
+  | hibernate | 18 |
+  | terminal_memory | 134 |
+  | gemini_policy_load | 12 |
+  | terminal_clipboard | 35 |
+  | stale_cleanup | 31 |
+  | installer_hooks | 24 |
+  | integrations_cleanup | 16 |
+  | mcp_bridge_orphan | 9 |
+  | update_settings | 27 |
+  | workspaces | 77 |
+
+  Also passing, but not in the release gate: gemini_sleep_mode (144), terminal_scroll_follow (35), pty_size_sync (31).
+
+### Live check
+- **Pending (needs a CI build):**
+  - an installer screenshot of the disclosure page;
+  - with the setting off, a 65-minute `desktop.log` (plus a proxy or firewall log) showing no GitHub requests, then minimise and restore;
+  - "Check for updates now" and the tray item still checking.
+
+---
+
+## BUG-029: Add SignPath signing to the release pipeline (after the application is approved)
+
+- **Status:** Open (logged 2026-12-07). **Do this only after SignPath Foundation approves OrcheDev.** It depends on BUG-027 and BUG-028 being released first, and on the Apache-2.0 license, `NOTICE`, `PRIVACY.md` and `CODE_SIGNING_POLICY.md` being published.
+- **Severity:** Medium. Windows users see "Unknown publisher" and SmartScreen warnings until this is done.
+- **Component:** `.github/workflows/release.yml`, `RELEASING.md`, `scripts/release.mjs`, `src-tauri/tauri.conf.json`, the website download notes, README.
+
+### What's needed
+After approval, SignPath provides an organization ID and a project. Windows release builds must then be signed by SignPath, from GitHub Actions only, with a manual approval for each release.
+
+### Fix instructions
+1. **SignPath setup** (done by the maintainer in the SignPath web app):
+   - install the SignPath GitHub App on the repo;
+   - add GitHub.com as a trusted build system;
+   - create the project with an artifact configuration that signs **only** `orchedev.exe` (inside the installer) and `OrcheDev_<version>_x64-setup.exe` with Authenticode. Do **not** sign the bundled `node.exe`;
+   - create a release signing policy with the maintainer as approver;
+   - create a Submitter API token.
+2. **Secrets:** add `SIGNPATH_API_TOKEN`, `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` and `SIGNPATH_SIGNING_POLICY_SLUG` as repository secrets.
+3. **Workflow:** in the Windows job, after the Tauri build:
+   - upload the unsigned artifacts with `actions/upload-artifact`;
+   - submit them with SignPath's GitHub action (`signpath/github-action-submit-signing-request`), waiting for completion;
+   - download the signed files;
+   - verify them with `Get-AuthenticodeSignature`, failing the job unless `Status` is `Valid` and the signer is SignPath Foundation;
+   - only then upload them to the draft release.
+
+   The job waits until the approver approves in SignPath. Set a sensible timeout and say so in the job log.
+4. **Updater signature must match the signed file.** Tauri's updater checks a minisign `.sig` over the installer. tauri-action creates the `.sig` and `latest.json` *before* SignPath changes the file, so they would no longer match, and **every installed app would reject the update**. After Authenticode signing:
+   - re-create the `.sig` for the signed installer with `tauri signer sign`, using the existing `TAURI_SIGNING_PRIVATE_KEY` secret;
+   - regenerate or patch `latest.json` with the new signature and URL;
+   - upload both.
+
+   Test this end to end before the first signed public release.
+5. **Metadata:** confirm the signed files have Product name `OrcheDev`, the version equal to the tag, and a consistent file description and company, so SignPath's policy accepts them. Set them in `tauri.conf.json` (`bundle.publisher`, `productName`, `version`) if needed.
+6. **Docs:**
+   - `RELEASING.md`: add the step "approve the signing request in SignPath (Approver: Ashish Jeevanesan)" and what to do if it is rejected.
+   - `CODE_SIGNING_POLICY.md` and `/code-signing-policy.html`: remove the "applying" status note.
+   - Website download card and README: replace "SmartScreen → More info → Run anyway" with "signed by SignPath Foundation; SmartScreen may still warn until the app builds reputation".
+
+### Acceptance criteria
+- A test release, from a pre-release tag, produces a Windows installer and `orchedev.exe` that `Get-AuthenticodeSignature` reports as **Valid**, signed by SignPath Foundation. `node.exe` keeps its original Node.js signature.
+- The signing step waits for and records the manual approval. A rejected request fails the release and publishes nothing.
+- An installed older version **updates successfully** to the signed test release through the in-app updater. This proves the `.sig` and `latest.json` match the signed installer.
+- The release page lists the signed files, and `latest.json` points at them.
+- The docs and website text are updated as above.
+
+### Tests
+- **Workflow:** a pre-release tag runs the full signing path. The job fails if a signature is missing or invalid, or if the updater `.sig` doesn't verify against the uploaded installer (check it with the Tauri public key in the workflow).
+- **Live (recorded here):** install the previous version, update to the signed test release in-app, check **Properties → Digital Signatures**, and launch the app.
+
+---
+
+## BUG-030: The desktop app forgets everything kept in `localStorage` at every launch (new port = new origin)
+
+- **Status:** Fixed in code, not released (logged and confirmed live 2026-12-08, fixed the same day; live check of the fix pending).
+- **Severity:** Low to Medium. Preferences silently reset at every launch.
+- **Component:** `server/launcher_main.js` (port 0); `src-tauri/src/server.rs` (no `PORT`); `public/js/theme_service.js`, `public/js/notification_service.js`, `public/js/ui_motion.js`, `public/js/terminal_view.js:161`. Fix: `public/js/ui_prefs.js`, `server/ui_prefs_store.js`, `server/server.js`, `public/index.html`, `public/js/app.js`.
+
+### What happens
+- The desktop server listens on port 0 (`launcher_main.js`: `port: process.env.PORT ? … : 0`), and `server.rs` sets no `PORT`, so every launch gets a new port.
+- The page's origin is `http://127.0.0.1:<port>`, and browser storage is per origin. Everything the UI keeps in `localStorage` is therefore probably empty at each launch:
+  - the theme (`orchedev.theme`);
+  - notification preferences;
+  - `ui_motion` state;
+  - the BUG-025 Shift-select hint (`orchedev.hint.shiftSelect`), which would show again every time.
+- BUG-028's first-run notice avoids this by storing its flag on the server.
+
+### Evidence (live, installed desktop app, 2026-12-08)
+The WebView2 storage at `%LOCALAPPDATA%\com.ashishjeevanesan.orchedev\EBWebView\Default\Local Storage\leveldb` holds **six separate origins**, one per launch:
+- `127.0.0.1:50500`, `:54783`, `:54907`, `:55052`, `:58890` and `:63921`;
+- each has its own `orchedev.layout.v1` (panel layout, `ui_motion.js`);
+- only `:58890` has `orchedev.theme`.
+
+So the theme chosen in one session was gone at the next launch, and the layout was reset each time. Affected keys: `orchedev.theme` (`theme_service.js`), `orchedev.layout.v1` (`ui_motion.js`), `orchedev.notifyApprovals` (`notification_service.js`; the desktop app ignores it) and `orchedev.hint.shiftSelect` (`terminal_view.js`).
+
+### Steps to reproduce
+1. In the desktop app, switch the theme and dismiss the Shift-select hint.
+2. Quit and relaunch.
+3. **Expected:** both are kept. **Suspected:** both are back to their defaults.
+
+### Fix options
+- Keep UI preferences on the server: settings in the store, or a small `/api/ui-prefs`.
+- Or use a fixed port for the desktop app, with a fallback when it's busy. This has wider effects: BUG-020's per-port temp files, and a second instance.
+
+### Root cause
+- The desktop server listens on port 0, so each launch gets a new origin, `http://127.0.0.1:<port>`.
+- WebView2 keeps `localStorage` per origin, so every UI preference saved there was invisible to the next launch.
+
+### Fix
+1. **One storage adapter** for the four keys (`public/js/ui_prefs.js`, `uiPrefs`, with `getItem`/`setItem`/`removeItem`):
+   - It's seeded synchronously from `window.__ORCHEDEV_UI__`, which the server puts in the page, and falls back to `localStorage`.
+   - Writes go to memory and `localStorage` (so browser mode keeps working), and to the server via `POST /api/ui-prefs`, debounced 300 ms per key with `keepalive`. Writes wait until the token is known.
+   - Once the token is known, any of the four keys the server doesn't have but `localStorage` does is uploaded once (migration).
+   - Other keys pass straight through to `localStorage`.
+2. **Wiring.** `ThemeService` and `NotificationService` get `storage: uiPrefs` (they already accepted a storage). `ui_motion.js` (`loadLayout`/`saveLayout`) and the Shift-select hint in `terminal_view.js` use `uiPrefs`. `app.js` calls `uiPrefs.setToken()` after the session is verified.
+3. **Server** (`server/ui_prefs_store.js`, `server/server.js`):
+   - `POST /api/ui-prefs {key, value}` is token-protected, with a 4 KB body limit.
+   - Only the four keys are accepted, and each value is validated:
+     - theme: `system|light|dark`;
+     - notifyApprovals: `on|off`;
+     - hint: `true`;
+     - layout: only `sidebar`/`inspector`, each `{width: integer 0–4000, open: boolean}`, stored re-serialised.
+   - Anything else gets 400. Each key is stored as `ui.<key>`.
+4. **Before first paint:**
+   - For `/` and `/index.html`, the server inserts `<script>window.__ORCHEDEV_UI__=…</script>` right after `<head>`.
+   - The stored values are validated again when read; invalid ones are dropped.
+   - Every `<`, U+2028 and U+2029 is escaped, so nothing can close the script. The page is served without a token, so it carries only these four values.
+   - The existing inline theme script in `index.html` reads the injected theme first and sets `data-theme` before any stylesheet loads, so there's no flash.
+
+### Review (Apollo)
+Atlas's implementation (15 min) had the adapter and wiring right. The server side was not what the task asked for:
+- **No value validation:** the endpoint stored any value.
+- **Body limit:** 64 KB instead of 4 KB.
+- **Unescaped injection:** the page used plain `JSON.stringify`, so a stored `</script>…` would have run as script in the app.
+- **Tests:** only the unknown-key case was covered.
+- **BUGS.md:** it deleted this entry's "What happens", "Evidence", "Steps to reproduce" and "Fix options".
+- **Report:** listed earlier pass counts for other suites (installer_hooks 22, integrations_cleanup 19, update_settings 23) instead of current ones.
+- **Unrelated edits:** it changed a comment in `ui_motion.js` and reformatted `/api/open-link`.
+
+All fixed in review: validation and escaping moved to `server/ui_prefs_store.js`, tests added, and this entry restored.
+
+### Tests run
+- `node tests/test_ui_prefs.js`: 47 passed. Covers:
+  - injection placement (first in `<head>`, before the theme script and stylesheets);
+  - 13 rejected values;
+  - the over-4 KB body refused;
+  - 401 without a token;
+  - a bad stored value dropped when serving;
+  - escaping;
+  - a restart on a new port with the same database still serving the theme;
+  - the adapter's seeding, pass-through, queueing until the token, migration and debounce.
+
+  With validation turned off, 15 checks fail.
+- `node tests/test_ui_smoke.js`: 16 passed, in real headless Edge/Chrome. Sets the light theme and drags the sidebar to 333 px, then starts a new server on a new port with the same database and empty `localStorage`. The theme is light right after load, and the sidebar is 333 px. With the injection turned off, those 2 checks fail.
+- **`node tests/test_terminal_clipboard.js` (BUG-025): 35 passed.** Atlas's change broke 3 of its Shift-select hint checks:
+  - the test reset the hint through `localStorage`, but `uiPrefs` now holds the value in memory;
+  - the test now goes through the app's own `uiPrefs`;
+  - "Dismissal is remembered" now checks the UI-prefs store.
+- **Full release gate, 2026-12-08:** 22 suites, plus 3 that aren't in the gate. All pass.
+
+  | Suite | Passed |
+  |---|---|
+  | frontend_syntax | 103 |
+  | ui_smoke | 16 |
+  | installer_assets | 28 |
+  | duration_format | 19 |
+  | plug_and_play | 76 |
+  | work_queue | 52 |
+  | activity_usage | 50 |
+  | named_agents | 33 |
+  | date-utils | 6 |
+  | shared_home_cleanup | 33 (one check failed in the full run and passed on rerun; flaky) |
+  | claude_hook_shells | 14 |
+  | hibernate | 18 |
+  | terminal_memory | 134 |
+  | gemini_policy_load | 12 |
+  | terminal_clipboard | 35 (after the fix above) |
+  | stale_cleanup | 31 |
+  | installer_hooks | 24 |
+  | integrations_cleanup | 16 |
+  | mcp_bridge_orphan | 9 |
+  | update_settings | 27 |
+  | ui_prefs | 47 |
+  | workspaces | 77 |
+
+  Not in the gate: gemini_sleep_mode 144, terminal_scroll_follow 35, pty_size_sync 31.
+
+### Live check
+- **Pending (Apollo), with a build that includes this fix:**
+  - set the light theme, resize the sidebar, dismiss the Shift-select hint;
+  - quit and relaunch;
+  - all three are kept, with no dark flash at start;
+  - the WebView2 Local Storage folder still gets a new origin each launch, which no longer matters.

@@ -36,6 +36,28 @@ if (process.env.FAKE_GEMINI_ARGS_LOG) {
   } catch (e) {}
 }
 
+// BUG-026: check the --policy file like Gemini CLI 0.72.1 does (nested-quantifier heuristic,
+// 2048-character limit) and print its real error block for each rejected pattern, with ANSI
+// colours and a line break inside the heading the way the TUI wraps it, twice (Gemini loads
+// policies twice). FAKE_GEMINI_EXTRA_PATTERN adds one pattern to the check, to force a rejection.
+{
+  const i = args.indexOf('--policy');
+  const policyFile = i >= 0 ? args[i + 1] : null;
+  if (policyFile && fs.existsSync(policyFile)) {
+    // Gemini's heuristic, \([^)]*[*+?{][^\n\r U+2028 U+2029]*\)[*+?{]; the two line separators are added with fromCharCode.
+    const NESTED_QUANTIFIER = new RegExp(String.raw`\([^)]*[*+?{][^\n\r` + String.fromCharCode(0x2028, 0x2029) + String.raw`]*\)[*+?{]`);
+    const patterns = [...fs.readFileSync(policyFile, 'utf8').matchAll(/^(?:argsPattern|commandRegex) = '(.*)'$/gm)].map((m) => m[1]);
+    if (process.env.FAKE_GEMINI_EXTRA_PATTERN) patterns.push(process.env.FAKE_GEMINI_EXTRA_PATTERN);
+    const bad = patterns.filter((p) => p.length > 2048 || NESTED_QUANTIFIER.test(p));
+    const name = path.basename(policyFile);
+    for (let n = 0; n < 2; n++) {
+      for (const p of bad) {
+        process.stdout.write(`\x1b[31m✕\x1b[39m \x1b[1m[USER]\x1b[22m Policy file error in\r\n  ${name}:\r\n    Unsafe regex pattern (potential ReDoS)\r\n  Pattern: ${p}\r\n  Suggestion: Avoid nested quantifiers or extremely long patterns\r\n`);
+      }
+    }
+  }
+}
+
 // Locate or create chats directory
 function getChatsDir() {
   const geminiTmp = path.join(homeDir, '.gemini', 'tmp');

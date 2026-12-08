@@ -20,6 +20,7 @@ import { TaskCoordinatorService } from './task_coordinator_service.js';
 import { IntercomService, TaskSecurityError } from './intercom_service.js';
 import { WorkspaceAuthorizationService } from './workspace_authorization.js';
 import { logger } from './logger.js';
+import { UI_PREF_KEYS, UI_PREF_MAX_BODY, validateUiPref, readUiPrefs, uiPrefsScriptTag } from './ui_prefs_store.js';
 import { OsNotifier } from './os_notifier.js';
 import { ResourceGuard } from './resource_guard.js';
 import { KeepAwakeService } from './keep_awake.js';
@@ -84,6 +85,14 @@ function openFolderPicker() {
   });
 }
 
+// BUG-028: the only pages POST /api/open-link opens.
+export const PRIVACY_LINKS = Object.freeze({
+  privacy: 'https://orchedev.com/privacy.html',
+  codeSigning: 'https://orchedev.com/code-signing-policy.html',
+  license: 'https://github.com/Ashish-Jeevanesan/orchedev/blob/main/LICENSE',
+  notice: 'https://github.com/Ashish-Jeevanesan/orchedev/blob/main/NOTICE'
+});
+
 export class WorkbenchServer {
   constructor({
     cwd,
@@ -98,10 +107,12 @@ export class WorkbenchServer {
     usageScan = true,
     blankStart = false,
     homeDir = null,
+    tempDir = null,
     prePrepare = true
   }) {
     this.cwd = cwd;
     this.homeDir = homeDir || os.homedir();
+    this.tempDir = tempDir || os.tmpdir(); // only /api/integrations/remove reads this (tests pass a scratch folder)
     this.prePrepare = prePrepare !== false;
     this.usageScanning = usageScan; // scan ~/.codex and ~/.gemini for plan usage
     this.port = port;
@@ -198,6 +209,23 @@ export class WorkbenchServer {
         eventType: 'TERMINAL_WAKENED',
         terminalId: id,
         summary: `${name} waking up from hibernation (${reason})`,
+        timestamp: Date.now()
+      });
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    });
+    this.terminalManager.onPolicyRejected(({ id, name, patterns, version }) => {
+      const summary = `Some OrcheDev safety rules were rejected by Gemini ${version || ''}`.trim();
+      this.broadcastEvent('toast', {
+        message: summary,
+        type: 'warning'
+      });
+      this.broadcastEvent('workbench_event', {
+        level: 'WARN',
+        eventType: 'GEMINI_POLICY_REJECTED',
+        terminalId: id,
+        patterns,
+        version,
+        summary,
         timestamp: Date.now()
       });
       this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
@@ -353,6 +381,7 @@ export class WorkbenchServer {
           }
         }
         console.log(`[WorkbenchServer] Listening strictly on 127.0.0.1:${this.allocatedPort}`);
+        this._mirrorUpdateSettings();
 
         // Scoped, logged auto-approval for Gemini's own permission prompts across all gemini instances,
         // and transcript mirroring for both Claude and Gemini terminals.
@@ -811,6 +840,37 @@ export class WorkbenchServer {
     return v === 'required' ? 'required' : 'auto';
   }
 
+  getAutoCheckUpdates() {
+    return this.store ? (this.store.getSetting('updates.autoCheck', true) !== false) : true;
+  }
+
+  setAutoCheckUpdates(val) {
+    const enabled = !!val;
+    if (this.store) {
+      this.store.setSetting('updates.autoCheck', enabled);
+    }
+    this._mirrorUpdateSettings();
+  }
+
+  // BUG-028: the Rust shell (src-tauri/src/updates.rs) can't read the database, so the setting is
+  // mirrored to <dataDir>/state/update_settings.json. Desktop app only: a dev checkout's cwd is
+  // the repo root.
+  _mirrorUpdateSettings() {
+    if (process.env.ORCHEDEV_DESKTOP !== '1') return;
+    const enabled = this.getAutoCheckUpdates();
+    try {
+      const stateDir = path.join(this.cwd, 'state');
+      if (!fs.existsSync(stateDir)) {
+        fs.mkdirSync(stateDir, { recursive: true });
+      }
+      const statePath = path.join(stateDir, 'update_settings.json');
+      fs.writeFileSync(statePath, JSON.stringify({
+        autoCheck: enabled,
+        updatedAt: new Date().toISOString()
+      }, null, 2), 'utf8');
+    } catch {}
+  }
+
   /** Every agent terminal with its name, CLI, role, process/MCP status, activity and queue. */
   _agentDirectory(selfId = null) {
     const statuses = this.terminalManager.getAllStatuses();
@@ -855,7 +915,9 @@ export class WorkbenchServer {
         held: false,
         reason: null,
         agents: []
-      }
+      },
+      autoCheckUpdates: this.getAutoCheckUpdates(),
+      privacyNoticeAcknowledged: this.store ? (this.store.getSetting('notice.privacyAcknowledged', false) === true) : false
     };
   }
 
@@ -2135,7 +2197,7 @@ export class WorkbenchServer {
       return this._json(res, 200, this.getSettings());
     }
 
-    if (pathname === '/api/settings' && req.method === 'POST') {
+    if (pathname === '/api/settings' && (req.method === 'POST' || req.method === 'PATCH')) {
       try {
         const data = JSON.parse(await this._readBody(req, res, 65536) || '{}');
         if (data.agentApproval !== undefined) {
@@ -2143,6 +2205,13 @@ export class WorkbenchServer {
             return this._json(res, 400, { error: "agentApproval must be 'auto' or 'required'" });
           }
           this.store.setSetting('agentApproval', data.agentApproval);
+        }
+        if (data.autoCheckUpdates !== undefined) {
+          const val = data.autoCheckUpdates === 'on' || data.autoCheckUpdates === true;
+          this.setAutoCheckUpdates(val);
+        }
+        if (data.privacyNoticeAcknowledged !== undefined) {
+          this.store.setSetting('notice.privacyAcknowledged', !!data.privacyNoticeAcknowledged);
         }
         if (data.geminiDailyLimit !== undefined) {
           const n = Math.round(Number(data.geminiDailyLimit));
@@ -2194,6 +2263,63 @@ export class WorkbenchServer {
       } catch (e) {
         if (e.message === 'Payload Too Large') return;
         return this._json(res, 400, { error: e.message });
+      }
+    }
+
+    // BUG-028: Settings -> Privacy links. Only these fixed pages can be opened (never a URL from
+    // the request); the desktop webview can't open external links itself.
+    if (pathname === '/api/open-link' && req.method === 'POST') {
+      try {
+        const { id } = JSON.parse(await this._readBody(req, res, 1024) || '{}');
+        const url = PRIVACY_LINKS[id];
+        if (!url) return this._json(res, 400, { ok: false, error: 'Unknown link' });
+        const [cmd, args] = process.platform === 'win32'
+          ? ['rundll32.exe', ['url.dll,FileProtocolHandler', url]]
+          : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+        const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
+        child.on('error', () => {});
+        child.unref();
+        return this._json(res, 200, { ok: true, url });
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return;
+        return this._json(res, 400, { ok: false, error: e.message });
+      }
+    }
+
+    // BUG-030: UI preferences kept on the server (the desktop page's origin changes each launch).
+    if (pathname === '/api/ui-prefs' && req.method === 'POST') {
+      try {
+        const data = JSON.parse(await this._readBody(req, res, UI_PREF_MAX_BODY) || '{}');
+        const clean = UI_PREF_KEYS.includes(data.key) ? validateUiPref(data.key, data.value) : null;
+        if (clean === null) {
+          return this._json(res, 400, { ok: false, error: 'Unknown UI preference or invalid value' });
+        }
+        this.store.setSetting(`ui.${data.key}`, clean);
+        return this._json(res, 200, { ok: true, key: data.key, value: clean });
+      } catch (err) {
+        if (err.message === 'Payload Too Large' || res.headersSent) return;
+        return this._json(res, 400, { ok: false, error: err.message });
+      }
+    }
+
+    // BUG-027: Settings -> "Remove OrcheDev integrations" (macOS has no uninstaller).
+    if (pathname === '/api/integrations/remove' && req.method === 'POST') {
+      try {
+        const statuses = Object.values(this.terminalManager.getAllStatuses());
+        const geminiRunning = statuses.some((s) => s && s.integration === 'gemini' && s.status === 'RUNNING');
+        if (geminiRunning) {
+          return this._json(res, 409, { ok: false, error: 'Stop every Gemini terminal first: they use the OrcheDev Gemini extension.' });
+        }
+        const { removeIntegrations } = await import('./integrations_cleanup.js');
+        const result = await removeIntegrations({
+          homeDir: this.homeDir,
+          tempDir: this.tempDir,
+          ownPorts: [this.allocatedPort, this.terminalManager.workbenchPort]
+        });
+        logger.info('INTEGRATIONS:REMOVED', `Removed ${result.removed.length} OrcheDev integration file(s), kept ${result.kept.length} in use`, result);
+        return this._json(res, 200, result);
+      } catch (err) {
+        return this._json(res, 500, { ok: false, error: err.message });
       }
     }
 
@@ -2759,6 +2885,22 @@ export class WorkbenchServer {
         'Cache-Control': 'no-cache, no-store, must-revalidate',
         'X-Content-Type-Options': 'nosniff'
       });
+
+      // BUG-030: seed the page with the stored UI preferences (validated, escaped) before
+      // first paint, so the theme and layout survive the desktop app's new port at each launch.
+      if (filePath === '/index.html') {
+        try {
+          const prefs = readUiPrefs(this.store);
+          let html = fs.readFileSync(realTarget, 'utf8');
+          if (Object.keys(prefs).length > 0) {
+            html = html.replace('<head>', `<head>
+  ${uiPrefsScriptTag(prefs)}`);
+          }
+          return res.end(html);
+        } catch (e) {
+          // fall back to the plain file
+        }
+      }
 
       fs.createReadStream(realTarget).pipe(res);
     });

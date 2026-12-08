@@ -13,6 +13,7 @@ import { UsageView } from './usage_view.js';
 import { WorkspacesViewController } from './workspaces_view.js';
 import { NotificationService } from './notification_service.js';
 import { ThemeService } from './theme_service.js';
+import { uiPrefs } from './ui_prefs.js';
 
 function extractAndClearToken() {
   const hash = window.location.hash;
@@ -135,11 +136,13 @@ class WorkbenchApp {
     this.terminalView.init();
 
     this.themeService = new ThemeService({
+      storage: uiPrefs,
       onChange: (mode, effective) => this._updateThemeButton(mode, effective)
     });
     this.themeService.apply();
 
     this.notificationService = new NotificationService({
+      storage: uiPrefs,
       onOpenApproval: (task) => {
         if (task) {
           this.taskView?.upsertTask(task);
@@ -155,7 +158,9 @@ class WorkbenchApp {
 
     this._connectEventsWs();
     await this._verifySession();
+    uiPrefs.setToken(this.token);
     this._bindGlobalActions();
+    this._maybeShowFirstRunNotice();
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -219,6 +224,7 @@ class WorkbenchApp {
           this.taskView.appendChunk(payload.correlationId, payload.chunk);
         } else if (msg.type === 'terminal_status') {
           this.terminalView.updateProcessStatuses(msg.payload);
+          this._setSleepModeUi(this._sleepModeEnabled);
         } else if (msg.type === 'peer_status') {
           if (this.terminalView && typeof this.terminalView.updatePeerStatuses === 'function') {
             this.terminalView.updatePeerStatuses(msg.payload);
@@ -423,17 +429,56 @@ class WorkbenchApp {
           ],
           help: 'Your browser asks for permission the first time.'
         }]),
-        ...(this.notificationService.desktop ? [{
-          name: 'desktopUpdates',
-          label: `Updates (OrcheDev v${this.appVersion || '?'})`,
+        ...(this.notificationService.desktop ? [
+          {
+            name: 'autoCheckUpdates',
+            label: 'Check for updates automatically',
+            type: 'select',
+            value: s.autoCheckUpdates !== false ? 'on' : 'off',
+            options: [
+              { value: 'on', label: 'On (checks hourly and on focus, default)' },
+              { value: 'off', label: 'Off (manual checks only)' }
+            ],
+            help: 'When off, OrcheDev makes no network requests to GitHub on its own. You can still check manually.'
+          },
+          {
+            name: 'desktopUpdates',
+            label: `Updates (OrcheDev v${this.appVersion || '?'})`,
+            type: 'select',
+            value: 'idle',
+            options: [
+              { value: 'idle', label: `Installed: v${this.appVersion || '?'}` },
+              { value: 'check', label: 'Check for updates now' }
+            ],
+            help: 'OrcheDev also checks every hour and when you come back to it, and always asks before installing.'
+          }
+        ] : []),
+        {
+          name: 'externalIntegrations',
+          label: 'External system integrations (Gemini extension, temp files)',
           type: 'select',
-          value: 'idle',
+          value: 'keep',
           options: [
-            { value: 'idle', label: `Installed: v${this.appVersion || '?'}` },
-            { value: 'check', label: 'Check for updates now' }
+            { value: 'keep', label: 'Installed (active)' },
+            { value: 'remove', label: 'Remove external integrations now' }
           ],
-          help: 'OrcheDev also checks every hour and when you come back to it, and always asks before installing.'
-        }] : [])
+          help: 'Cleans the Gemini extension (~/.gemini/extensions/orchedev-workbench) and temporary session files. Re-created automatically when terminals start.'
+        },
+        {
+          name: 'privacy',
+          label: 'Privacy',
+          type: 'select',
+          value: 'none',
+          options: [
+            { value: 'none', label: 'No telemetry. Only the update check talks to GitHub.' },
+            { value: 'showNotice', label: 'Show the privacy notice again' },
+            { value: 'privacy', label: 'Open the privacy policy' },
+            { value: 'codeSigning', label: 'Open the code signing policy' },
+            { value: 'license', label: 'Open the license' },
+            { value: 'notice', label: 'Open the NOTICE file' }
+          ],
+          help: 'Pages open in your browser after you save.'
+        }
       ]
     });
     if (!values) return;
@@ -453,6 +498,38 @@ class WorkbenchApp {
         this.activityView.toast(`Update check error: ${err.message}`, 'error');
       }
     }
+    if (values.externalIntegrations === 'remove'
+      && await dialogService.confirm({
+        title: 'Remove OrcheDev integrations?',
+        message: 'This removes the OrcheDev Gemini extension (~/.gemini/extensions/orchedev-workbench) and OrcheDev temp files. Files a running OrcheDev still uses are kept. OrcheDev adds them again the next time it starts a terminal.',
+        confirmText: 'Remove'
+      })) {
+      try {
+        const remRes = await fetch('/api/integrations/remove', {
+          method: 'POST',
+          headers: { 'X-Session-Token': this.token }
+        });
+        const remData = await remRes.json();
+        if (remData.ok) {
+          this.activityView.toast(`Removed ${remData.removed?.length || 0} external integration item(s)`, 'info');
+        } else {
+          this.activityView.toast(`Cleanup failed: ${remData.error}`, 'error');
+        }
+      } catch (err) {
+        this.activityView.toast(`Cleanup error: ${err.message}`, 'error');
+      }
+    }
+    if (values.privacy === 'showNotice') {
+      this._maybeShowFirstRunNotice({ force: true });
+    } else if (values.privacy && values.privacy !== 'none') {
+      try {
+        await fetch('/api/open-link', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+          body: JSON.stringify({ id: values.privacy })
+        });
+      } catch {}
+    }
     if (values.notifyApprovals !== undefined) {
       this.notificationService.setEnabled(values.notifyApprovals === 'on');
     }
@@ -462,6 +539,7 @@ class WorkbenchApp {
         headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
         body: JSON.stringify({
           agentApproval: values.agentApproval,
+          ...(values.autoCheckUpdates !== undefined ? { autoCheckUpdates: values.autoCheckUpdates === 'on' } : {}),
           ...(values.keepAwake !== undefined ? { keepAwake: values.keepAwake === 'on' } : {}),
           ...(String(values.geminiDailyLimit || '').trim() ? { geminiDailyLimit: Number(String(values.geminiDailyLimit).trim()) } : {}),
           ...(String(values.maxRamPct || '').trim() ? { maxRamPct: Number(String(values.maxRamPct).trim()) } : {}),
@@ -477,6 +555,55 @@ class WorkbenchApp {
       this.activityView.toast('Settings saved', 'success');
     } catch (err) {
       this.activityView.toast(`Settings not saved: ${err.message}`, 'error');
+    }
+  }
+
+  async _maybeShowFirstRunNotice({ force = false } = {}) {
+    // BUG-028: desktop app only, once. Stored on the server, not in localStorage: the desktop
+    // server listens on a new port each launch, so the page's origin (and its storage) changes.
+    if (!force && !this.notificationService?.desktop) return;
+    let current = null;
+    try {
+      const r = await fetch('/api/settings', { headers: { 'X-Session-Token': this.token } });
+      if (r.ok) current = await r.json();
+    } catch {}
+    if (!current) return;
+    if (!force && current.privacyNoticeAcknowledged === true) return;
+
+    const values = await dialogService.form({
+      title: 'Welcome to OrcheDev — Privacy & System Changes',
+      icon: 'shield',
+      confirmText: 'Get Started',
+      cancelText: 'Later',
+      message: 'OrcheDev has no telemetry, analytics or accounts. The only network request it makes by itself is the update check to github.com, which you can turn off below or in Settings.\n\n'
+        + 'On this computer it adds a small Gemini extension (~/.gemini/extensions/orchedev-workbench) while Gemini terminals run, keeps copies of agent conversations in a .workbench_cli_sessions folder in each project, and asks the system not to sleep while agents work (switchable in Settings).\n\n'
+        + 'Privacy policy: https://orchedev.com/privacy.html',
+      fields: [
+        {
+          name: 'autoCheckUpdates',
+          label: 'Check for updates automatically',
+          type: 'select',
+          value: current.autoCheckUpdates === false ? 'off' : 'on',
+          options: [
+            { value: 'on', label: 'On (checks hourly and on focus, recommended)' },
+            { value: 'off', label: 'Off (manual checks only)' }
+          ],
+          help: 'You can change this at any time in Settings.'
+        }
+      ]
+    });
+
+    if (values) {
+      try {
+        await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+          body: JSON.stringify({
+            privacyNoticeAcknowledged: true,
+            autoCheckUpdates: values.autoCheckUpdates !== 'off'
+          })
+        });
+      } catch {}
     }
   }
 
@@ -923,19 +1050,36 @@ class WorkbenchApp {
   }
 
   _setSleepModeUi(enabled) {
+    if (typeof enabled === 'boolean') {
+      this._sleepModeEnabled = enabled;
+    }
+    const isEnabled = !!this._sleepModeEnabled;
     const btn = document.getElementById('btn-gemini-sleep-mode');
     if (!btn) return;
-    btn.classList.toggle('active', !!enabled);
-    btn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    btn.classList.toggle('active', isEnabled);
+    btn.setAttribute('aria-pressed', isEnabled ? 'true' : 'false');
     const label = document.getElementById('sleep-mode-label');
-    if (label) label.textContent = `Sleep Mode: ${enabled ? 'ON' : 'OFF'}`;
-    btn.title = enabled
-      ? 'Sleep Mode is ON. Gemini approves everything (YOLO) while Sleep Mode is on. OrcheDev still blocks .env/key/pem files, SSH keys, the .git folder, edits outside the workspace and destructive commands (rm -rf, del /s, format, git push --force, curl | sh). Click to turn off.'
+    const hasRejectedGuards = Object.values(this.terminalView?.statuses || {}).some(
+      (s) => s && s.integration === 'gemini' && s.policyRejected
+    );
+    btn.classList.toggle('guards-degraded', isEnabled && hasRejectedGuards);
+    if (label) {
+      if (isEnabled && hasRejectedGuards) {
+        label.textContent = 'Sleep Mode: ON (guards degraded)';
+      } else {
+        label.textContent = `Sleep Mode: ${isEnabled ? 'ON' : 'OFF'}`;
+      }
+    }
+    btn.title = isEnabled
+      ? (hasRejectedGuards
+          ? 'Sleep Mode is ON, but some safety rules were rejected by Gemini. Guards are degraded! Click to turn off.'
+          : 'Sleep Mode is ON. Gemini approves everything (YOLO) while Sleep Mode is on. OrcheDev still blocks .env/key/pem files, SSH keys, the .git folder, edits outside the workspace and destructive commands (rm -rf, del /s, format, git push --force, curl | sh). Click to turn off.')
       : 'Sleep Mode is OFF. Turn it on for unattended work: Gemini approves everything (YOLO) while Sleep Mode is on.';
   }
 }
 
 window.addEventListener('DOMContentLoaded', () => {
   const app = new WorkbenchApp();
+  window.workbenchApp = app;
   app.start();
 });

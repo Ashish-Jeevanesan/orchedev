@@ -47,6 +47,23 @@ if (!PORT || !TOKEN) {
 
 const COORDINATOR_BASE = `http://127.0.0.1:${PORT}`;
 
+// BUG-027: set when the first registration finds nothing listening on PORT, i.e. this bridge
+// was started from a leftover Gemini extension while OrcheDev isn't running. The bridge then
+// stays connected but quiet: no tools, no heartbeat, no stderr. Exiting instead would make
+// Gemini report a failed MCP server.
+let orphaned = false;
+
+/** True when fetch failed because nothing accepts connections on the coordinator port. */
+function isConnectionRefused(err) {
+  let e = err;
+  for (let i = 0; e && i < 5; i++) {
+    if (e.code === 'ECONNREFUSED') return true;
+    if (Array.isArray(e.errors) && e.errors.some((x) => x && x.code === 'ECONNREFUSED')) return true;
+    e = e.cause;
+  }
+  return false;
+}
+
 // Helper for authenticated HTTP requests to Workbench Coordinator
 async function coordinatorFetch(endpoint, method = 'GET', body = null) {
   const url = `${COORDINATOR_BASE}${endpoint}`;
@@ -97,6 +114,7 @@ const mcpServer = new Server(
 // ──────────────────────────────────────────────────────────────────────────
 
 mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
+  if (orphaned) return { tools: [] };
   console.error(`[MCP Bridge ${AGENT_ID}] ListToolsRequest received.`);
   const tools = [
     {
@@ -340,6 +358,9 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
 
 mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: toolArgs } = request.params;
+  if (orphaned) {
+    return { content: [{ type: 'text', text: 'OrcheDev is not running.' }], isError: true };
+  }
 
   try {
     if (name === 'discover_peers') {
@@ -708,23 +729,28 @@ async function sendHeartbeat() {
 }
 
 async function startBridge() {
-  console.error(`[MCP Bridge ${AGENT_ID}] Initializing MCP server for ${AGENT_ID}...`);
-
   // 1. Initial registration with Workbench Coordinator
   try {
     await registerWithCoordinator();
   } catch (err) {
-    console.error(`[MCP Bridge ${AGENT_ID}] Initial registration warning: ${err.message}`);
+    if (isConnectionRefused(err)) {
+      orphaned = true; // BUG-027: stale extension, OrcheDev not running
+    } else {
+      console.error(`[MCP Bridge ${AGENT_ID}] Initializing MCP server for ${AGENT_ID}...`);
+      console.error(`[MCP Bridge ${AGENT_ID}] Initial registration warning: ${err.message}`);
+    }
   }
 
   // 2. Start heartbeat timer (cadence: 10s)
-  heartbeatInterval = setInterval(sendHeartbeat, 10000);
-  heartbeatInterval.unref();
+  if (!orphaned) {
+    heartbeatInterval = setInterval(sendHeartbeat, 10000);
+    heartbeatInterval.unref();
+  }
 
   // 3. Connect stdio transport
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
-  console.error(`[MCP Bridge ${AGENT_ID}] MCP stdio transport connected and listening.`);
+  if (!orphaned) console.error(`[MCP Bridge ${AGENT_ID}] MCP stdio transport connected and listening.`);
 }
 
 async function shutdownBridge() {

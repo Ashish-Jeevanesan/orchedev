@@ -1604,6 +1604,47 @@ body.is-resizing .term-instance-container {
   line-height: 1;
 }
 
+/* BUG-025: one-time shift-select hint in full-screen mouse-tracking terminals */
+.term-shift-select-hint {
+  position: absolute;
+  top: 12px;
+  right: 20px;
+  z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text, #ffffff);
+  background: var(--bg-surface-elevated, var(--bg-secondary, #252836));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
+  border-radius: var(--radius-sm, 6px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  pointer-events: auto;
+  user-select: none;
+  backdrop-filter: blur(8px);
+}
+
+.term-shift-select-hint strong {
+  color: var(--accent, #0a84ff);
+}
+
+.term-shift-select-hint .hint-close {
+  background: none;
+  border: none;
+  color: var(--text-muted, #8e8e93);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.term-shift-select-hint .hint-close:hover {
+  color: var(--text, #ffffff);
+}
+
 /* ───────────────────────────── Welcome Panel (Blank State) ───────────────────────────── */
 .workspace-welcome-panel {
   display: flex;

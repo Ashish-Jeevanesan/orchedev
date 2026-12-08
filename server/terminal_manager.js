@@ -18,12 +18,18 @@ import { TERMINAL_STATES } from './intercom_service.js';
 
 // Gemini CLI's RELAUNCH_EXIT_CODE (bundle chunk, 0.72): "start me again" for its relaunch parent.
 const GEMINI_RELAUNCH_EXIT_CODE = 199;
+// BUG-026: how long, and how much, startup output is scanned for Gemini "Policy file error" lines.
+const GEMINI_POLICY_SCAN_MS = 60 * 1000;
+const GEMINI_POLICY_SCAN_BYTES = 256 * 1024;
+const GEMINI_POLICY_SETTLE_MS = 1000;
+const GEMINI_POLICY_FILE_NAME = 'orchedev_gemini_guard_policy.toml';
 import {
   TerminalProfileStore,
   PRIMARY_TERMINALS,
   AGENT_INTEGRATIONS,
   resolveCommand,
   effectiveCommand,
+  parseNpmCmdShim,
   slugify
 } from './terminal_profiles.js';
 import { fileURLToPath as __toPath } from 'url';
@@ -40,6 +46,22 @@ export function stripAnsi(str) {
     .replace(/\x1b[@-Z\\-_]/g, '')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
 }
+
+/**
+ * BUG-026: find Gemini's "Policy file error in orchedev_gemini_guard_policy.toml" blocks in raw
+ * terminal output. ANSI codes are stripped and whitespace collapsed first, because Gemini's
+ * TUI re-wraps lines. Returns the rejected patterns once each, in the order they appear.
+ */
+export function scanGeminiPolicyOutput(raw) {
+  const text = stripAnsi(raw);
+  const rejected = text.replace(/\s+/g, ' ').includes(`Policy file error in ${GEMINI_POLICY_FILE_NAME}`);
+  if (!rejected) return { rejected: false, patterns: [] };
+  const patterns = [...text.matchAll(/Pattern:[ \t]*([^\r\n]+?)(?=[ \t]*(?:[\r\n]|Suggestion:|$))/g)]
+    .map((m) => m[1].trim())
+    .filter(Boolean);
+  return { rejected: true, patterns: [...new Set(patterns)] };
+}
+
 export const MAX_TERMINAL_INSTANCES = 16;
 const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -117,6 +139,8 @@ export class TerminalManager {
     this._instanceCreatedListeners = new Set();
     this._anyOutputListeners = new Set();
     this._resumeFailureListeners = new Set();
+    this._policyRejectedListeners = new Set();
+    this._cachedGeminiVersions = new Map();
     this._geminiServerNamesWritten = new Set();
     // BUG-020: entries of another OrcheDev server that this one overwrote in the shared Gemini
     // extension (serverName -> entry). Put back on cleanup instead of deleting the extension.
@@ -396,6 +420,55 @@ export class TerminalManager {
     if (typeof listener === 'function') {
       this._resumeFailureListeners.add(listener);
     }
+  }
+
+  onPolicyRejected(listener) {
+    if (typeof listener === 'function') {
+      this._policyRejectedListeners.add(listener);
+    }
+  }
+
+  resolveGeminiVersion(resolvedPath, command = 'gemini') {
+    if (!resolvedPath) return 'unknown';
+    if (this._cachedGeminiVersions.has(resolvedPath)) {
+      return this._cachedGeminiVersions.get(resolvedPath);
+    }
+    let jsPath = resolvedPath;
+    if (/\.(cmd|bat)$/i.test(resolvedPath)) {
+      const parsed = parseNpmCmdShim(resolvedPath);
+      if (parsed) jsPath = parsed;
+    }
+    // Walk up looking for package.json whose name is "@google/gemini-cli"
+    let cur = path.dirname(jsPath);
+    for (let i = 0; i < 5; i++) {
+      const pkgPath = path.join(cur, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+          if (pkg.name === '@google/gemini-cli' && pkg.version) {
+            this._cachedGeminiVersions.set(resolvedPath, pkg.version);
+            return pkg.version;
+          }
+        } catch {}
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    // Fallback: <dir of shim>/node_modules/@google/gemini-cli/package.json
+    const fallbackPkg = path.join(path.dirname(resolvedPath), 'node_modules', '@google', 'gemini-cli', 'package.json');
+    if (fs.existsSync(fallbackPkg)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(fallbackPkg, 'utf8'));
+        if (pkg.version) {
+          this._cachedGeminiVersions.set(resolvedPath, pkg.version);
+          return pkg.version;
+        }
+      } catch {}
+    }
+    // No `gemini --version` fallback: a synchronous child process would stall the server at launch.
+    this._cachedGeminiVersions.set(resolvedPath, 'unknown');
+    return 'unknown';
   }
 
   // True if no PTY output has been received for this terminal in the last quietMs.
@@ -684,7 +757,16 @@ export class TerminalManager {
   _writeGeminiPolicy() {
     const policyPath = this._geminiPolicyPath();
     try {
-      fs.writeFileSync(policyPath, buildGeminiGuardPolicy(), 'utf8');
+      const policyContent = buildGeminiGuardPolicy({
+        onInvalid: ({ name, error, pattern }) => {
+          logger.error('TERMINAL:GEMINI_POLICY_INVALID', `Gemini guard rule '${name}' is invalid: ${error}`, {
+            rule: name,
+            error,
+            pattern
+          });
+        }
+      });
+      fs.writeFileSync(policyPath, policyContent, 'utf8');
       this.generatedFiles.add(policyPath);
       return policyPath;
     } catch (err) {
@@ -1241,7 +1323,9 @@ export class TerminalManager {
       args,
       env,
       approvalMode,
-      name: `${id}-interactive`
+      name: `${id}-interactive`,
+      resolvedPath: spec.resolvedPath,
+      command
     };
   }
 
@@ -1530,6 +1614,10 @@ export class TerminalManager {
     this._hibernating.delete(id);
     this._idleSince.delete(id);
 
+    const geminiVersion = inst.integration === 'gemini'
+      ? this.resolveGeminiVersion(config.resolvedPath, config.command)
+      : null;
+
     const terminalRecord = {
       id,
       instanceId,
@@ -1544,6 +1632,11 @@ export class TerminalManager {
       // BUG-021: the heap limit this launch actually got (null = none), for the out-of-memory message.
       heapCapMb: (() => { const a = (config.args || []).find((x) => /^--max-old-space-size=\d+$/.test(x)); return a ? Number(a.split('=')[1]) : null; })(),
       outOfMemory: false,
+      geminiVersion,
+      policyRejected: false,
+      rejectedPatterns: [],
+      _policyScanActive: (inst.integration === 'gemini'),
+      _policyScanBuffer: '',
       isHibernating: false,
       cwd: targetCwd,
       status: 'RUNNING',
@@ -1580,6 +1673,46 @@ export class TerminalManager {
 
       // 3. Feed the debounced quiet-output watch (approval-prompt detection, idle checks)
       this._feedOutputWatch(id, data);
+
+      // 4. BUG-026: scan startup output for Gemini policy errors (first 60 s or first 256 KB, whichever comes first)
+      if (terminalRecord._policyScanActive) {
+        if (Date.now() - terminalRecord.startTime > GEMINI_POLICY_SCAN_MS
+            || terminalRecord._policyScanBuffer.length + data.length > GEMINI_POLICY_SCAN_BYTES) {
+          terminalRecord._policyScanActive = false;
+          terminalRecord._policyScanBuffer = '';
+        } else {
+          terminalRecord._policyScanBuffer += data;
+          // Gemini prints one block per rejected rule, several times over. On the first match,
+          // wait a moment so the rest of the blocks arrive, then report every pattern once.
+          if (!terminalRecord._policySettleTimer && scanGeminiPolicyOutput(terminalRecord._policyScanBuffer).rejected) {
+            terminalRecord._policySettleTimer = setTimeout(() => {
+              const scan = scanGeminiPolicyOutput(terminalRecord._policyScanBuffer);
+              terminalRecord._policyScanActive = false;
+              terminalRecord._policyScanBuffer = '';
+              terminalRecord.policyRejected = true;
+              terminalRecord.rejectedPatterns = scan.patterns;
+
+            logger.warn('TERMINAL:GEMINI_POLICY_REJECTED', `Gemini rejected guard policy rules: ${terminalRecord.rejectedPatterns.join(', ')}`, {
+              terminalId: id,
+              patterns: terminalRecord.rejectedPatterns,
+              version: terminalRecord.geminiVersion
+            });
+
+            for (const fn of this._policyRejectedListeners) {
+              try {
+                fn({
+                  id,
+                  name: terminalRecord.label || id,
+                  patterns: terminalRecord.rejectedPatterns,
+                  version: terminalRecord.geminiVersion
+                });
+              } catch (e) {}
+            }
+            }, GEMINI_POLICY_SETTLE_MS);
+            terminalRecord._policySettleTimer.unref?.();
+          }
+        }
+      }
     });
 
     ptyProcess.onExit(({ exitCode, signal }) => {
@@ -1592,6 +1725,20 @@ export class TerminalManager {
       pid: ptyProcess.pid,
       cwd: targetCwd
     });
+
+    if (inst.integration === 'gemini') {
+      logger.info('TERMINAL:GEMINI_VERSION', `Starting Gemini CLI terminal '${id}' (version: ${terminalRecord.geminiVersion})`, {
+        terminalId: id,
+        version: terminalRecord.geminiVersion,
+        resolvedPath: config.resolvedPath
+      });
+      setTimeout(() => {
+        if (terminalRecord._policyScanActive) {
+          terminalRecord._policyScanActive = false;
+          terminalRecord._policyScanBuffer = '';
+        }
+      }, GEMINI_POLICY_SCAN_MS).unref?.();
+    }
 
     return terminalRecord;
   }
@@ -2030,6 +2177,9 @@ export class TerminalManager {
         cliSessionId: null,
         memory: null,
         outOfMemory: oom,
+        policyRejected: false,
+        rejectedPatterns: [],
+        geminiVersion: null,
         ...this._instanceMeta(id)
       };
     }
@@ -2047,6 +2197,9 @@ export class TerminalManager {
       approvalMode: term.approvalMode || null,
       memory: hib ? null : mem,
       outOfMemory: oom || !!term.outOfMemory,
+      policyRejected: !!term.policyRejected,
+      rejectedPatterns: term.rejectedPatterns || [],
+      geminiVersion: term.geminiVersion || null,
       ...this._instanceMeta(id)
     };
   }

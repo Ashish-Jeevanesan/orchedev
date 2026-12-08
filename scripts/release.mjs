@@ -30,10 +30,13 @@ if (!spec) {
 }
 
 // Offline suites only: the live-model suites need signed-in CLIs and API projects.
+const LAST_VERIFIED_GEMINI_VERSION = '0.72.1';
 const TEST_GATE = [
   // BUG-023: a syntax error in any browser module leaves the UI stuck on "Loading workspace…"
   'node tests/test_frontend_syntax.js',
   'node tests/test_ui_smoke.js',
+  'node tests/test_installer_assets.js',
+  'node tests/test_duration_format.js',
   'node tests/test_plug_and_play_terminals.js',
   'node tests/test_work_queue.js',
   'node tests/test_activity_usage.js',
@@ -43,6 +46,14 @@ const TEST_GATE = [
   'node tests/test_claude_hook_shells.js',
   'node tests/test_hibernate.js',
   'node tests/test_terminal_memory.js',
+  'node tests/test_gemini_policy_load.js',
+  'node tests/test_terminal_clipboard.js',
+  'node tests/test_stale_cleanup.js',
+  'node tests/test_installer_hooks.js',
+  'node tests/test_integrations_cleanup.js',
+  'node tests/test_mcp_bridge_orphan.js',
+  'node tests/test_update_settings.js',
+  'node tests/test_ui_prefs.js',
   ...(fs.existsSync('tests/test_workspaces.js') ? ['node tests/test_workspaces.js'] : []),
 ];
 
@@ -106,6 +117,19 @@ console.log(commits.length ? commits.map(c => '  • ' + c).join('\n') : '  (non
 console.log('\nRelease notes (CHANGELOG.md):');
 console.log(notes ? notes.split('\n').map(l => '  ' + l).join('\n') : '  (missing)');
 console.log(`\nAuto-update: ${await updaterStatus()}`);
+
+// Gemini guard verification drift check (BUG-026)
+let installedGeminiVersion = null;
+try {
+  const vOut = execSync('gemini --version', { encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'ignore'] }).trim();
+  const m = vOut.match(/\d+\.\d+\.\d+/);
+  if (m) installedGeminiVersion = m[0];
+} catch {}
+if (installedGeminiVersion && installedGeminiVersion !== LAST_VERIFIED_GEMINI_VERSION) {
+  console.log(`\n⚠ WARNING: Gemini CLI version drift! Installed: ${installedGeminiVersion}, guards last verified on: ${LAST_VERIFIED_GEMINI_VERSION}.`);
+  console.log(`  Verify guards against ${installedGeminiVersion} before releasing (node tests/test_gemini_policy_load.js).`);
+}
+
 if (!commits.length) problems.push(`No commits since ${lastTag}; nothing to release.`);
 
 if (problems.length) {

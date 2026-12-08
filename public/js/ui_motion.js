@@ -4,6 +4,8 @@
 //  - 1:1 pane resizing with pointer capture, rubber-banding past limits, and velocity hand-off
 //  - layered sheets that materialize in and mirror their path out
 
+import { uiPrefs } from './ui_prefs.js';
+
 export const prefersReducedMotion = () =>
   typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -147,7 +149,7 @@ const STORE_KEY = 'orchedev.layout.v1';
 
 function loadLayout() {
   try {
-    return JSON.parse(localStorage.getItem(STORE_KEY) || '{}') || {};
+    return JSON.parse(uiPrefs.getItem(STORE_KEY) || '{}') || {};
   } catch (e) {
     return {};
   }
@@ -155,7 +157,7 @@ function loadLayout() {
 
 function saveLayout(data) {
   try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(data));
+    uiPrefs.setItem(STORE_KEY, JSON.stringify(data));
   } catch (e) {}
 }
 

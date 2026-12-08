@@ -59,6 +59,31 @@ for (const item of COPY) {
 execSync('npm ci --omit=dev --no-audit --no-fund', { cwd: STAGE, stdio: 'inherit' });
 fs.rmSync(path.join(STAGE, 'package-lock.json'), { force: true });
 
+// 2b. Shipped file manifest (BUG-024: stale file cleanup on updates)
+const manifestFiles = [];
+const collectFiles = (rel) => {
+  const full = path.join(STAGE, rel);
+  const st = fs.lstatSync(full);
+  if (st.isDirectory()) {
+    for (const c of fs.readdirSync(full)) {
+      collectFiles(path.join(rel, c));
+    }
+  } else {
+    manifestFiles.push(rel.replace(/\\/g, '/'));
+  }
+};
+for (const item of fs.readdirSync(STAGE)) {
+  collectFiles(item);
+}
+manifestFiles.push('.manifest.json');
+const manifest = {
+  version: JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version,
+  generatedAt: new Date().toISOString(),
+  files: manifestFiles.sort()
+};
+fs.writeFileSync(path.join(STAGE, '.manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+console.log(`[prepare] generated .manifest.json with ${manifestFiles.length} files`);
+
 // 3. Node runtime sidecar (Tauri expects binaries/node-<triple>[.exe])
 fs.mkdirSync(BIN_DIR, { recursive: true });
 for (const f of fs.readdirSync(BIN_DIR)) {

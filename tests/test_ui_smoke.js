@@ -151,9 +151,93 @@ async function main() {
     assert(errors.length === 0, 'no uncaught exceptions or console errors while the app starts', errors.slice(0, 5).join('\n         '));
     assert(state && !/Loading workspace/i.test(state.path), 'header got past "Loading workspace…"', `header: "${state && state.path}"`);
     assert(state && state.welcome, 'the workspace start panel is shown (blank start)');
+
+    // BUG-028: the browser (npm start) build shows no first-run notice.
+    const noticeOpen = `[...document.querySelectorAll('.modal-dialog')].some((t) => t.offsetParent !== null && /Privacy/.test(t.textContent) && !!t.querySelector('[data-name=autoCheckUpdates]'))`;
+    assert(!(await cdp.eval(noticeOpen)), 'browser mode: no first-run notice');
+
+    // BUG-028: desktop mode. The server reads ORCHEDEV_DESKTOP per request; reload the page.
+    process.env.ORCHEDEV_DESKTOP = '1';
+    const waitFor = async (expr, ms = 10000) => {
+      const until = Date.now() + ms;
+      while (Date.now() < until) { if (await cdp.eval(expr)) return true; await sleep(200); }
+      return false;
+    };
+    await cdp.send('Page.reload', { ignoreCache: true });
+    assert(await waitFor(noticeOpen), 'desktop, fresh data folder: the first-run notice appears with the update toggle');
+    const noticeText = await cdp.eval(`[...document.querySelectorAll('.modal-dialog')].find((t) => t.offsetParent !== null && /Privacy/.test(t.textContent)).textContent`);
+    assert(/github\.com/.test(noticeText) && /orchedev-workbench/.test(noticeText) && /\.workbench_cli_sessions/.test(noticeText) && /privacy\.html/.test(noticeText),
+      'the notice discloses the update check, the Gemini extension, session copies and the privacy policy');
+
+    // Turn auto-check off in the notice and acknowledge.
+    await cdp.eval(`(() => { const sel = [...document.querySelectorAll('.modal-dialog [data-name=autoCheckUpdates]')].find((x) => x.offsetParent !== null); sel.value = 'off'; sel.dispatchEvent(new Event('change', { bubbles: true })); document.getElementById('btn-dialog-confirm').click(); })()`);
+    await sleep(800);
+    const after = await (await fetch(`http://127.0.0.1:${port}/api/settings`, { headers: { 'X-Session-Token': sessionToken } })).json();
+    assert(after.privacyNoticeAcknowledged === true && after.autoCheckUpdates === false,
+      'acknowledging stores the flag and the toggle on the server', JSON.stringify({ a: after.privacyNoticeAcknowledged, u: after.autoCheckUpdates }));
+
+    // Reload with storage cleared (a new desktop launch is a new origin): no notice again.
+    await cdp.eval(`(() => { localStorage.clear(); return true; })()`);
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await sleep(500);
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/#token=${sessionToken}` });
+    await waitFor(`!!document.getElementById('btn-settings') || document.readyState === 'complete'`);
+    await sleep(2500);
+    assert(!(await cdp.eval(noticeOpen)), 'after a reload with empty storage the notice does not come back');
+
+    // Settings: the toggle keeps its state, and the integrations and privacy fields exist.
+    await cdp.eval(`(() => { window.workbenchApp.openSettings(); return true; })()`);
+    await waitFor(`[...document.querySelectorAll('.modal-dialog [data-name=privacy]')].some((x) => x.offsetParent !== null)`);
+    const fields = JSON.parse(await cdp.eval(`JSON.stringify((() => {
+      const q = (n) => [...document.querySelectorAll('.modal-dialog [data-name=' + n + ']')].find((x) => x.offsetParent !== null);
+      return { auto: q('autoCheckUpdates') && q('autoCheckUpdates').value, ext: !!q('externalIntegrations'),
+        privacy: q('privacy') ? [...q('privacy').options].map((o) => o.value) : [] };
+    })())`));
+    assert(fields.auto === 'off', 'Settings shows "Check for updates automatically" as Off after the reload', JSON.stringify(fields));
+    assert(fields.ext, 'Settings has the "Remove external integrations" option');
+    assert(['showNotice', 'privacy', 'codeSigning', 'license', 'notice'].every((v) => fields.privacy.includes(v)),
+      'Settings -> Privacy offers the notice again and the four policy links', JSON.stringify(fields.privacy));
+    await cdp.eval(`(() => { document.getElementById('btn-dialog-cancel')?.click(); return true; })()`);
+    await sleep(200);
+    assert(errors.length === 0, 'no uncaught exceptions or console errors in desktop mode', errors.slice(0, 5).join(' | '));
+
+    // ── BUG-030: UI Preferences Persistence Across Dynamic Origins ──────────
+    console.log('\n[BUG-030] Dynamic origin preference persistence across port changes');
+    // Set theme to light and save custom layout
+    await cdp.eval(`(() => {
+      window.workbenchApp.themeService.set('light');
+      window.workbenchApp.layout.panes.sidebar.width = 333;
+      window.workbenchApp.layout._persist();
+      return true;
+    })()`);
+    await sleep(600); // Wait for debounced write to reach server SQLite
+
+    // Shut down server 1
+    await server.shutdown();
+
+    // Start server 2 on a NEW port with the same database
+    const server2 = new WorkbenchServer({ cwd: work, port: 0, homeDir, blankStart: false, dbPath: path.join(work, 'smoke.db') });
+    const { port: port2, sessionToken: token2 } = await server2.start();
+    assert(port2 !== port, `New server instance bound to different port (${port2} vs ${port})`);
+
+    // Clear localStorage in browser to simulate brand-new origin on the new port
+    await cdp.eval(`(() => { localStorage.clear(); return true; })()`);
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port2}/#token=${token2}` });
+    await waitFor(`document.readyState === 'complete'`);
+    await sleep(800);
+
+    const injectedTheme = await cdp.eval(`document.documentElement.dataset.theme`);
+    assert(injectedTheme === 'light', `Server injected light theme before paint on new port (got: "${injectedTheme}")`);
+
+    const restoredLayout = await cdp.eval(`window.workbenchApp.layout.saved`);
+    assert(restoredLayout && restoredLayout.sidebar && restoredLayout.sidebar.width === 333,
+      `Custom sidebar width 333px restored across port change without localStorage`, JSON.stringify(restoredLayout));
+
+    await server2.shutdown();
   } catch (e) {
     assert(false, `UI smoke run completed`, e.message);
   } finally {
+    delete process.env.ORCHEDEV_DESKTOP;
     if (cdp) cdp.close();
     if (proc) { try { proc.kill(); } catch (e) {} }
     await sleep(500);

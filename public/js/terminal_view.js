@@ -4,6 +4,7 @@
 
 import { dialogService } from './dialog_service.js';
 import { getIcon } from './icons.js';
+import { uiPrefs } from './ui_prefs.js';
 
 const PRIMARY_IDS = ['claude', 'gemini'];
 
@@ -48,6 +49,7 @@ export class TerminalViewController {
     this.autoRunToggle = document.getElementById('auto-run-toggle');
     this.tabsEl = document.getElementById('terminal-tabs');
     this.wrapperEl = document.getElementById('terminal-wrapper');
+    this._shiftHintEl = null;
 
     this._bindControls();
   }
@@ -130,6 +132,65 @@ export class TerminalViewController {
     if (typeof this.onToast === 'function') this.onToast(msg, type);
   }
 
+  _writeClipboard(text) {
+    if (!text) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).catch(() => {
+        this._fallbackCopyText(text);
+      });
+      return;
+    }
+    this._fallbackCopyText(text);
+  }
+
+  _fallbackCopyText(text) {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      textarea.style.pointerEvents = 'none';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    } catch (e) {}
+  }
+
+  _maybeShowShiftSelectHint() {
+    if (uiPrefs.getItem('orchedev.hint.shiftSelect')) return;
+    if (this._shiftHintEl) return;
+
+    const isMac = typeof navigator !== 'undefined'
+      && /Mac|iPhone|iPod|iPad/i.test(navigator.platform || navigator.userAgent);
+    const modName = isMac ? 'Option' : 'Shift';
+    const copyKey = isMac ? 'Cmd+C' : 'Ctrl+C';
+
+    const el = document.createElement('div');
+    el.id = 'term-shift-select-hint';
+    el.className = 'term-shift-select-hint';
+    el.setAttribute('role', 'status');
+    el.innerHTML = `<span>Hold <strong>${modName}</strong> and drag to select text; <strong>${copyKey}</strong> copies</span><button class="hint-close" title="Dismiss" aria-label="Dismiss">✕</button>`;
+
+    el.querySelector('.hint-close').addEventListener('click', () => {
+      this._dismissShiftSelectHint();
+    });
+
+    if (this.wrapperEl) {
+      this.wrapperEl.appendChild(el);
+      this._shiftHintEl = el;
+    }
+  }
+
+  _dismissShiftSelectHint() {
+    try { uiPrefs.setItem('orchedev.hint.shiftSelect', 'true'); } catch (e) {}
+    if (this._shiftHintEl) {
+      this._shiftHintEl.remove();
+      this._shiftHintEl = null;
+    }
+  }
+
   _initTerminal(id) {
     const sess = this.sessions[id];
     const container = document.getElementById(sess.containerId);
@@ -141,6 +202,7 @@ export class TerminalViewController {
       lineHeight: 1.12,
       fontFamily: '"Cascadia Code", "Cascadia Mono", Consolas, "JetBrains Mono", monospace',
       scrollOnUserInput: true,
+      macOptionClickForcesSelection: true,
       theme: {
         background: '#0d0f14',
         foreground: '#e5e5ea',
@@ -193,6 +255,32 @@ export class TerminalViewController {
       }
     }, { passive: true });
 
+    const isMac = typeof navigator !== 'undefined'
+      && /Mac|iPhone|iPod|iPad/i.test(navigator.platform || navigator.userAgent);
+
+    // BUG-025: one-time Shift+drag hint. Capture phase so the listener never depends on xterm letting
+    // mousedown bubble (it does today, xterm 6.0; test_terminal_clipboard.js (h) uses real mouse input).
+    container.addEventListener('mousedown', (e) => {
+      const mouseTracking = term.modes && term.modes.mouseTrackingMode !== 'none';
+      if (mouseTracking) {
+        const forceModifier = isMac ? e.altKey : e.shiftKey;
+        if (!forceModifier) {
+          this._maybeShowShiftSelectHint();
+        } else {
+          this._dismissShiftSelectHint();
+        }
+      }
+    }, true);
+
+    term.onSelectionChange(() => {
+      if (term.hasSelection()) {
+        const mouseTracking = term.modes && term.modes.mouseTrackingMode !== 'none';
+        if (mouseTracking) {
+          this._dismissShiftSelectHint();
+        }
+      }
+    });
+
     term.attachCustomKeyEventHandler((e) => {
       // End / Shift+End jump to the latest output only while scrolled up; at the
       // bottom the key goes to the CLI as usual (end-of-line in prompts and shells).
@@ -201,6 +289,62 @@ export class TerminalViewController {
         this._scrollToBottomAndFollow(sess);
         return false;
       }
+
+      // Untouched: anything with altKey (Alt+V is Claude Code image paste; Ctrl+Alt = AltGr on international keyboards)
+      if (e.altKey) {
+        return true;
+      }
+
+      const cmdOrCtrl = isMac ? e.metaKey : e.ctrlKey;
+      const isC = e.key === 'c' || e.key === 'C';
+      const isV = e.key === 'v' || e.key === 'V';
+
+      // ── COPY ──
+      // Ctrl+Shift+C (Win/Linux) or Cmd+Shift+C (macOS)
+      if (cmdOrCtrl && e.shiftKey && isC) {
+        if (e.type === 'keydown') {
+          e.preventDefault();
+          if (term.hasSelection()) {
+            const text = term.getSelection();
+            this._writeClipboard(text);
+            term.clearSelection();
+          }
+        }
+        return false;
+      }
+
+      // Ctrl+C (Win/Linux) or Cmd+C (macOS)
+      if (cmdOrCtrl && !e.shiftKey && isC) {
+        if (term.hasSelection()) {
+          if (e.type === 'keydown') {
+            e.preventDefault();
+            const text = term.getSelection();
+            this._writeClipboard(text);
+            term.clearSelection();
+          }
+          return false;
+        }
+        // No selection:
+        // On macOS: Cmd+C with no selection should not pass to CLI
+        if (isMac) return false;
+        // On Windows/Linux: Ctrl+C with no selection returns true so ^C reaches the CLI (SIGINT)
+        return true;
+      }
+
+      // ── PASTE ──
+      // Ctrl+V or Ctrl+Shift+V (Win/Linux), Cmd+V or Cmd+Shift+V (macOS)
+      if (cmdOrCtrl && isV) {
+        if (e.type === 'keydown') {
+          // Paste while scrolled up: jump to bottom and follow
+          if (sess.follow === false || !this._isAtBottom(sess)) {
+            this._scrollToBottomAndFollow(sess);
+          }
+        }
+        // Returning false stops xterm's key handling without calling preventDefault.
+        // The browser fires a native "paste" event which xterm handles exactly once.
+        return false;
+      }
+
       return true;
     });
 
@@ -830,6 +974,7 @@ export class TerminalViewController {
 
       this._renderApprovalModeBadge(id, status);
       this._renderOutOfMemoryBadge(id, status);
+      this._renderPolicyRejectedBadge(id, status);
       this._renderHibernateBadge(id, status);
       this._renderTabActivity(id);
 
@@ -894,6 +1039,25 @@ export class TerminalViewController {
       if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
     }
     badge.hidden = !isOom;
+  }
+
+  /** Warning badge on a Gemini tab when guard rules were rejected by Gemini (BUG-026). */
+  _renderPolicyRejectedBadge(id, status) {
+    const tab = document.getElementById(`tab-${id}`);
+    if (!tab) return;
+    const isRejected = !!(status && status.policyRejected);
+    let badge = document.getElementById(`policy-rejected-badge-${id}`);
+    if (!badge) {
+      if (!isRejected) return;
+      badge = document.createElement('span');
+      badge.id = `policy-rejected-badge-${id}`;
+      badge.className = 'badge badge-xs badge-danger policy-rejected-badge';
+      badge.textContent = '! GUARDS';
+      badge.title = `Some OrcheDev safety rules were rejected by Gemini ${status.geminiVersion || ''}`.trim();
+      const close = tab.querySelector('.tab-close');
+      if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
+    }
+    badge.hidden = !isRejected;
   }
 
   /** "HIBERNATING" badge on a tab while that terminal is hibernating. */

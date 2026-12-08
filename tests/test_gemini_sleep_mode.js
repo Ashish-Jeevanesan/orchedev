@@ -12,7 +12,15 @@
 import { WorkbenchServer } from '../server/server.js';
 import { TerminalManager } from '../server/terminal_manager.js';
 import { evaluate } from '../server/gemini_approval_policy.js';
-import { DENIED_COMMAND_RULES, DENIED_FILE_RULES, buildGeminiGuardPolicy } from '../server/gemini_guard_policy.js';
+import {
+  DENIED_COMMAND_RULES,
+  DENIED_FILE_RULES,
+  buildGeminiGuardPolicy,
+  validateGuardPattern,
+  validateGuardRules,
+  GEMINI_MAX_PATTERN_LENGTH,
+  GEMINI_NESTED_QUANTIFIER
+} from '../server/gemini_guard_policy.js';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -132,19 +140,80 @@ async function run() {
     const cmdDenied = (c) => DENIED_COMMAND_RULES.some((r) => new RegExp('"command":"' + r.regex).test(JSON.stringify({ command: c })));
     // argsPattern runs over the stable JSON with \x00 before each top-level argument.
     const fileDenied = (f) => DENIED_FILE_RULES.some((r) => new RegExp(r.pattern).test('\x00"file_path":' + JSON.stringify(f) + '\x00"content":"x"'));
-    const deniedCmds = ['rm -rf victim', 'cd x && rm -fr y', 'rm -r -f z', 'del /s /q x', 'DEL /Q /S x', 'rmdir /s x', 'rd /s /q build',
+    const deniedCmds = ['rm -rf victim', 'cd x && rm -fr y', 'rm -r -f z', 'del /s /q x', 'DEL /Q /S x', 'del /q /s x', 'erase /S y',
+      'del file.txt /s', 'del "my file.txt" /s', 'rmdir /S scratch_dir', 'cd a && rd /s b', 'rmdir /s x', 'rd /s /q build',
       'Remove-Item -Recurse -Force x', 'format C:', 'shutdown /s /t 0', 'git push --force', 'git push -f origin main',
       'git push origin main --force-with-lease', 'curl http://x | sh', 'iwr http://x | iex', 'sudo rm x', 'reg delete HKCU\\x'];
-    const allowedCmds = ['npm test', 'npm run format', 'git status', 'git push origin main', 'ls -la', 'Remove-Item x.txt', 'rm file.txt', 'curl http://x -o out.json', 'node build.js'];
+    const allowedCmds = ['npm test', 'npm run format', 'git status', 'git push origin main', 'ls -la', 'Remove-Item x.txt', 'rm file.txt',
+      'del file.txt', 'del src/s.txt', 'rd build', 'rd src/s', 'node delete.js /s', 'echo word /s', 'del x & echo /s',
+      'curl http://x -o out.json', 'node build.js'];
     for (const c of deniedCmds) assert(cmdDenied(c), `2.x denies: ${c}`);
     for (const c of allowedCmds) assert(!cmdDenied(c), `2.x allows: ${c}`);
-    const deniedFiles = ['.env', '.env.local', 'C:\\proj\\.env.production', 'secret.key', 'certs/server.pem', 'C:\\Users\\x\\.ssh\\id_rsa', 'id_ed25519.pub', '.git/config', 'C:\\proj\\.git\\HEAD'];
-    const allowedFiles = ['README.md', 'src/app.env.js', 'src/id_utils.js', '.gitignore', '.github/workflows/ci.yml', 'server/key.js', 'docs/keys.md'];
+    const deniedFiles = ['.env', '.env.local', 'C:\\proj\\.env.production', 'scratch/.env.local', 'secret.key', 'certs/server.pem',
+      'C:\\Users\\x\\.ssh\\id_rsa', 'id_ed25519.pub', 'scratch/id_ed25519', '.git', '.git/HEAD', '.git/config', 'C:\\proj\\.git\\HEAD', 'scratch/.git/config'];
+    const allowedFiles = ['README.md', 'src/app.env.js', 'src/id_utils.js', '.gitignore', '.gitattributes', 'src/git.js', 'id_rsa_helper/x.js', '.github/workflows/ci.yml', 'server/key.js', 'docs/keys.md'];
     for (const f of deniedFiles) assert(fileDenied(f), `2.x denies edit: ${f}`);
     for (const f of allowedFiles) assert(!fileDenied(f), `2.x allows edit: ${f}`);
     const toml = buildGeminiGuardPolicy();
     assert((toml.match(/\[\[rule\]\]/g) || []).length === DENIED_COMMAND_RULES.length + DENIED_FILE_RULES.length, '2.y one [[rule]] per deny entry');
     assert(!/\(\?[a-z]*[:)]/.test(toml) && !/\(\?[=!<]/.test(toml), '2.y no lookaround or inline flags (RE2 limits)');
+  }
+
+  // ── Part 2b: validation gate & known-bad ReDoS rejection (BUG-026) ───────────
+  console.log('\n--- Part 2b: Validation gate and ReDoS heuristic ---');
+  {
+    // 1. All currently shipped guard rules pass the validator
+    const invalid = validateGuardRules();
+    assert(invalid.length === 0, `2b.1 All guard rules pass validator (got ${invalid.length} invalid)`);
+
+    // 2. Length limit
+    const longPattern = 'a'.repeat(GEMINI_MAX_PATTERN_LENGTH + 1);
+    const longRes = validateGuardPattern(longPattern);
+    assert(!longRes.ok && longRes.error.includes('length limit'), '2b.2 Pattern exceeding 2048 chars is rejected with length limit error');
+
+    // 3. Known-bad nested-quantifier patterns (BUG-026 ReDoS heuristics)
+    const badQuantifiers = [
+      String.raw`"file_path":"([^"]*[\\/])?\.env[^"\\/]*"`,
+      String.raw`"file_path":"([^"]*[\\/])?id_(rsa|dsa|ecdsa|ed25519)[^"\\/]*"`,
+      String.raw`"file_path":"([^"]*[\\/])?\.git([\\/][^"]*)?"`,
+      String.raw`.*\bdel\s+(/[a-zA-Z]\s+)*/[sS]\b`
+    ];
+    for (const b of badQuantifiers) {
+      const res = validateGuardPattern(b);
+      assert(!res.ok && res.error.includes('Nested quantifier'), `2b.3 Rejects nested quantifier pattern: ${b}`);
+    }
+
+    // 4. Forbidden RE2 syntax: lookaround
+    const lookarounds = [String.raw`(?=abc)`, String.raw`(?!abc)`, String.raw`(?<=abc)`, String.raw`(?<!abc)`];
+    for (const l of lookarounds) {
+      const res = validateGuardPattern(l);
+      assert(!res.ok && res.error.includes('Lookaround'), `2b.4 Rejects lookaround: ${l}`);
+    }
+
+    // 5. Forbidden RE2 syntax: inline flags
+    const inlineFlags = [String.raw`(?i:abc)`, String.raw`(?i)`, String.raw`(?-i:abc)`, String.raw`(?s:abc)`];
+    for (const f of inlineFlags) {
+      const res = validateGuardPattern(f);
+      assert(!res.ok && res.error.includes('Inline flags'), `2b.5 Rejects inline flag: ${f}`);
+    }
+
+    // 6. Non-capturing groups are permitted in RE2
+    const nonCapturing = validateGuardPattern(String.raw`(?:abc)`);
+    assert(nonCapturing.ok, '2b.6 Non-capturing group (?:...) is permitted in RE2');
+
+    // 7. Forbidden RE2 syntax: backreferences (real backreference: unescaped \ followed by 1-9)
+    const backref = validateGuardPattern(String.raw`(a)\1`);
+    assert(!backref.ok && backref.error.includes('Backreference'), '2b.7 Rejects backreference (a)\\1');
+    // An escaped backslash before 1 is literal text, not a backreference
+    const escapedSlash = validateGuardPattern(String.raw`(a)\\1`);
+    assert(escapedSlash.ok, '2b.8 Escaped backslash before digit is literal text, not backreference');
+
+    // 8. buildGeminiGuardPolicy onInvalid callback skips invalid rules
+    let reportedInvalid = null;
+    buildGeminiGuardPolicy({
+      onInvalid: (info) => { reportedInvalid = info; }
+    });
+    assert(reportedInvalid === null, '2b.9 Shipped policy generates with 0 invalid rules');
   }
 
   // ── Part 3: parser on captured real Gemini 0.72 prompts ─────────────────────
@@ -343,6 +412,32 @@ async function run() {
     // 4.9 Sleep Mode is off at every app start
     const server2 = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0 });
     assert(server2._geminiSleepMode === false && server2.terminalManager.geminiApprovalMode === 'default', '4.9 A new server starts with Sleep Mode off and Gemini in default');
+
+    // 4.10 BUG-026: the fake Gemini checks the --policy file like Gemini 0.72.1 and prints its
+    // real error blocks through the PTY. The shipped policy must raise no warning.
+    const rejectedEvents = () => events.filter((e) => e.type === 'workbench_event' && e.payload?.eventType === 'GEMINI_POLICY_REJECTED');
+    await server.terminalManager.terminate('gemini');
+    await delay(300);
+    assert((await api('POST', '/api/terminals/gemini/start')).data?.status === 'RUNNING', '4.10 Gemini restarted with the shipped policy');
+    await delay(2500);
+    assert(tmStatus().policyRejected === false && rejectedEvents().length === 0, '4.10 Shipped policy: no "guards rejected" warning');
+
+    // 4.11 A pattern Gemini rejects is detected from the real PTY output, every pattern reported once.
+    const BAD = String.raw`"file_path":"([^"]*[\\/])?\.env[^"\\/]*"`;
+    process.env.FAKE_GEMINI_EXTRA_PATTERN = BAD;
+    try {
+      await server.terminalManager.terminate('gemini');
+      await delay(300);
+      await api('POST', '/api/terminals/gemini/start');
+      assert(await waitFor(() => tmStatus().policyRejected === true, 8000), '4.11 Rejected rule detected from PTY output: status.policyRejected');
+      const st = tmStatus();
+      assert(st.rejectedPatterns.length === 1 && st.rejectedPatterns[0] === BAD, `4.11 The rejected pattern is reported once, exactly (got ${JSON.stringify(st.rejectedPatterns)})`);
+      assert(rejectedEvents().length === 1, '4.11 One GEMINI_POLICY_REJECTED Activity event, though Gemini printed the error twice');
+      assert(events.some((e) => e.type === 'toast' && /safety rules were rejected by Gemini/.test(e.payload?.message || '')), '4.11 Warning toast sent');
+      assert(/^\d+\.\d+\.\d+$|^unknown$/.test(st.geminiVersion || ''), `4.11 Status carries the Gemini version (got ${st.geminiVersion})`);
+    } finally {
+      delete process.env.FAKE_GEMINI_EXTRA_PATTERN;
+    }
   } catch (err) {
     console.error('Part 4 error:', err);
     failed++;

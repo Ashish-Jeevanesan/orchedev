@@ -66,7 +66,7 @@ OrcheDev also ships as a standalone desktop app. It is a small Rust shell built 
 
 - **Install:** download `OrcheDev_x.y.z_x64-setup.exe` (Windows) or `OrcheDev_x.y.z_aarch64.dmg` (Apple Silicon Macs) from [Releases](https://github.com/Ashish-Jeevanesan/orchedev/releases/latest).
 - **Data:** the queue database, profiles and logs live in `~/OrcheDev` (`%USERPROFILE%\OrcheDev` on Windows). That folder is also the default project folder; use **Browse…** to work in another one. Set `ORCHEDEV_HOME` to use a different folder.
-- **Updates:** the app checks for a new release about 20 seconds after it starts, every hour after that, and when you come back to it. It shows **Update available** in the header and asks before installing (and again if agents are still working). You can also use **Check for updates** in Settings or **Check for Updates…** in the tray (menu bar) icon. Updates are signed, and the app refuses an update whose signature doesn't match.
+- **Updates:** the app checks for a new release about 20 seconds after it starts, every hour after that, and when you come back to it, unless you turn **Check for updates automatically** off in Settings. It shows **Update available** in the header and asks before installing (and again if agents are still working). You can also use **Check for updates** in Settings or **Check for Updates…** in the tray (menu bar) icon. Updates are signed, and the app refuses an update whose signature doesn't match.
 - **Notifications:** approvals that need you show as Windows toasts or macOS notifications, and the taskbar or Dock icon asks for attention when OrcheDev is in the background.
 - **Logs:** `~/OrcheDev/logs/desktop.log` has a local timestamp on every line and rotates at 5 MB.
 - **Closing the window** stops the workbench and its terminals. Queued work is kept for the next start.
@@ -211,7 +211,9 @@ Open **Settings** (the gear in the header) to choose:
 - **Hibernate idle agents after:** 15, 30 or 60 minutes, or Off (default). A hibernated terminal wakes with its conversation when work arrives or you click its tab.
 - **Gemini requests per day:** the daily allowance the Gemini usage estimate is measured against.
 - **Notifications** (browser only): system notifications for approvals. The desktop app always shows them.
+- **Check for updates automatically** (desktop app): On (default) or Off. When off, the app makes no network request on its own; **Check for updates now** still works.
 - **Updates** (desktop app): the installed version, and **Check for updates now**.
+- **External system integrations:** **Remove external integrations now** removes OrcheDev's Gemini extension and temp files (stop Gemini terminals first). Use it on macOS before you delete the app.
 
 ## Architecture
 
@@ -264,6 +266,11 @@ xcode-select --install
 ```
 This is required because the terminal PTY dependency (`@homebridge/node-pty-prebuilt-multiarch`) compiles native bindings from source on Darwin if prebuilt binaries are unavailable for the specific architecture.
 
+## Uninstalling
+
+- **Windows:** Go to **Settings → Apps → Installed apps → OrcheDev → Uninstall**. The uninstaller removes the app, the temporary session files, and the Gemini extension. Checking **Delete the application data** also removes `~/OrcheDev` (database, workspaces, logs). Your project folders and `.workbench_cli_sessions` are never touched.
+- **macOS:** Open **Settings** in OrcheDev and click **Remove external integrations** (under External system integrations), then drag `OrcheDev.app` to the Trash. Delete `~/OrcheDev` if you wish to remove your user data.
+
 ## Website
 
 The source of [orchedev.com](https://orchedev.com) lives in [`website/`](website/): plain HTML, CSS and JavaScript with no build step, in the same design language as the app. Netlify deploys it from this repo using [`netlify.toml`](netlify.toml) whenever `website/` changes on `main`. The download buttons always point to the latest GitHub release.
@@ -290,7 +297,12 @@ The terminals stop. Queued tasks, the task history and undelivered reports are k
 The installers aren't code-signed yet. On Windows choose **More info → Run anyway**. On macOS run `xattr -cr /Applications/OrcheDev.app` once. Updates are signed with OrcheDev's own key, and the app refuses any update that doesn't match.
 
 **Is it free?**
-Yes, the app is free to download and the source is on GitHub. A license has not been chosen yet (see [License](#license)).
+Yes. The app is free to download, and its source is on GitHub under the Apache License 2.0 (see [License](#license)).
+
+## Privacy and code signing
+
+- [Privacy policy](PRIVACY.md): OrcheDev has no telemetry. The only request it makes on its own is the update check to GitHub.
+- [Code signing policy](CODE_SIGNING_POLICY.md): how Windows releases are built and signed. OrcheDev is applying to the SignPath Foundation program (free code signing provided by SignPath.io, certificate by SignPath Foundation).
 
 ## Contributing
 
@@ -298,7 +310,13 @@ Contributions, bug reports, and suggestions are welcome. Please open an issue be
 
 ## License
 
-License selection is pending a source provenance and third-party dependency review. Until a license is added, all rights are reserved by the copyright holder.
+Copyright 2026 Ashish Jeevanesan and contributors. Created and maintained by Ashish Jeevanesan, with contributions from James Joseph (see [CONTRIBUTORS.md](CONTRIBUTORS.md)).
+
+OrcheDev is licensed under the [Apache License, Version 2.0](LICENSE). You may use, study, modify and share it under the terms of that license. Copies must keep the copyright notice and the [NOTICE](NOTICE) file, and modified files must say they were changed.
+
+The name **OrcheDev** and the OrcheDev logo identify the official project and are not licensed. Modified versions must use a different name and logo, and must not present themselves as the official OrcheDev. Official releases are published only from this repository and [orchedev.com](https://orchedev.com).
+
+Versions before 0.7.2 were published with an MIT license file. Releases from 0.7.2 onward are under Apache-2.0.
 
 ---
 

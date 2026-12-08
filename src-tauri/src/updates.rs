@@ -19,6 +19,18 @@ static CHECK_IN_PROGRESS: Mutex<bool> = Mutex::new(false);
 /// (the in-app "Update available" pill keeps offering it afterwards).
 static LAST_PROMPTED: Mutex<Option<String>> = Mutex::new(None);
 
+/// Reads <dataDir>/state/update_settings.json to determine if background update checks are enabled (BUG-028).
+/// Defaults to true if the file does not exist or cannot be parsed.
+fn is_auto_check_enabled(app: &AppHandle) -> bool {
+    let path = crate::server::data_dir(app).join("state").join("update_settings.json");
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return val["autoCheck"].as_bool().unwrap_or(true);
+        }
+    }
+    true
+}
+
 /// Quiet checks: shortly after start, then every 1 hour. Only speaks up when an
 /// update is actually available.
 pub fn schedule(app: AppHandle) {
@@ -36,7 +48,7 @@ pub fn schedule(app: AppHandle) {
 
 /// Checks if last check is older than 1 hour; if so, triggers background check.
 pub fn check_if_stale(app: AppHandle) {
-    if std::env::var("ORCHEDEV_DISABLE_UPDATES").is_ok() {
+    if std::env::var("ORCHEDEV_DISABLE_UPDATES").is_ok() || !is_auto_check_enabled(&app) {
         return;
     }
     let stale = {
@@ -69,6 +81,10 @@ pub fn install_pending(app: AppHandle) {
 }
 
 fn check_blocking(app: &AppHandle, manual: bool) {
+    if !manual && !is_auto_check_enabled(app) {
+        return;
+    }
+
     {
         let mut in_progress = CHECK_IN_PROGRESS.lock().unwrap();
         if *in_progress {
