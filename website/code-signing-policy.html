@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Code signing policy · OrcheDev</title>
+  <meta name="description" content="How OrcheDev Windows releases are built and signed. Free code signing provided by SignPath.io, certificate by SignPath Foundation.">
+  <link rel="canonical" href="https://orchedev.com/code-signing-policy.html">
+  <link rel="icon" type="image/svg+xml" href="/assets/orchedev-icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="nav" id="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/" aria-label="OrcheDev home">
+        <img src="/assets/orchedev-icon.svg" alt="" width="28" height="28">
+        <span>OrcheDev</span>
+      </a>
+      <nav class="nav-links" aria-label="Main">
+        <a href="/#features">Features</a>
+        <a href="/#download">Download</a>
+        <a href="https://github.com/Ashish-Jeevanesan/orchedev" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="legal">
+    <article class="prose">
+<h1 class="headline">Code signing policy</h1>
+<p class="callout"><strong>Status:</strong> OrcheDev is applying to the <a href="https://signpath.org" rel="noopener">SignPath Foundation</a> program for open-source projects. Until the application is approved, Windows releases are <strong>not</strong> code-signed. This policy describes how signed releases will be produced.</p>
+<p>Free code signing provided by <a href="https://about.signpath.io" rel="noopener">SignPath.io</a>, certificate by <a href="https://signpath.org" rel="noopener">SignPath Foundation</a>.</p>
+<h2>Team roles</h2>
+<div class="table-wrap"><table><thead><tr><th>Role</th><th>Members</th><th>What they may do</th></tr></thead><tbody><tr><td><strong>Authors (committers)</strong></td><td><a href="https://github.com/Ashish-Jeevanesan" rel="noopener">Ashish Jeevanesan</a></td><td>Commit to the repository.</td></tr><tr><td><strong>Reviewers</strong></td><td><a href="https://github.com/Ashish-Jeevanesan" rel="noopener">Ashish Jeevanesan</a></td><td>Review and merge contributions from anyone who is not a committer (for example, pull requests).</td></tr><tr><td><strong>Approvers</strong></td><td><a href="https://github.com/Ashish-Jeevanesan" rel="noopener">Ashish Jeevanesan</a></td><td>Approve each signing request before a release is signed.</td></tr></tbody></table></div>
+<p>All team members use multi-factor authentication on GitHub and SignPath.</p>
+<h2>What is signed</h2>
+<p>Only OrcheDev's own Windows release files, built from this public repository:</p>
+<ul>
+<li><code>orchedev.exe</code> (the desktop app)</li>
+<li><code>OrcheDev_&lt;version&gt;_x64-setup.exe</code> (the installer)</li>
+</ul>
+<p>Third-party files that ship inside the installer, such as the Node.js runtime, are <strong>not</strong> signed with this certificate; they keep their original publishers' signatures.</p>
+<p>The product name of every signed file is <code>OrcheDev</code>, and its version matches the release tag.</p>
+<h2>How releases are built and signed</h2>
+<ol><li>A release is tagged on the <code>main</code> branch of <a href="https://github.com/Ashish-Jeevanesan/orchedev" rel="noopener">https://github.com/Ashish-Jeevanesan/orchedev</a> by an author (see <a href="https://github.com/Ashish-Jeevanesan/orchedev/blob/main/RELEASING.md" rel="noopener">RELEASING.md</a>).</li><li>GitHub Actions builds the installers from that tagged commit only. No file is built or changed on a personal computer.</li><li>The unsigned Windows files are submitted to SignPath from the same workflow run.</li><li>An approver checks that the request matches the tagged release and approves it by hand. Nothing is signed without that approval.</li><li>SignPath signs the files, and the signed files are published on the <a href="https://github.com/Ashish-Jeevanesan/orchedev/releases" rel="noopener">Releases page</a>.</li></ol>
+<p>You can check a signature in Windows under <strong>Properties → Digital Signatures</strong>, or with PowerShell:</p>
+<pre><code>Get-AuthenticodeSignature .\OrcheDev_&lt;version&gt;_x64-setup.exe | Format-List Status, SignerCertificate</code></pre>
+<p>macOS builds are signed separately and are not covered by this policy.</p>
+<h2>Privacy</h2>
+<p>See the <a href="/privacy.html">privacy policy</a>. OrcheDev has no telemetry. The only network request it makes on its own is the update check to GitHub.</p>
+<h2>Reporting a problem</h2>
+<p>If you think a signed OrcheDev file is malicious or was not built from this repository, open an issue at <a href="https://github.com/Ashish-Jeevanesan/orchedev/issues" rel="noopener">https://github.com/Ashish-Jeevanesan/orchedev/issues</a>. You can also contact SignPath Foundation through <a href="https://signpath.org" rel="noopener">https://signpath.org</a>.</p>
+    </article>
+  </main>
+  <footer class="footer">
+    <div class="footer-inner">
+      <div class="brand brand-footer"><img src="/assets/orchedev-icon.svg" alt="" width="22" height="22"><span>OrcheDev</span></div>
+      <p>Local-first orchestration for human-directed AI development.</p>
+      <nav aria-label="Footer">
+        <a href="/privacy.html">Privacy policy</a>
+        <a href="/code-signing-policy.html">Code signing policy</a>
+        <a href="https://github.com/Ashish-Jeevanesan/orchedev" rel="noopener">GitHub</a>
+      </nav>
+      <p class="copyright">© 2026 Ashish Jeevanesan and <a href="https://github.com/Ashish-Jeevanesan/orchedev/blob/main/CONTRIBUTORS.md" rel="noopener">contributors</a> · OrcheDev is open source under the <a href="https://github.com/Ashish-Jeevanesan/orchedev/blob/main/LICENSE" rel="noopener">Apache License 2.0</a>. The OrcheDev name and logo are not licensed.</p>
+    </div>
+  </footer>
+</body>
+</html>

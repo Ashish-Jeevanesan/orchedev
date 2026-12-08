@@ -34,7 +34,7 @@
     "publisher": "Ashish Jeevanesan",
     "category": "DeveloperTool",
     "shortDescription": "Orchestrate AI coding agents with control",
-    "longDescription": "OrcheDev is a local-first, human-supervised orchestration workbench for AI coding agent terminals.",
+    "longDescription": "OrcheDev runs AI coding agents (Claude Code, Gemini CLI, Codex and more) side by side on your own computer and lets them hand work to each other while you stay in control.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -50,13 +50,39 @@
     },
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "installer/nsis-header.bmp",
+        "uninstallerHeaderImage": "installer/nsis-header.bmp",
+        "sidebarImage": "installer/nsis-sidebar.bmp",
+        "startMenuFolder": "OrcheDev",
+        "installerHooks": "installer/hooks.nsh"
       }
     },
     "macOS": {
       "minimumSystemVersion": "11.0",
-      "signingIdentity": "-"
-    }
+      "signingIdentity": "-",
+      "dmg": {
+        "background": "installer/dmg-background.png",
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 200
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 200
+        }
+      }
+    },
+    "copyright": "Copyright © 2026 Ashish Jeevanesan and contributors",
+    "homepage": "https://orchedev.com",
+    "license": "Apache-2.0",
+    "licenseFile": "installer/license.txt"
   },
   "plugins": {
     "updater": {

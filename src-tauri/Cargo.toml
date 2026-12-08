@@ -2,7 +2,8 @@
 name = "orchedev"
 version = "0.7.1"
 description = "OrcheDev desktop app"
-authors = ["Ashish Jeevanesan"]
+authors = ["Ashish Jeevanesan", "James Joseph"]
+license = "Apache-2.0"
 edition = "2021"
 publish = false
 

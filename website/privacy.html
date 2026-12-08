@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Privacy policy · OrcheDev</title>
+  <meta name="description" content="OrcheDev has no telemetry. What the app and website send, and what stays on your computer.">
+  <link rel="canonical" href="https://orchedev.com/privacy.html">
+  <link rel="icon" type="image/svg+xml" href="/assets/orchedev-icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="nav" id="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/" aria-label="OrcheDev home">
+        <img src="/assets/orchedev-icon.svg" alt="" width="28" height="28">
+        <span>OrcheDev</span>
+      </a>
+      <nav class="nav-links" aria-label="Main">
+        <a href="/#features">Features</a>
+        <a href="/#download">Download</a>
+        <a href="https://github.com/Ashish-Jeevanesan/orchedev" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="legal">
+    <article class="prose">
+<h1 class="headline">Privacy policy</h1>
+<p><em>Last updated: 7 December 2026. Applies to the OrcheDev desktop app, <code>npm start</code> from source, and orchedev.com.</em></p>
+<p>OrcheDev is a workbench that runs on your own computer. <strong>It has no telemetry, no analytics, no accounts and no servers of its own.</strong> It does not collect, sell or share information about you or your work.</p>
+<h2>What OrcheDev sends over the network</h2>
+<div class="table-wrap"><table><thead><tr><th>What</th><th>When</th><th>Where it goes</th><th>What is sent</th></tr></thead><tbody><tr><td><strong>Update check</strong> (desktop app)</td><td>About 20 seconds after start, every hour, when you return to the app, and when you choose <strong>Check for updates</strong></td><td><code>github.com</code> (the project's public releases)</td><td>A normal HTTPS request for the latest-release file. GitHub sees your IP address and the request; no personal data, project data or usage data is added. If an update is installed, the installer is downloaded from GitHub the same way.</td></tr></tbody></table></div>
+<p>Nothing else is sent by OrcheDev itself. The workbench server listens only on <code>127.0.0.1</code> (your own computer), and every request to it needs a per-session token.</p>
+<p>You can turn automatic update checks off at any time in <strong>Settings &rarr; Check for updates automatically</strong>.</p>
+<h2>Your AI agents</h2>
+<p>OrcheDev starts the command-line tools you choose, such as Claude Code, Gemini CLI or OpenAI Codex CLI, in terminals you can see. <strong>Those tools talk to their own providers</strong> (Anthropic, Google, OpenAI) under their own terms and privacy policies, exactly as they do when you run them in any other terminal. OrcheDev does not send anything to those providers itself, and it does not read or forward your sign-in credentials for them.</p>
+<h2>What OrcheDev stores on your computer</h2>
+<p>All of this stays on your computer:</p>
+<ul>
+<li><strong><code>~/OrcheDev</code></strong> (<code>%USERPROFILE%\OrcheDev</code> on Windows), or the folder in <code>ORCHEDEV_HOME</code>: the work-queue database (tasks, their history and reports), saved workspaces, terminal profiles, settings and logs.</li>
+<li><strong>In each project folder you open:</strong> a <code>.workbench_cli_sessions</code> folder with copies of that project's Claude and Gemini conversations, so you can see and resume them from <strong>Sessions</strong>.</li>
+<li><strong>Temporary files</strong> in your system temp folder: per-terminal configuration for Claude Code (including the per-session workbench token) and OrcheDev's safety-rules file for Gemini. They are replaced each run.</li>
+</ul>
+<p>OrcheDev also <strong>reads</strong> files the agent tools keep in your home folder, only to show them back to you: past conversations (for <strong>Sessions</strong>) and usage logs (for the usage meters).</p>
+<h2>Changes OrcheDev makes outside its own folders</h2>
+<ul>
+<li>While Gemini terminals run, OrcheDev installs a small Gemini extension at <code>~/.gemini/extensions/orchedev-workbench</code> so Gemini can reach the workbench. It removes it when OrcheDev shuts down.</li>
+<li>Once, it removes OrcheDev's own old entries from <code>~/.gemini/settings.json</code> (left by earlier versions). Nothing else in that file is changed.</li>
+<li>While agents are working, it asks the operating system not to go to sleep (you can turn this off in <strong>Settings</strong>). The screen may still turn off and lock.</li>
+</ul>
+<h3>How each item is removed on uninstall</h3>
+<ul>
+<li><strong>On Windows:</strong> Uninstall via <strong>Settings &rarr; Apps &rarr; Installed apps &rarr; OrcheDev &rarr; Uninstall</strong>. The uninstaller removes the app, the Gemini extension, and temporary session files. If you check <strong>Delete the application data</strong>, it also removes <code>~/OrcheDev</code>. Project folders and <code>.workbench_cli_sessions</code> are your project files and are never deleted.</li>
+<li><strong>On macOS:</strong> Choose <strong>Remove external integrations</strong> under <strong>Settings</strong> in OrcheDev to remove the Gemini extension and temporary session files, then drag <code>OrcheDev.app</code> to Trash. Delete <code>~/OrcheDev</code> if you wish to remove your data.</li>
+</ul>
+<h2>orchedev.com</h2>
+<p>The website is hosted by Netlify, which keeps standard server logs (such as IP addresses) under its own privacy policy. The download buttons ask the GitHub API, from your browser, for the latest release. The site uses no cookies, analytics or trackers.</p>
+<h2>Contact</h2>
+<p>Questions or concerns: open an issue at <a href="https://github.com/Ashish-Jeevanesan/orchedev/issues" rel="noopener">https://github.com/Ashish-Jeevanesan/orchedev/issues</a>.</p>
+<p>Copyright 2026 Ashish Jeevanesan.</p>
+    </article>
+  </main>
+  <footer class="footer">
+    <div class="footer-inner">
+      <div class="brand brand-footer"><img src="/assets/orchedev-icon.svg" alt="" width="22" height="22"><span>OrcheDev</span></div>
+      <p>Local-first orchestration for human-directed AI development.</p>
+      <nav aria-label="Footer">
+        <a href="/privacy.html">Privacy policy</a>
+        <a href="/code-signing-policy.html">Code signing policy</a>
+        <a href="https://github.com/Ashish-Jeevanesan/orchedev" rel="noopener">GitHub</a>
+      </nav>
+      <p class="copyright">© 2026 Ashish Jeevanesan and <a href="https://github.com/Ashish-Jeevanesan/orchedev/blob/main/CONTRIBUTORS.md" rel="noopener">contributors</a> · OrcheDev is open source under the <a href="https://github.com/Ashish-Jeevanesan/orchedev/blob/main/LICENSE" rel="noopener">Apache License 2.0</a>. The OrcheDev name and logo are not licensed.</p>
+    </div>
+  </footer>
+</body>
+</html>
