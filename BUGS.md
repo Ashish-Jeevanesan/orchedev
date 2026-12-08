@@ -2661,7 +2661,7 @@ All fixed in review: validation and escaping moved to `server/ui_prefs_store.js`
 
 ## BUG-031: The website's download section doesn't say Windows builds are signed through SignPath Foundation
 
-- **Status:** Open (logged 2026-12-08). Do it now, while SignPath reviews the application (submitted 2026-12-08). It's a website-only change: redeploy orchedev.com through Netlify; no app release is needed. **Fixed in code 2026-12-08 (not deployed yet; goes live when `main` is pushed).**
+- **Status:** Open (logged 2026-12-08). Do it now, while SignPath reviews the application (submitted 2026-12-08). It's a website-only change: redeploy orchedev.com through Netlify; no app release is needed. **Fixed and deployed 2026-12-08 (`16d8b68`).**
 - **Severity:** Medium for the SignPath application, Low for users. SignPath's application form says the download page must mention that the project uses SignPath Foundation for code signing, and reviewers may check it.
 - **Component:** `website/index.html` (download section, Windows card); `README.md` (download/install notes); `tests/test_website_policy_links.js`; `scripts/release.mjs` (`TEST_GATE`).
 
@@ -2714,7 +2714,7 @@ All fixed in review: validation and escaping moved to `server/ui_prefs_store.js`
 - `node tests/test_frontend_syntax.js`: **103 passed, 0 failed**.
 
 ### Live check
-- Pending: runs after `main` is pushed and Netlify redeploys orchedev.com.
+- 2026-12-08, after pushing `16d8b68`: `https://orchedev.com/` contains "SignPath Foundation" (the new Windows card sentence, live about 30 s after the push); `/code-signing-policy.html` returns 200. **Deployed.**
 
 ---
 
