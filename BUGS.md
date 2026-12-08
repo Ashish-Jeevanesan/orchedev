@@ -2656,3 +2656,82 @@ All fixed in review: validation and escaping moved to `server/ui_prefs_store.js`
   - quit and relaunch;
   - all three are kept, with no dark flash at start;
   - the WebView2 Local Storage folder still gets a new origin each launch, which no longer matters.
+
+---
+
+## BUG-031: The website's download section doesn't say Windows builds are signed through SignPath Foundation
+
+- **Status:** Open (logged 2026-12-08). Do it now, while SignPath reviews the application (submitted 2026-12-08). It's a website-only change: redeploy orchedev.com through Netlify; no app release is needed. **Fixed in code 2026-12-08 (not deployed yet; goes live when `main` is pushed).**
+- **Severity:** Medium for the SignPath application, Low for users. SignPath's application form says the download page must mention that the project uses SignPath Foundation for code signing, and reviewers may check it.
+- **Component:** `website/index.html` (download section, Windows card); `README.md` (download/install notes); `tests/test_website_policy_links.js`; `scripts/release.mjs` (`TEST_GATE`).
+
+### What happens
+- The download section (`#download`) links to "Code signing policy" and "Privacy policy" but never names SignPath.
+- Only `/code-signing-policy.html` contains the word "SignPath". Checked live on 2026-12-08: `https://orchedev.com/` has no match for "SignPath".
+- The Windows card still says only: "If Windows SmartScreen appears on first launch, choose More info → Run anyway."
+
+### Fix instructions
+1. In `website/index.html`, in the Windows download card (`article.dl-card[data-os="windows"]`), add a note under the existing SmartScreen note. Keep the "applying" wording until approval, for example:
+   > Windows code signing will be provided by the <a href="https://signpath.org" rel="noopener">SignPath Foundation</a> (application in review). See the <a href="/code-signing-policy.html">code signing policy</a>.
+2. Keep the existing "More info → Run anyway" note for now. BUG-029 removes it after approval.
+3. In `README.md`, next to the "installers aren't code-signed yet" note (~line 297), add one sentence: Windows code signing is being set up with SignPath Foundation, and link `CODE_SIGNING_POLICY.md`.
+4. Don't change the wording on `code-signing-policy.html`: it already has the attribution sentence "Free code signing provided by SignPath.io, certificate by SignPath Foundation".
+5. Redeploy the website, then fetch `https://orchedev.com/` and confirm the new text is live.
+
+### Acceptance criteria
+- `https://orchedev.com/` (the download section) contains "SignPath Foundation" and a link to `/code-signing-policy.html`, inside `#download`.
+- The text says signing is *in review* / *being set up*. It doesn't claim the current installers are signed.
+- The README mentions SignPath Foundation and links the code signing policy.
+- The privacy and code signing policy links still work from the home page footer and the download section.
+
+### Tests
+- **New `tests/test_website_policy_links.js`** (pure file checks, no network):
+  - the `#download` section of `website/index.html` contains "SignPath Foundation" and `href="/code-signing-policy.html"` and `href="/privacy.html"`;
+  - `website/code-signing-policy.html` contains the exact sentence "Free code signing provided by SignPath.io, certificate by SignPath Foundation";
+  - `website/privacy.html` and `website/code-signing-policy.html` exist and are listed in `website/sitemap.xml`;
+  - the home page footer links both policies.
+- Add it to `TEST_GATE` in `scripts/release.mjs`, so a later website edit can't silently drop the mention.
+- **Live:** after deploying, `Invoke-WebRequest https://orchedev.com/` content matches "SignPath Foundation". Record the result here.
+
+### Root cause
+`/code-signing-policy.html` already had the SignPath Foundation attribution, but the download section (`#download`) only linked to that policy. It never named SignPath Foundation, which is what the application reviewers look for.
+
+### Fix (Atlas, reviewed by Apollo)
+1. **`website/index.html`:** in `article.dl-card[data-os="windows"]`, under the SmartScreen note (which stays until BUG-029), added: "Windows code signing will be provided by the <a href="https://signpath.org" rel="noopener">SignPath Foundation</a> (application in review). See the <a href="/code-signing-policy.html">code signing policy</a>."
+2. **`README.md`:** next to the "not code-signed yet" note, added: "Windows code signing is being set up with the SignPath Foundation; see the [code signing policy](CODE_SIGNING_POLICY.md)."
+3. **`tests/test_website_policy_links.js`** (new; static file checks, no network).
+4. **`scripts/release.mjs`:** added the test to `TEST_GATE`.
+5. `code-signing-policy.html` is unchanged.
+
+### Review (Apollo)
+- Atlas changed this entry's **Status** line and put its sections above "What happens". Restored the original Status and moved Atlas's sections below the requested ones; nothing of the original text was removed.
+- The test missed two requested checks: the `sitemap.xml` entries and the home page footer links. Added both (Part 4b).
+- Removed two "negative tests" that only checked a hard-coded string against itself, so they could never fail.
+- Mutation check: deleting the new sentence from `index.html` makes the test fail (`[FAIL] #download contains "SignPath Foundation"`). Restored afterwards.
+
+### Tests run
+- `node tests/test_website_policy_links.js`: **21 passed, 0 failed**.
+- `node tests/test_frontend_syntax.js`: **103 passed, 0 failed**.
+
+### Live check
+- Pending: runs after `main` is pushed and Netlify redeploys orchedev.com.
+
+---
+
+## BUG-032: Confirm two-factor authentication on GitHub (and on SignPath once the account exists)
+
+- **Status:** Open (logged 2026-12-08). **Owner action: Ashish only. Agents can't do this; skip it, except to remind.**
+- **Severity:** Medium for the SignPath application. `CODE_SIGNING_POLICY.md` and `/code-signing-policy.html` state that "All team members use multi-factor authentication on GitHub and SignPath". SignPath Foundation requires it for everyone in the signing roles.
+- **Component:** the GitHub account `Ashish-Jeevanesan`; the SignPath account (after approval).
+
+### What's needed
+1. **GitHub:** Settings → Password and authentication → Two-factor authentication. Enable it with an authenticator app or a passkey/security key, and save the recovery codes somewhere safe (not in the repo).
+2. **SignPath:** when the approval email arrives and the account is created, turn on MFA in the SignPath web app before setting up the project (BUG-029, step 1).
+
+### Acceptance criteria
+- GitHub shows two-factor authentication as **Enabled** for `Ashish-Jeevanesan`.
+- SignPath shows MFA enabled for the account used as Author, Reviewer and Approver.
+- The code signing policy's MFA statement is true. If either can't be done, change that sentence in both policy files instead.
+
+### Tests
+- Manual only. Record the date each was confirmed here. No automated test is possible.

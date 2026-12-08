@@ -294,7 +294,7 @@ Yes. One Claude Code terminal still gets you named tasks, the queue, approvals, 
 The terminals stop. Queued tasks, the task history and undelivered reports are kept and pick up again at the next start.
 
 **Why does Windows or macOS warn me when I first open it?**
-The installers aren't code-signed yet. On Windows choose **More info → Run anyway**. On macOS run `xattr -cr /Applications/OrcheDev.app` once. Updates are signed with OrcheDev's own key, and the app refuses any update that doesn't match.
+The installers aren't code-signed yet. Windows code signing is being set up with the SignPath Foundation; see the [code signing policy](CODE_SIGNING_POLICY.md). On Windows choose **More info → Run anyway**. On macOS run `xattr -cr /Applications/OrcheDev.app` once. Updates are signed with OrcheDev's own key, and the app refuses any update that doesn't match.
 
 **Is it free?**
 Yes. The app is free to download, and its source is on GitHub under the Apache License 2.0 (see [License](#license)).

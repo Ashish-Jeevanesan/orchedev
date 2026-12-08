@@ -54,6 +54,7 @@ const TEST_GATE = [
   'node tests/test_mcp_bridge_orphan.js',
   'node tests/test_update_settings.js',
   'node tests/test_ui_prefs.js',
+  'node tests/test_website_policy_links.js',
   ...(fs.existsSync('tests/test_workspaces.js') ? ['node tests/test_workspaces.js'] : []),
 ];
 
