@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-08
 
 ### Added
 - **Privacy policy and code signing policy.** `PRIVACY.md` and orchedev.com/privacy.html explain what OrcheDev sends: no telemetry, only the update check to GitHub. They also list what it stores on your computer and what it changes outside its own folders. `CODE_SIGNING_POLICY.md` and orchedev.com/code-signing-policy.html describe how Windows releases will be built and signed through the SignPath Foundation program.
