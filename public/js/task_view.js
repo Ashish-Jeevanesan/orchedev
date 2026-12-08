@@ -5,7 +5,7 @@
 import { dialogService } from './dialog_service.js';
 import { getIcon } from './icons.js';
 import { openLayer, closeLayer, isLayerOpen } from './ui_motion.js';
-import { computeElapsed, getTaskTimelineDurations } from './task_time.js';
+import { computeElapsed, getTaskTimelineDurations, formatDuration } from './task_time.js';
 
 export class TaskViewController {
   constructor({ token, onToast }) {
@@ -984,7 +984,7 @@ export class TaskViewController {
         <div class="late-completion-banner" id="task-late-completion-box">
           <div class="late-completion-title">Late completion recorded</div>
           <div class="late-completion-meta">
-            Finished at ${new Date(task.lateCompletion.completedAt).toLocaleTimeString()} after the task expired or was cancelled (${((task.lateCompletion.executionDurationMs || 0) / 1000).toFixed(1)}s).
+            Finished at ${new Date(task.lateCompletion.completedAt).toLocaleTimeString()} after the task expired or was cancelled (${formatDuration(task.lateCompletion.executionDurationMs || 0)}).
           </div>
           <div class="late-completion-output">${this._escape(task.lateCompletion.result || '(No output)')}</div>
         </div>

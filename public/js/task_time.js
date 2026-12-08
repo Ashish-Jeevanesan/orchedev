@@ -18,7 +18,29 @@ export function isTerminalState(state) {
 }
 
 /**
- * Computes human-readable elapsed duration (e.g. "1.2s", "45.0s") for a task card or inspector.
+ * Formats a duration the way people read it, moving up a unit at each boundary:
+ *   under 1 minute  -> "45.0s"
+ *   under 1 hour    -> "10m 1s"
+ *   under 1 day     -> "1h 3m"
+ *   1 day or more   -> "2d 4h"
+ * Seconds keep one decimal only under a minute, so the cards and inspector stay compact.
+ */
+export function formatDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '0.0s';
+  if (n < 60_000) return `${(n / 1000).toFixed(1)}s`;
+  const totalSeconds = Math.floor(n / 1000);
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+/**
+ * Computes human-readable elapsed duration (e.g. "45.0s", "10m 1s", "1h 3m", "2d 4h") for a task card or inspector.
  * For terminal states, duration is frozen at the completion/rejection timestamp.
  * For active tasks, duration ticks up to Date.now().
  */
@@ -26,7 +48,7 @@ export function computeElapsed(task, now = Date.now()) {
   if (!task) return '0.0s';
 
   if (typeof task.durationMs === 'number' && task.durationMs >= 0) {
-    return `${(task.durationMs / 1000).toFixed(1)}s`;
+    return formatDuration(task.durationMs);
   }
 
   const isTerminal = isTerminalState(task.state);
@@ -46,7 +68,7 @@ export function computeElapsed(task, now = Date.now()) {
 
   const start = task.startedAt || task.createdAt || end;
   const ms = Math.max(0, end - start);
-  return `${(ms / 1000).toFixed(1)}s`;
+  return formatDuration(ms);
 }
 
 /**
@@ -80,7 +102,7 @@ export function getTaskTimelineDurations(task, now = Date.now()) {
       isLive = true;
     }
 
-    let durStr = durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`;
+    let durStr = durationMs >= 1000 ? formatDuration(durationMs) : `${durationMs}ms`;
     if (isLive) durStr = `${durStr} active`;
 
     return {
