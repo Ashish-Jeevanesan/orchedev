@@ -2,6 +2,27 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Privacy policy and code signing policy.** `PRIVACY.md` and orchedev.com/privacy.html explain what OrcheDev sends: no telemetry, only the update check to GitHub. They also list what it stores on your computer and what it changes outside its own folders. `CODE_SIGNING_POLICY.md` and orchedev.com/code-signing-policy.html describe how Windows releases will be built and signed through the SignPath Foundation program.
+- **Turn off automatic update checks.** Settings → "Check for updates automatically" (on by default). When it's off, OrcheDev makes no network request on its own. **Check for updates now** and the tray's **Check for Updates…** still work.
+- **A one-time privacy notice** when the desktop app first opens. It says what OrcheDev sends (only the update check) and what it changes on your computer, and lets you turn update checks off. Settings → Privacy shows it again and opens the privacy policy, code signing policy, license and NOTICE.
+- **Remove OrcheDev integrations.** In Settings, this removes OrcheDev's Gemini extension and its temp files, for example before you delete the app on a Mac.
+
+### Changed
+- **Task times are easier to read.** Durations move up a unit as they grow: `45.0s`, then `10m 1s`, `1h 3m` and `2d 4h`, instead of `3822.3s`. This applies to the task list, the inspector and the timeline.
+- **A branded installer.** The Windows installer now carries the OrcheDev logo on its own file icon and in its window. A side banner appears on the welcome and finish pages, and a header on the other pages. A "before you install" page sums up privacy and what OrcheDev changes on your computer, followed by the license. The Mac disk image opens to an OrcheDev background with an arrow showing where to drag the app. Installed files show "Ashish Jeevanesan and contributors" in their copyright details.
+- **OrcheDev is now licensed under the Apache License 2.0** (previously MIT). Copyright 2026 Ashish Jeevanesan and contributors. James Joseph is credited as a contributor in `CONTRIBUTORS.md` and `NOTICE`. A new `NOTICE` file states that the OrcheDev name and logo are not licensed, so modified versions must use their own name.
+
+### Fixed
+- **Uninstalling now cleans up.** The Windows uninstaller removes OrcheDev's Gemini extension and temp files. Ticking "Delete the application data" now also deletes your OrcheDev data folder, including one you moved with `ORCHEDEV_HOME`. It never deletes a folder that looks like a project or a drive root.
+- **No more OrcheDev errors in your own Gemini sessions** after OrcheDev crashed or was uninstalled. A leftover Gemini extension now stays quiet instead of offering tools that fail.
+- **Updates remove files from older versions**, so an old file can no longer break the updated app.
+- **Copy and paste work in every terminal.** Ctrl+C copies selected text (and still interrupts when nothing is selected), and Ctrl+V pastes once. In Gemini and other full-screen CLIs, Shift+drag (Option+drag on a Mac) selects text, and a one-time hint explains it.
+- **Sleep Mode's safety rules all load again in Gemini CLI 0.72.** Five of them (`.env` files, SSH keys, the `.git` folder, `del /s` and `rd /s`) were being rejected. If Gemini rejects a rule in future, the tab and the Sleep Mode button warn you.
+- **The desktop app remembers your theme, panel sizes and dismissed hints** between launches. Before, they reset every time it started.
+
 ## [0.7.1] - 2026-12-07
 
 ### Fixed
