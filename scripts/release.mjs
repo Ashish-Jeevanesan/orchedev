@@ -31,7 +31,7 @@ if (!spec) {
 }
 
 // Offline suites only: the live-model suites need signed-in CLIs and API projects.
-const LAST_VERIFIED_GEMINI_VERSION = '0.72.1';
+const LAST_VERIFIED_GEMINI_VERSION = '0.73.0';
 const TEST_GATE = [
   // BUG-023: a syntax error in any browser module leaves the UI stuck on "Loading workspace…"
   'node tests/test_frontend_syntax.js',
