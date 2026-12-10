@@ -1,6 +1,6 @@
 [package]
 name = "orchedev"
-version = "0.9.0"
+version = "0.9.1"
 description = "OrcheDev desktop app"
 authors = ["Ashish Jeevanesan", "James Joseph"]
 license = "Apache-2.0"
