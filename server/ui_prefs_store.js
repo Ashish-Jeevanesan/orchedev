@@ -69,3 +69,8 @@ export function uiPrefsScriptTag(prefs) {
     .replace(PS, BS + 'u2029');
   return `<script>window.__ORCHEDEV_UI__=${json};</script>`;
 }
+
+/** Returns 'os-mac' for 'darwin', otherwise '' (BUG-043). */
+export function platformHtmlClass(platform) {
+  return platform === 'darwin' ? 'os-mac' : '';
+}

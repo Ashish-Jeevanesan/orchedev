@@ -38,12 +38,31 @@ function fmtDuration(ms) {
   return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
+export function buildTurnNudgeMessage(task, errorText) {
+  const err = errorText ? errorText : 'ended without reporting';
+  return `[OrcheDev] Your last turn ended (${err}) before you reported task ${task.correlationId}. Continue it where you stopped, then call report_task_completion.`;
+}
+
+export function buildWorkerReconnectedMessage(task, reason, handoffContent = null) {
+  if (reason === 'context handoff') {
+    const content = handoffContent || '';
+    return `[OrcheDev] Continue task ${task.correlationId} in this fresh session. Handoff:\n${content}\n\nOriginal instructions:\n${task.instructions || ''}`;
+  }
+  const r = reason || 'reconnected';
+  let msg = `[OrcheDev] You were restarted (${r}) while working on task ${task.correlationId}. Continue it where you stopped and report with report_task_completion when done.`;
+  if (reason === 'approval mode switch') {
+    msg += ' A command that was waiting for approval was not run; run it again if you still need it.';
+  }
+  return msg;
+}
+
 export class WorkDispatcher {
-  constructor({ intercom, terminalManager = null, terminals = null, store, resourceGuard = null, broadcast = null, options = {}, opts = {} } = {}) {
+  constructor({ intercom, terminalManager = null, terminals = null, store, resourceGuard = null, sessions = null, broadcast = null, options = {}, opts = {} } = {}) {
     this.intercom = intercom;
     this.terminals = terminalManager || terminals;
     this.store = store;
     this.resourceGuard = resourceGuard;
+    this.sessions = sessions;
     this.broadcast = broadcast;
     this.opts = { ...DEFAULT_DISPATCH, ...options, ...opts };
     this.timer = null;
@@ -56,6 +75,7 @@ export class WorkDispatcher {
     this._onAdviceRequested = (evt) => this._handleAdviceRequested(evt);
     this._onAdviceAnswered = (evt) => this._handleAdviceAnswered(evt);
     this._onLateCompleted = (evt) => this._handleLateCompleted(evt);
+    this._onWorkerReconnected = (evt) => this._handleWorkerReconnected(evt);
   }
 
   start() {
@@ -63,6 +83,7 @@ export class WorkDispatcher {
     this.intercom.events.on('advice:requested', this._onAdviceRequested);
     this.intercom.events.on('advice:answered', this._onAdviceAnswered);
     this.intercom.events.on('task:late_completed', this._onLateCompleted);
+    this.intercom.events.on('task:worker_reconnected', this._onWorkerReconnected);
     this.timer = setInterval(() => this.tick().catch(err => {
       logger.error('DISPATCH:TICK_ERROR', `Dispatcher tick failed: ${err.message}`);
     }), this.opts.tickMs);
@@ -78,6 +99,7 @@ export class WorkDispatcher {
     this.intercom.events.off('advice:requested', this._onAdviceRequested);
     this.intercom.events.off('advice:answered', this._onAdviceAnswered);
     this.intercom.events.off('task:late_completed', this._onLateCompleted);
+    this.intercom.events.off('task:worker_reconnected', this._onWorkerReconnected);
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -111,6 +133,14 @@ export class WorkDispatcher {
         this.terminals.wakeTerminal(task.toAgent, 'task queued in work queue');
       }
     }
+    if (to === DelegationState.TIMED_OUT && task.toAgent && this._isAgentTerminal(task.toAgent)) {
+      this._enqueue({
+        terminalId: task.toAgent,
+        correlationId: task.correlationId,
+        kind: 'task_timeout_stop',
+        message: this.buildTaskTimeoutStopMessage(task)
+      });
+    }
     if (!TERMINAL_STATES.has(to)) return;
     if (to === DelegationState.REJECTED) return; // the parent already got the rejection inline (it was waiting)
     // A parent blocked inside a waiting tool call receives the result inline; don't double-notify.
@@ -139,6 +169,34 @@ export class WorkDispatcher {
       kind: 'late_report',
       message: this.buildLateReportMessage(task)
     });
+  }
+
+  _handleWorkerReconnected({ task, reason }) {
+    if (!task || !task.toAgent || !this._isAgentTerminal(task.toAgent)) return;
+    this._enqueue({
+      terminalId: task.toAgent,
+      correlationId: task.correlationId,
+      kind: 'worker_reconnected',
+      message: this.buildWorkerReconnectedMessage(task, reason)
+    });
+    if (reason === 'context handoff') {
+      task.phase = 'resumed';
+      const handoffs = this.store?.listHandoffs?.(task.correlationId) || [];
+      const latest = handoffs[handoffs.length - 1];
+      const newSessionId = this.sessions?.getActiveSessionId?.(task.toAgent)
+        || this.terminals?.getStatus?.(task.toAgent)?.cliSessionId
+        || task.toSessionId;
+      if (latest && newSessionId) {
+        try {
+          this.store?.setHandoffToSession?.(latest.id, newSessionId);
+        } catch (e) {
+          logger.warn('SESSION:HANDOFF_LINK_FAILED', `Could not record the resumed session for ${task.correlationId}: ${e.message}`);
+        }
+      }
+      task.sessionCount = (task.sessionCount || 0) + 1;
+      this.store?.addEvent(task.correlationId, 'WORKER_RESUMED', 'dispatcher', `Worker resumed in fresh session for task ${task.correlationId}`);
+      this.intercom?._persist?.();
+    }
   }
 
   buildLateReportMessage(task) {
@@ -187,13 +245,44 @@ export class WorkDispatcher {
   // Messages
   // ──────────────────────────────────────────────────────────────────────────
 
+  /**
+   * BUG-036 (C8): Prompt typed into worker terminal on timeout.
+   * Explicitly tells worker NOT to revert anything, but to report what changed via report_task_completion.
+   */
+  buildTaskTimeoutStopMessage(task) {
+    return `[OrcheDev] Time limit expired: task ${task.correlationId} timed out. Stop working on it. Don't revert anything. Report what you changed with report_task_completion (it is recorded as late).`;
+  }
+
+  buildTurnNudgeMessage(task, errorText) {
+    return buildTurnNudgeMessage(task, errorText);
+  }
+
+  buildWorkerReconnectedMessage(task, reason) {
+    let handoffContent = null;
+    if (reason === 'context handoff') {
+      const handoffs = this.store?.listHandoffs?.(task.correlationId) || [];
+      const latest = handoffs[handoffs.length - 1];
+      handoffContent = latest?.content || '';
+    }
+    return buildWorkerReconnectedMessage(task, reason, handoffContent);
+  }
+
   buildWakeMessage(task, remaining) {
     const more = remaining > 0 ? ` (${remaining} more waiting after this one)` : '';
-    return [
+    let msg = [
       `[OrcheDev] New task ${task.correlationId} from ${this._label(task.fromAgent)} is next in your work queue${more}.`,
       `Call the workbench tool claim_task with correlationId "${task.correlationId}", then do the work it describes in ${task.cwd}.`,
       `If you need a decision, call ask_parent. When finished, call report_task_completion with a short report of what you did, the files you changed and any test results (or report_task_failure if you cannot finish).`
     ].join(' ');
+
+    const handoffs = this.store?.listHandoffs?.(task.correlationId) || [];
+    if (handoffs.length > 0) {
+      const latest = handoffs[handoffs.length - 1];
+      if (latest?.content) {
+        msg += `\n\nYour previous session left this handoff:\n${latest.content}`;
+      }
+    }
+    return msg;
   }
 
   buildReportMessage(task) {
@@ -444,7 +533,17 @@ export class WorkDispatcher {
         task.parentNotifiedAt = Date.now();
         this.intercom._persist();
       }
-      const type = d.kind === 'report' || d.kind === 'late_report' ? 'PARENT_NOTIFIED' : d.kind === 'advice_request' ? 'ADVICE_DELIVERED' : 'ADVICE_ANSWER_DELIVERED';
+      const type = (d.kind === 'report' || d.kind === 'late_report')
+        ? 'PARENT_NOTIFIED'
+        : d.kind === 'task_timeout_stop'
+          ? 'TASK_TIMEOUT_NOTIFIED'
+          : d.kind === 'turn_nudge'
+            ? 'TURN_NUDGE_DELIVERED'
+            : d.kind === 'worker_reconnected'
+              ? 'WORKER_RECONNECTED_NOTIFIED'
+              : d.kind === 'advice_request'
+                ? 'ADVICE_DELIVERED'
+                : 'ADVICE_ANSWER_DELIVERED';
       this.intercom._emitEvent({
         eventType: type,
         correlationId: d.correlationId,
@@ -475,6 +574,31 @@ export class WorkDispatcher {
       const claimable = this.intercom.getInbox(inst.id, peer?.cwd || null);
       const head = claimable[0];
       if (!head) continue;
+
+      // A fresh session for this task (BUG-041). The idleBlocker check above already ran in this
+      // same tick (nothing is awaited in between), so the restart never lands mid-turn.
+      if (this.sessions && this.sessions.needsFreshSession(inst.id)) {
+        const previous = this.sessions.getActiveSessionId(inst.id);
+        this.sessions.retireSession(inst.id, 'new_task');
+        logger.info('SESSION:FRESH_FOR_TASK', `Restarting ${inst.id} with fresh session before task ${head.correlationId}`, {
+          terminalId: inst.id,
+          taskId: head.correlationId,
+          previous
+        });
+        if (peer) {
+          this.intercom.disconnectAgent({ agentId: inst.id, sessionId: peer.sessionId, tasks: 'fail' });
+        }
+        try {
+          await this.terminals.restartTerminal(inst.id, {});
+        } catch (err) {
+          // The task is still queued; the next pass wakes whatever is running then.
+          logger.error('SESSION:FRESH_RESTART_FAILED', `Could not restart ${inst.id} for a fresh session: ${err.message}`, {
+            terminalId: inst.id, taskId: head.correlationId, error: err.message
+          });
+        }
+        continue;
+      }
+
       if (head.lastWakeAt && now - head.lastWakeAt < this.opts.wakeRetryMs) continue;
       if ((head.wakeCount || 0) >= this.opts.maxWakeAttempts) continue;
       if (head.lastWakeAt) {

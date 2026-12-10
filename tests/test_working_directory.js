@@ -15,7 +15,13 @@ async function run() {
   console.log('===============================================================\n');
 
   const { homeDir, cleanup: cleanupHome } = makeTempHome('workdir_');
-  const server = new WorkbenchServer({ cwd: CWD, port: 0, homeDir });
+  const stubPath = path.join(CWD, 'tests', 'helpers', 'stub_cli.mjs');
+  const server = new WorkbenchServer({
+    cwd: CWD,
+    port: 0,
+    homeDir,
+    cliOverrides: { claude: stubPath, gemini: stubPath }
+  });
   const { port, sessionToken } = await server.start();
   const report = { passed: false, checks: [] };
 

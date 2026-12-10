@@ -14,6 +14,7 @@
 
 import fs from 'fs';
 import { execSync } from 'child_process';
+import { takeRealProfileSnapshot, diffRealProfileSnapshot } from './lib/real_profile_snapshot.mjs';
 
 const REPO = 'Ashish-Jeevanesan/orchedev';
 const sh = (cmd) => execSync(cmd, { encoding: 'utf8' }).trim();
@@ -55,6 +56,16 @@ const TEST_GATE = [
   'node tests/test_update_settings.js',
   'node tests/test_ui_prefs.js',
   'node tests/test_website_policy_links.js',
+  'node tests/test_onboarding_parser.js',
+  'node tests/test_onboarding_api.js',
+  'node tests/test_onboarding_ui.js',
+  'node tests/test_cli_env_isolation.js',
+  'node tests/test_timeout_notify.js',
+  'node tests/test_transcript_mirror.js',
+  'node tests/test_gemini_session_switch.js',
+  'node tests/test_gemini_turn_stall.js',
+  'node tests/test_worker_reconnect.js',
+  'node tests/test_worker_sessions.js',
   ...(fs.existsSync('tests/test_workspaces.js') ? ['node tests/test_workspaces.js'] : []),
 ];
 
@@ -145,6 +156,7 @@ if (dryRun) {
 // ── test gate ────────────────────────────────────────────────────────────────
 if (!skipTests) {
   console.log('\nRunning offline tests…');
+  const beforeSnapshot = takeRealProfileSnapshot();
   for (const cmd of TEST_GATE) {
     try { execSync(cmd, { stdio: 'pipe', timeout: 300000, env: { ...process.env, REQUIRE_BROWSER: '1' } }); console.log('  ✓ ' + cmd); }
     catch (e) {
@@ -153,6 +165,13 @@ if (!skipTests) {
       process.exit(1);
     }
   }
+  const afterSnapshot = takeRealProfileSnapshot();
+  const diff = diffRealProfileSnapshot(beforeSnapshot, afterSnapshot);
+  if (!diff.clean) {
+    console.error('  ✗ Real profile leak detected in test gate:', diff);
+    process.exit(1);
+  }
+  console.log('  ✓ Real profile isolation verified (zero files leaked into host profile)');
 }
 
 // ── bump ─────────────────────────────────────────────────────────────────────

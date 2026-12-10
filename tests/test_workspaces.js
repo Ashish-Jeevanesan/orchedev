@@ -12,6 +12,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ROOT = PROJECT_ROOT;
 
 let passed = 0;
 let failed = 0;
@@ -70,7 +71,7 @@ async function run() {
     const dbPath = path.join(tmpRoot, 'test_workspaces.db');
     const store = new WorkStore({ dbPath });
 
-    assert(SCHEMA_VERSION === 2, 'SCHEMA_VERSION bumped to 2');
+    assert(SCHEMA_VERSION >= 2, 'SCHEMA_VERSION is at least 2 (workspaces; 3 since BUG-041)');
 
     // Verify migration & table structure
     const taskCols = store.db.prepare('PRAGMA table_info(tasks)').all().map(c => c.name);
@@ -179,7 +180,7 @@ async function run() {
     const v1Indices = v1UpgradedStore.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_workspace'").all();
     assert(v1Indices.length === 1, 'idx_tasks_workspace index created on upgraded database');
     const v1Version = v1UpgradedStore.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value;
-    assert(v1Version === '2', 'schema_version updated to 2 on upgraded database');
+    assert(v1Version === String(SCHEMA_VERSION), `a v1 database is upgraded to the current schema_version (${SCHEMA_VERSION}, got ${v1Version})`);
     v1UpgradedStore.close();
 
     // Reopen second time
@@ -230,11 +231,13 @@ async function run() {
     fs.mkdirSync(wsFolder, { recursive: true });
     fs.mkdirSync(tmpHome, { recursive: true });
 
+    const stubPath = path.join(ROOT, 'tests', 'helpers', 'stub_cli.mjs');
     const serverBlank = new WorkbenchServer({
       cwd: tmpRoot,
       dbPath: serverDbPath,
       blankStart: true,
-      homeDir: tmpHome
+      homeDir: tmpHome,
+      cliOverrides: { claude: stubPath, gemini: stubPath }
     });
     const { port: portBlank, sessionToken: tokenBlank } = await serverBlank.start();
 
@@ -523,7 +526,8 @@ async function run() {
     const defaultServer = new WorkbenchServer({
       cwd: tmpRoot,
       blankStart: false,
-      homeDir: tmpHome
+      homeDir: tmpHome,
+      cliOverrides: { claude: stubPath, gemini: stubPath }
     });
     const { port: portDef, sessionToken: tokenDef } = await defaultServer.start();
 

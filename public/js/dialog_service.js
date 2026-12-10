@@ -49,12 +49,21 @@ export class DialogService {
 
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (typeof this.customEscapeHandler === 'function') {
+          this.customEscapeHandler();
+          return;
+        }
         this._dismiss(null);
       }
     });
   }
 
   _dismiss(value) {
+    this.customEscapeHandler = null;
+    if (this._stepKeyHandler) {
+      document.removeEventListener('keydown', this._stepKeyHandler, true);
+      this._stepKeyHandler = null;
+    }
     if (this.activeResolver) {
       const resolve = this.activeResolver;
       this.activeResolver = null;
@@ -381,6 +390,174 @@ export class DialogService {
         const first = controls[0];
         if (first) first.focus();
       });
+    });
+  }
+
+  /**
+   * Multi-step wizard dialog (Section 8 point 1).
+   * steps: [{ title, body, fields?, icon? }]
+   * Resolves with { finished: boolean, values: { [name]: value } }.
+   * Esc, close button or Skip button resolves with { finished: false, values }.
+   */
+  steps({
+    steps = [],
+    finishText = 'Finish',
+    skipText = 'Skip',
+    icon = 'sparkles',
+    skipStepIndex = null
+  } = {}) {
+    this._ensureDom();
+    this.lastFocusedElement = document.activeElement;
+
+    if (!Array.isArray(steps) || steps.length === 0) {
+      return Promise.resolve({ finished: true, values: {} });
+    }
+
+    return new Promise((resolve) => {
+      let currentIdx = 0;
+      const accumulatedValues = {};
+
+      this.activeResolver = (result) => {
+        if (result && typeof result === 'object' && 'finished' in result) {
+          resolve(result);
+        } else {
+          resolve({ finished: false, values: accumulatedValues });
+        }
+      };
+
+      const collectValues = () => {
+        for (const c of this.modalEl.querySelectorAll('[data-name]')) {
+          accumulatedValues[c.dataset.name] = c.value;
+        }
+      };
+
+      const handleSkipOrEsc = () => {
+        collectValues();
+        if (skipStepIndex !== null && currentIdx < skipStepIndex) {
+          currentIdx = skipStepIndex;
+          renderStep();
+        } else {
+          this._dismiss({ finished: false, values: accumulatedValues });
+        }
+      };
+
+      this.customEscapeHandler = handleSkipOrEsc;
+
+      if (this._stepKeyHandler) {
+        document.removeEventListener('keydown', this._stepKeyHandler, true);
+      }
+      this._stepKeyHandler = (e) => {
+        if (!isLayerOpen(this.modalEl)) return;
+        if (e.key === 'Tab') {
+          const focusable = Array.from(this.modalEl.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+          if (focusable.length > 0) {
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (e.shiftKey) {
+              if (document.activeElement === first || !this.modalEl.contains(document.activeElement)) {
+                e.preventDefault();
+                last.focus();
+              }
+            } else {
+              if (document.activeElement === last || !this.modalEl.contains(document.activeElement)) {
+                e.preventDefault();
+                first.focus();
+              }
+            }
+          }
+        }
+      };
+      document.addEventListener('keydown', this._stepKeyHandler, true);
+
+      const renderStep = () => {
+        const step = steps[currentIdx];
+        const stepIcon = step.icon || icon;
+        const iconHtml = getIcon(stepIcon, 18, 'dialog-icon');
+        const fields = step.fields || [];
+
+        const fieldHtml = fields.map((f, idx) => {
+          const id = `dialog-step-field-${idx}`;
+          const label = `<label class="dialog-field-label" for="${id}">${this._escape(f.label || f.name)}${f.required ? ' <span class="req">*</span>' : ''}</label>`;
+          const help = f.help ? `<div class="help-text" data-help-for="${this._escape(f.name)}">${this._escape(f.help)}</div>` : '';
+          let control;
+          const curVal = accumulatedValues[f.name] !== undefined ? accumulatedValues[f.name] : f.value;
+          if (f.type === 'select') {
+            const opts = (f.options || []).map(o => {
+              const sel = String(o.value) === String(curVal ?? '') ? 'selected' : '';
+              const dis = o.disabled ? 'disabled' : '';
+              return `<option value="${this._escape(String(o.value))}" ${sel} ${dis}>${this._escape(o.label)}</option>`;
+            }).join('');
+            control = `<select id="${id}" data-name="${this._escape(f.name)}" class="select-input">${opts}</select>`;
+          } else {
+            control = `<input type="text" id="${id}" data-name="${this._escape(f.name)}" class="search-input dialog-text-input" placeholder="${this._escape(f.placeholder || '')}" value="${this._escape(curVal || '')}" />`;
+          }
+          return `<div class="dialog-field">${label}${control}${help}</div>`;
+        }).join('');
+
+        const isLast = currentIdx === steps.length - 1;
+        const nextLabel = isLast ? finishText : 'Next';
+
+        const bodyHtml = step.body ? step.body.split(/\n\s*\n/).map((p, i) =>
+          `<p class="dialog-message" style="${i === 0 ? 'margin-top:0;' : ''}white-space:pre-line;">${this._escape(p.trim())}</p>`
+        ).join('') : '';
+
+        this.modalEl.innerHTML = `
+          <div class="modal-dialog modal-dialog-sm" role="document">
+            <div class="modal-header">
+              <div class="modal-title" id="dialog-modal-title">
+                <span class="modal-icon">${iconHtml}</span>
+                <span>${this._escape(step.title)}</span>
+              </div>
+              <button class="btn-close" id="btn-dialog-close" title="Skip (Esc)">&times;</button>
+            </div>
+            <div class="modal-body">
+              <div class="dialog-step-badge" style="font-size:11px;color:var(--text-muted,#8e8e93);margin-bottom:8px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Step ${currentIdx + 1} of ${steps.length}</div>
+              ${bodyHtml}
+              ${fieldHtml ? `<div class="dialog-form">${fieldHtml}</div>` : ''}
+            </div>
+            <div class="modal-footer" style="display:flex;justify-content:space-between;">
+              <button class="btn btn-sm btn-ghost" id="btn-dialog-skip" style="color:var(--text-muted);">${this._escape(skipText)}</button>
+              <div style="display:flex;gap:8px;">
+                ${currentIdx > 0 ? `<button class="btn btn-sm btn-secondary" id="btn-dialog-back">Back</button>` : ''}
+                <button class="btn btn-sm btn-primary" id="btn-dialog-next">${this._escape(nextLabel)}</button>
+              </div>
+            </div>
+          </div>
+        `;
+
+        const btnClose = this.modalEl.querySelector('#btn-dialog-close');
+        const btnSkip = this.modalEl.querySelector('#btn-dialog-skip');
+        const btnBack = this.modalEl.querySelector('#btn-dialog-back');
+        const btnNext = this.modalEl.querySelector('#btn-dialog-next');
+
+        btnClose?.addEventListener('click', handleSkipOrEsc);
+        btnSkip?.addEventListener('click', handleSkipOrEsc);
+
+        btnBack?.addEventListener('click', () => {
+          collectValues();
+          if (currentIdx > 0) {
+            currentIdx--;
+            renderStep();
+          }
+        });
+
+        btnNext?.addEventListener('click', () => {
+          collectValues();
+          if (isLast) {
+            this._dismiss({ finished: true, values: accumulatedValues });
+          } else {
+            currentIdx++;
+            renderStep();
+          }
+        });
+
+        requestAnimationFrame(() => {
+          btnNext?.focus();
+        });
+      };
+
+      openLayer(this.modalEl);
+      renderStep();
     });
   }
 

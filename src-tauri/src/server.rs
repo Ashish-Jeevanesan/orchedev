@@ -1,7 +1,8 @@
 //! Starts, watches and stops the bundled Node.js workbench server.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,23 +13,25 @@ use serde::Deserialize;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+use crate::startup::{
+    finish_start_error, parse_ready, pick_path, push_tail, run_with_timeout, spawn_line_reader, wait_ready_or_exit,
+    Ready,
+};
 use crate::AppState;
 
-const READY_PREFIX: &str = "ORCHEDEV_READY ";
 const NOTIFY_PREFIX: &str = "ORCHEDEV_NOTIFY ";
 const READY_TIMEOUT: Duration = Duration::from_secs(45);
+/// macOS before the first successful start: Gatekeeper scans the bundled Node (BUG-039).
+const FIRST_START_TIMEOUT_MAC: Duration = Duration::from_secs(120);
+const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Written after the first successful start; until then macOS gets the longer timeout.
+const STARTED_OK_MARKER: &str = ".started_ok";
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub struct ServerHandle {
     child: Arc<Mutex<Child>>,
     port: Option<u16>,
     token: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Ready {
-    port: u16,
-    token: String,
 }
 
 #[derive(Deserialize)]
@@ -96,24 +99,51 @@ fn app_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// GUI apps on macOS start with a minimal PATH; borrow the login shell's so the agent
-/// CLIs (claude, gemini, codex) installed via Homebrew or npm are found.
-fn login_shell_path() -> Option<String> {
+/// CLIs (claude, gemini, codex) installed via Homebrew or npm are found. A shell that
+/// hangs (a slow profile, a prompt) gets 5 s; then the app's PATH plus Homebrew is used.
+fn login_shell_path(log: &Arc<Mutex<LogState>>) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
+    let start = Instant::now();
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let out = Command::new(shell)
-        .args(["-ilc", "printf '%s' \"$PATH\""])
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-ilc", "printf '%s' \"$PATH\""])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        None
-    } else {
-        Some(path)
-    }
+        .stderr(Stdio::null());
+    let out = run_with_timeout(cmd, LOGIN_SHELL_TIMEOUT);
+    let path = pick_path(out.as_ref(), &std::env::var("PATH").unwrap_or_default());
+    write_log(
+        log,
+        "",
+        &format!(
+            "login shell PATH ({shell}): {} ms, timed out: {}, used: {path}",
+            start.elapsed().as_millis(),
+            out.is_none()
+        ),
+    );
+    Some(path)
+}
+
+fn write_start_header(
+    log: &Arc<Mutex<LogState>>,
+    version: &str,
+    os: &str,
+    arch: &str,
+    node: &Path,
+    app_dir: &Path,
+    data: &Path,
+) {
+    let header = format!(
+        "=== OrcheDev {} starting: os={} arch={} node={} app={} data={} ===",
+        version,
+        os,
+        arch,
+        node.display(),
+        app_dir.display(),
+        data.display()
+    );
+    write_log(log, "", &header);
 }
 
 struct LogState {
@@ -141,7 +171,10 @@ fn open_log_state(data: &Path) -> LogState {
 }
 
 fn fail(app: &AppHandle, message: String) {
-    let log = data_dir(app).join("logs").join("desktop.log");
+    // every start error goes into the log too, whatever step failed
+    let data = data_dir(app);
+    write_log(&Arc::new(Mutex::new(open_log_state(&data))), "", &format!("start failed: {message}"));
+    let log = data.join("logs").join("desktop.log");
     let app2 = app.clone();
     app.dialog()
         .message(format!("{message}\n\nDetails are in {}", log.display()))
@@ -171,6 +204,17 @@ fn start_inner(app: &AppHandle) -> Result<(), String> {
         _ => node_binary(),
     };
 
+    let log = Arc::new(Mutex::new(open_log_state(&data)));
+    write_start_header(
+        &log,
+        &app.package_info().version.to_string(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &node,
+        &app_dir,
+        &data,
+    );
+
     let mut cmd = Command::new(&node);
     cmd.arg(&launcher)
         .current_dir(&data)
@@ -181,7 +225,7 @@ fn start_inner(app: &AppHandle) -> Result<(), String> {
         .stdin(Stdio::piped()) // closed when we exit -> the server shuts itself down
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(path) = login_shell_path() {
+    if let Some(path) = login_shell_path(&log) {
         cmd.env("PATH", path);
     }
     #[cfg(windows)]
@@ -207,45 +251,49 @@ fn start_inner(app: &AppHandle) -> Result<(), String> {
         });
     }
 
-    let log = Arc::new(Mutex::new(open_log_state(&data)));
-    pipe_to_log(stderr, log.clone(), "[server:err] ");
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_done = pipe_to_log(stderr, log.clone(), "[server:err] ", Some(tail.clone()));
 
     // Read stdout until the ready line, then keep logging the rest.
     let (tx, rx) = std::sync::mpsc::channel::<Ready>();
     {
         let log = log.clone();
         let app_handle = app.clone();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(json) = line.strip_prefix(READY_PREFIX) {
-                    if let Ok(r) = serde_json::from_str::<Ready>(json) {
-                        let _ = tx.send(r);
-                        continue; // never write the session token to the log
-                    }
-                }
-                if let Some(json) = line.strip_prefix(NOTIFY_PREFIX) {
-                    handle_notify(&app_handle, json);
-                    continue; // do not write notify lines to the log
-                }
-                // "Check for updates" in the web UI: a manual check, so it also reports
-                // "up to date" and errors.
-                if line.trim() == "ORCHEDEV_CHECK_UPDATES" {
-                    crate::updates::check_in_background(app_handle.clone(), true);
-                    continue;
-                }
-                if line.trim() == "ORCHEDEV_INSTALL_UPDATE" {
-                    crate::updates::install_pending(app_handle.clone());
-                    continue;
-                }
-                write_log(&log, "[server] ", &line);
+        // the reader ends with stdout, so nothing waits on this one
+        let _ = spawn_line_reader(stdout, move |line| {
+            if let Some(r) = parse_ready(&line) {
+                let _ = tx.send(r);
+                return; // never write the session token to the log
             }
+            if let Some(json) = line.strip_prefix(NOTIFY_PREFIX) {
+                handle_notify(&app_handle, json);
+                return; // do not write notify lines to the log
+            }
+            // "Check for updates" in the web UI: a manual check, so it also reports
+            // "up to date" and errors.
+            if line.trim() == "ORCHEDEV_CHECK_UPDATES" {
+                crate::updates::check_in_background(app_handle.clone(), true);
+                return;
+            }
+            if line.trim() == "ORCHEDEV_INSTALL_UPDATE" {
+                crate::updates::install_pending(app_handle.clone());
+                return;
+            }
+            write_log(&log, "[server] ", &line);
         });
     }
 
-    let ready = rx
-        .recv_timeout(READY_TIMEOUT)
-        .map_err(|_| "the workbench server did not report ready in time".to_string())?;
+    // Until the first successful start, macOS gets longer: Gatekeeper scans the bundled
+    // Node on first launch (BUG-039).
+    let marker = data.join(STARTED_OK_MARKER);
+    let ready_timeout = if cfg!(target_os = "macos") && !marker.exists() {
+        FIRST_START_TIMEOUT_MAC
+    } else {
+        READY_TIMEOUT
+    };
+    let ready = wait_ready_or_exit(&rx, &child, ready_timeout)
+        .map_err(|e| finish_start_error(&e, &stderr_done, &tail, cfg!(target_os = "macos")))?;
+    let _ = fs::write(&marker, b"ok\n");
 
     {
         let state = app.state::<AppState>();
@@ -304,12 +352,20 @@ fn rotate_runtime_log(state: &mut LogState) {
     state.bytes_written = state.file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
 }
 
-fn pipe_to_log<R: Read + Send + 'static>(src: R, log: Arc<Mutex<LogState>>, prefix: &'static str) {
-    std::thread::spawn(move || {
-        for line in BufReader::new(src).lines().map_while(Result::ok) {
-            write_log(&log, prefix, &line);
+/// Copies `src` into the log line by line; with `tail`, also keeps the last lines for
+/// the start-up error dialog. The receiver fires when `src` has ended.
+fn pipe_to_log<R: Read + Send + 'static>(
+    src: R,
+    log: Arc<Mutex<LogState>>,
+    prefix: &'static str,
+    tail: Option<Arc<Mutex<VecDeque<String>>>>,
+) -> std::sync::mpsc::Receiver<()> {
+    spawn_line_reader(src, move |line| {
+        if let Some(t) = tail.as_ref() {
+            push_tail(t, line.clone());
         }
-    });
+        write_log(&log, prefix, &line);
+    })
 }
 
 /// If the server exits on its own (Shutdown button in the UI, or a crash), close the app.

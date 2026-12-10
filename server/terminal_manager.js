@@ -15,9 +15,12 @@ import { buildGeminiGuardPolicy, GEMINI_APPROVAL_MODES } from './gemini_guard_po
 import { queryProcessTable, sumProcessTree } from './resource_guard.js';
 import { PROMPT_GUARD } from './work_dispatcher.js';
 import { TERMINAL_STATES } from './intercom_service.js';
+import { findGeminiProjectDir } from './gemini_active_session.js';
 
 // Gemini CLI's RELAUNCH_EXIT_CODE (bundle chunk, 0.72): "start me again" for its relaunch parent.
 const GEMINI_RELAUNCH_EXIT_CODE = 199;
+// BUG-021 / BUG-037: warn when resuming a Gemini chat file over 20 MB.
+const GEMINI_LARGE_RESUME_BYTES = 20 * 1024 * 1024;
 // BUG-026: how long, and how much, startup output is scanned for Gemini "Policy file error" lines.
 const GEMINI_POLICY_SCAN_MS = 60 * 1000;
 const GEMINI_POLICY_SCAN_BYTES = 256 * 1024;
@@ -78,6 +81,47 @@ export function normalizeName(name) {
   return String(name || '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * BUG-038: Extract port and token from a Gemini extension entry args array.
+ */
+export function parseEntryPortAndToken(entry) {
+  if (!entry || !Array.isArray(entry.args)) return null;
+  const portIdx = entry.args.indexOf('--port');
+  const tokenIdx = entry.args.indexOf('--token');
+  if (portIdx === -1 || portIdx + 1 >= entry.args.length) return null;
+  const port = parseInt(entry.args[portIdx + 1], 10);
+  if (isNaN(port) || port <= 0 || port > 65535) return null;
+  const token = tokenIdx !== -1 && tokenIdx + 1 < entry.args.length ? entry.args[tokenIdx + 1] : null;
+  return { port, token };
+}
+
+/**
+ * BUG-038 (Amendment B3): Probe whether an OrcheDev server is actively listening on loopback port.
+ * Checks HTTP GET http://127.0.0.1:<port>/api/health within timeoutMs (default 1000ms).
+ */
+export async function probeServerLiveness(port, timeoutMs = 1000) {
+  if (!port || typeof port !== 'number' || port <= 0 || port > 65535) return false;
+  const start = Date.now();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const duration = Date.now() - start;
+    if (!res.ok) {
+      logger.info('TERMINAL:PROBE_PORT_DEAD', `Probe to port ${port} returned HTTP ${res.status} in ${duration}ms`, { port, status: res.status, duration });
+      return false;
+    }
+    const body = await res.json();
+    const isLive = body && body.status === 'ok';
+    logger.info('TERMINAL:PROBE_RESULT', `Probe to port ${port} ${isLive ? 'succeeded (live OrcheDev)' : 'returned non-ok payload'} in ${duration}ms`, { port, isLive, duration });
+    return isLive;
+  } catch (err) {
+    const duration = Date.now() - start;
+    logger.info('TERMINAL:PROBE_PORT_DEAD', `Probe to port ${port} failed (${err.message}) in ${duration}ms`, { port, error: err.message, duration });
+    return false;
+  }
+}
+
 export class TerminalInstanceError extends Error {
   constructor(message, code = 'ERR_TERMINAL_INSTANCE', status = 400) {
     super(message);
@@ -94,10 +138,89 @@ function tomlString(value) {
   return JSON.stringify(v);
 }
 
+/**
+ * BUG-034 (Amendment A1): Pure environment builder for spawned terminal processes.
+ * Ensures tests running with an isolated homeDir never inherit the host user's profile,
+ * temp folders, or live Gemini/Claude extensions.
+ */
+export function buildSpawnEnv({
+  baseEnv = process.env,
+  configEnv = {},
+  homeDir = null,
+  realHome = os.homedir(),
+  tempDir = null,
+  instanceId = null
+} = {}) {
+  const spawnEnv = { ...baseEnv };
+
+  // Never leak workbench credentials into terminals that are not wired for them.
+  // Also strip any CLAUDE_CODE_* vars inherited from whatever launched this workbench
+  // (e.g. `npm start` run inside a Claude Code session); otherwise a spawned Claude
+  // terminal treats itself as a child of that outer session instead of starting its
+  // own --session-id/--resume-able conversation.
+  // ORCHEDEV_DESKTOP is set by the desktop shell for this server only; a server
+  // started from inside a terminal (npm start, tests) must not think it is the desktop app
+  // and print ORCHEDEV_NOTIFY lines or switch off browser notifications.
+  for (const key of ['WORKBENCH_TOKEN', 'WORKBENCH_PORT', 'WORKBENCH_AGENT_ID', 'WORKBENCH_PROJECT_CWD', 'WORKBENCH_MCP_BRIDGE', 'ORCHEDEV_DESKTOP', 'GEMINI_CLI', 'GEMINI_CLI_IN_SHELL']) {
+    delete spawnEnv[key];
+  }
+  for (const key of Object.keys(spawnEnv)) {
+    if (key.startsWith('CLAUDE_CODE_')) delete spawnEnv[key];
+  }
+
+  // Apply profile/config specific environment variables
+  Object.assign(spawnEnv, configEnv || {});
+
+  // BUG-034: a server started inside an OrcheDev terminal (npm start, tests) inherits that
+  // app's ORCHEDEV_INSTANCE_ID. Never pass it on: set our own, or drop it when we have none,
+  // so a stray CLI can't register with the live app under the live app's ID.
+  for (const k of Object.keys(spawnEnv)) {
+    if (k.toUpperCase() === 'ORCHEDEV_INSTANCE_ID') delete spawnEnv[k];
+  }
+  if (instanceId) {
+    spawnEnv.ORCHEDEV_INSTANCE_ID = instanceId;
+  }
+
+  // Isolate spawned agent environment when homeDir is not the host OS home
+  const isIsolatedHome = homeDir && path.resolve(homeDir) !== path.resolve(realHome);
+  if (isIsolatedHome) {
+    // Case-insensitive deletion of existing host home and temp variables
+    for (const k of Object.keys(spawnEnv)) {
+      const upper = k.toUpperCase();
+      if (upper === 'HOME' || upper === 'USERPROFILE' || upper === 'GEMINI_CLI_HOME' ||
+          upper === 'CLAUDE_CONFIG_DIR' || upper === 'TEMP' || upper === 'TMP') {
+        delete spawnEnv[k];
+      }
+    }
+
+    spawnEnv.HOME = homeDir;
+    spawnEnv.USERPROFILE = homeDir;
+    spawnEnv.GEMINI_CLI_HOME = homeDir;
+    spawnEnv.CLAUDE_CONFIG_DIR = path.join(homeDir, '.claude');
+
+    const isolatedTmp = tempDir || path.join(homeDir, 'tmp');
+    try { fs.mkdirSync(isolatedTmp, { recursive: true }); } catch {}
+    spawnEnv.TEMP = isolatedTmp;
+    spawnEnv.TMP = isolatedTmp;
+
+    if (process.platform === 'win32') {
+      spawnEnv.APPDATA = path.join(homeDir, 'AppData', 'Roaming');
+      spawnEnv.LOCALAPPDATA = path.join(homeDir, 'AppData', 'Local');
+    }
+  }
+
+  return spawnEnv;
+}
+
 export class TerminalManager {
-  constructor({ cwd, profileStore = null, profileStorePath = null, store = null, geminiSettingsPath = null, homeDir = null, nodeHeapMb = null, strictMcp = null, hibernateMinutes = null } = {}) {
+  constructor({ cwd, profileStore = null, profileStorePath = null, store = null, geminiSettingsPath = null, homeDir = null, tempDir = null, serverInstanceId = null, cliOverrides = null, nodeHeapMb = null, strictMcp = null, hibernateMinutes = null } = {}) {
     this.cwd = cwd;
     this.homeDir = homeDir || os.homedir();
+    const isIsolated = path.resolve(this.homeDir) !== path.resolve(os.homedir());
+    this.tempDir = tempDir || (isIsolated ? path.join(this.homeDir, 'tmp') : os.tmpdir());
+    try { fs.mkdirSync(this.tempDir, { recursive: true }); } catch {}
+    this.serverInstanceId = serverInstanceId || null;
+    this.cliOverrides = cliOverrides || null;
     this.projectCwd = cwd;
     this.terminals = new Map(); // id -> terminalRecord (live process state)
     this._lastSize = new Map(); // id -> { cols: number, rows: number } (last known client size)
@@ -136,6 +259,7 @@ export class TerminalManager {
     this._outputWatch = new Map(); // id -> { buffer: '', timer: null, lastDataAt: 0 }
     this._quietListeners = new Map(); // id -> Set<(bufferSnapshot: string) => void>
     this._globalExitListeners = new Set();
+    this._terminalStartedListeners = new Set();
     this._instanceCreatedListeners = new Set();
     this._anyOutputListeners = new Set();
     this._resumeFailureListeners = new Set();
@@ -378,6 +502,12 @@ export class TerminalManager {
   onGlobalExit(listener) {
     if (typeof listener === 'function') {
       this._globalExitListeners.add(listener);
+    }
+  }
+
+  onTerminalStarted(listener) {
+    if (typeof listener === 'function') {
+      this._terminalStartedListeners.add(listener);
     }
   }
 
@@ -660,7 +790,7 @@ export class TerminalManager {
   _claudeTempFile(prefix, id) {
     const port = this.workbenchPort || 'noport';
     const fileName = id === 'claude' ? `${prefix}_${port}.json` : `${prefix}_${id}_${port}.json`;
-    return path.join(os.tmpdir(), fileName);
+    return path.join(this.tempDir, fileName);
   }
 
   _claudeConfigPath(id) {
@@ -750,7 +880,7 @@ export class TerminalManager {
   }
 
   _geminiPolicyPath() {
-    return path.join(os.tmpdir(), 'orchedev_gemini_guard_policy.toml');
+    return path.join(this.tempDir, 'orchedev_gemini_guard_policy.toml');
   }
 
   /** Writes OrcheDev's deny-rule policy for Gemini (see gemini_guard_policy.js). Returns its path, or null. */
@@ -856,6 +986,11 @@ export class TerminalManager {
 
   isHibernating(id) {
     return this._hibernating.has(id);
+  }
+
+  /** Session IDs of hibernated terminals: waking resumes them, so their chat files must stay (BUG-041). */
+  getHibernatedSessionIds() {
+    return [...this._hibernating.values()].map((h) => h && h.cliSessionId).filter(Boolean);
   }
 
   onHibernate(listener) {
@@ -1020,7 +1155,16 @@ export class TerminalManager {
         await ProcessManager.terminateProcessTree(term.pid);
       } catch (e) {}
     }
-    this._cleanupTerminalConfig(id, term.instanceId, term.cwd);
+
+    const serverKey = this._geminiServerName(id);
+    const displaced = this._displacedGeminiEntries.get(serverKey);
+    let isDisplacedLive = false;
+    if (displaced) {
+      const info = parseEntryPortAndToken(displaced);
+      isDisplacedLive = info && info.port ? await probeServerLiveness(info.port, 1000) : false;
+    }
+
+    this._cleanupTerminalConfig(id, term.instanceId, term.cwd, isDisplacedLive);
 
     for (const fn of this._hibernateListeners) {
       try {
@@ -1199,6 +1343,17 @@ export class TerminalManager {
       throw new TerminalInstanceError(`Command '${command}' for terminal '${id}' was not found on this machine`, 'ERR_COMMAND_NOT_FOUND', 400);
     }
 
+    // BUG-034 / A5: Allow tests to substitute a test stub CLI before isNodeFile
+    if (this.cliOverrides && this.cliOverrides[inst.integration]) {
+      const stubPath = this.cliOverrides[inst.integration];
+      spec = {
+        file: process.execPath,
+        resolvedPath: stubPath,
+        prefixArgs: [stubPath],
+        env: {}
+      };
+    }
+
     const nodeHeapMb = this.getNodeHeapMb();
     // Node plus a script: either the resolver unwrapped an npm shim or a .js command
     // (prefixArgs = [script]), or the profile itself is "node" with the script as its first arg.
@@ -1256,7 +1411,10 @@ export class TerminalManager {
             mcpServers: {
               workbench: {
                 command: process.execPath, // the same node that runs the workbench (bundled in the desktop app)
-                args: this._bridgeArgs(id, inst.primary ? null : inst.role, resolvedCwd)
+                args: this._bridgeArgs(id, inst.primary ? null : inst.role, resolvedCwd),
+                env: {
+                  ...(this.serverInstanceId ? { ORCHEDEV_INSTANCE_ID: this.serverInstanceId } : {})
+                }
               }
             }
           };
@@ -1375,6 +1533,84 @@ export class TerminalManager {
     if (portIdx === -1 || tokenIdx === -1) return false;
     return entry.args[portIdx + 1] === String(this.workbenchPort) &&
            entry.args[tokenIdx + 1] === this.sessionToken;
+  }
+
+  /**
+   * BUG-038 (Amendments B1, B3): Probes existing foreign entries in gemini-extension.json
+   * and drops any dead entries (unclean exits/updaters).
+   * Runs in two phases:
+   * (1) async probe of all foreign ports without holding file locks
+   * (2) synchronous re-read, mutation, and atomic rename.
+   */
+  async probeAndCleanStaleGeminiExtension() {
+    const extPath = this._geminiExtensionPath();
+    if (!fs.existsSync(extPath)) return;
+
+    // Phase 1 (B1): Read snapshot and probe foreign ports asynchronously
+    let snapshot = null;
+    try {
+      snapshot = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    } catch {
+      return;
+    }
+
+    if (!snapshot || typeof snapshot !== 'object' || !snapshot.mcpServers) return;
+
+    const livePorts = new Set();
+    for (const [serverName, entry] of Object.entries(snapshot.mcpServers)) {
+      if (this._isOurGeminiEntry(entry)) continue;
+      const info = parseEntryPortAndToken(entry);
+      if (info && info.port) {
+        const isLive = await probeServerLiveness(info.port, 1000);
+        if (isLive) livePorts.add(info.port);
+      }
+    }
+
+    // Phase 2 (B1): Synchronous re-read and atomic write (no await between read and write)
+    if (!fs.existsSync(extPath)) return;
+    let current = null;
+    try {
+      current = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    } catch {
+      return;
+    }
+
+    if (!current || typeof current !== 'object' || !current.mcpServers) return;
+
+    let modified = false;
+    for (const [serverName, entry] of Object.entries(current.mcpServers)) {
+      if (this._isOurGeminiEntry(entry)) continue;
+      const info = parseEntryPortAndToken(entry);
+      const isLive = info && info.port ? livePorts.has(info.port) : false;
+
+      if (!isLive) {
+        delete current.mcpServers[serverName];
+        this._displacedGeminiEntries.delete(serverName);
+        modified = true;
+        logger.info('TERMINAL:CONFIG_STALE_DROPPED',
+          `Dropped dead Gemini extension entry '${serverName}' (port ${info?.port || 'unknown'} is not listening)`,
+          { serverName, port: info?.port }
+        );
+      } else if (!this._displacedGeminiEntries.has(serverName)) {
+        this._displacedGeminiEntries.set(serverName, entry);
+        logger.info('TERMINAL:CONFIG_DISPLACED',
+          `Gemini extension entry '${serverName}' belonged to another OrcheDev server; it is put back when this server is done with it`,
+          { serverName, port: info?.port }
+        );
+      }
+    }
+
+    if (modified) {
+      const extDir = this._geminiExtensionDir();
+      if (Object.keys(current.mcpServers).length === 0) {
+        try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
+        logger.info('TERMINAL:CONFIG_UNLINKED', `Removed empty Gemini extension directory after dropping dead entries: ${extDir}`);
+      } else {
+        const tmpFile = path.join(extDir, `gemini-extension.json.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+        fs.writeFileSync(tmpFile, JSON.stringify(current, null, 2), 'utf8');
+        fs.renameSync(tmpFile, extPath);
+      }
+    }
   }
 
   /** True when a Claude MCP configuration file carries this server's port and session token. */
@@ -1568,25 +1804,58 @@ export class TerminalManager {
 
     this._lastSize.set(id, { cols: targetCols, rows: targetRows });
 
-    // Never leak workbench credentials into terminals that are not wired for them.
-    // Also strip any CLAUDE_CODE_* vars inherited from whatever launched this workbench
-    // (e.g. `npm start` run inside a Claude Code session); otherwise a spawned Claude
-    // terminal treats itself as a child of that outer session instead of starting its
-    // own --session-id/--resume-able conversation.
-    const spawnEnv = { ...process.env };
-    // ORCHEDEV_DESKTOP is set by the desktop shell for this server only; a server
-    // started from inside a terminal (npm start, tests) must not think it is the desktop app
-    // and print ORCHEDEV_NOTIFY lines or switch off browser notifications.
-    for (const key of ['WORKBENCH_TOKEN', 'WORKBENCH_PORT', 'WORKBENCH_AGENT_ID', 'WORKBENCH_PROJECT_CWD', 'WORKBENCH_MCP_BRIDGE', 'ORCHEDEV_DESKTOP', 'GEMINI_CLI', 'GEMINI_CLI_IN_SHELL']) {
-      delete spawnEnv[key];
-    }
-    for (const key of Object.keys(spawnEnv)) {
-      if (key.startsWith('CLAUDE_CODE_')) delete spawnEnv[key];
-    }
-    Object.assign(spawnEnv, config.env || {});
+    const spawnEnv = buildSpawnEnv({
+      baseEnv: process.env,
+      configEnv: config.env,
+      homeDir: this.homeDir,
+      realHome: os.homedir(),
+      tempDir: this.tempDir,
+      instanceId: this.serverInstanceId
+    });
 
     const appliedCols = Math.max(10, targetCols);
     const appliedRows = Math.max(5, targetRows);
+
+    // BUG-021 / BUG-037: warn when resuming a Gemini chat file over 20 MB
+    let resumeSizeBytes = null;
+    if (inst.integration === 'gemini' && resumeSessionId) {
+      try {
+        const projDir = findGeminiProjectDir(this.homeDir, targetCwd);
+        if (projDir) {
+          const chatsDir = path.join(projDir, 'chats');
+          if (fs.existsSync(chatsDir)) {
+            const files = fs.readdirSync(chatsDir).filter((f) => f.endsWith('.jsonl'));
+            for (const f of files) {
+              const fp = path.join(chatsDir, f);
+              try {
+                const fd = fs.openSync(fp, 'r');
+                const buf = Buffer.alloc(2048);
+                const bytesRead = fs.readSync(fd, buf, 0, 2048, 0);
+                fs.closeSync(fd);
+                const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0];
+                // (Apollo) The ID inside the file decides. The name only has the first 8 characters,
+                // which other sessions can share; use it only when line 1 is not readable JSON.
+                let fileSid = null;
+                try { fileSid = JSON.parse(firstLine).sessionId || null; } catch (e) { fileSid = null; }
+                const isMatch = fileSid ? fileSid === resumeSessionId : f.endsWith(`-${resumeSessionId.slice(0, 8)}.jsonl`);
+                if (isMatch) {
+                  const stat = fs.statSync(fp);
+                  resumeSizeBytes = stat.size;
+                  if (stat.size > GEMINI_LARGE_RESUME_BYTES) {
+                    logger.warn('TERMINAL:GEMINI_LARGE_RESUME', `Resuming large Gemini session ${resumeSessionId.slice(0, 8)} (${(stat.size / (1024 * 1024)).toFixed(1)} MB > 20 MB); this may increase memory and token usage (BUG-021)`, {
+                      terminalId: id,
+                      sessionId: resumeSessionId,
+                      bytes: stat.size
+                    });
+                  }
+                  break;
+                }
+              } catch (e) {}
+            }
+          }
+        }
+      } catch (e) {}
+    }
 
     logger.info('TERMINAL:SPAWN', `Spawning ${id} ConPTY in directory: ${targetCwd}`, {
       id,
@@ -1625,6 +1894,12 @@ export class TerminalManager {
       ptyProcess,
       pid: ptyProcess.pid,
       cliSessionId,
+      geminiLogSessionId: inst.integration === 'gemini' ? cliSessionId : null,
+      lastResumeHandledAt: 0,
+      resumeSizeBytes,
+      geminiTitleState: null,
+      geminiTitleAt: 0,
+      _titleCarry: '',
       resumeSessionId: resumeSessionId || null,
       approvalMode: config.approvalMode || null,
       // BUG-021: Gemini runs without its own relaunch parent, so OrcheDev restarts it on exit 199.
@@ -1674,6 +1949,28 @@ export class TerminalManager {
       // 3. Feed the debounced quiet-output watch (approval-prompt detection, idle checks)
       this._feedOutputWatch(id, data);
 
+      // BUG-040: Gemini title state tracking (◇ ready, ✋ action, ✦ working)
+      if (inst.integration === 'gemini') {
+        const text = (terminalRecord._titleCarry || '') + data;
+        terminalRecord._titleCarry = text.slice(-200);
+        const matches = [...text.matchAll(/\x1b\](?:0|2);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)];
+        if (matches.length > 0) {
+          const lastTitle = matches[matches.length - 1][1];
+          const trimmed = lastTitle.trim();
+          if (trimmed.length > 0) {
+            const firstChar = Array.from(trimmed)[0];
+            let state = null;
+            if (firstChar === '◇') state = 'ready';
+            else if (firstChar === '✋') state = 'action';
+            else if (firstChar === '✦') state = 'working';
+            if (state && state !== terminalRecord.geminiTitleState) {
+              terminalRecord.geminiTitleState = state;
+              terminalRecord.geminiTitleAt = Date.now();
+            }
+          }
+        }
+      }
+
       // 4. BUG-026: scan startup output for Gemini policy errors (first 60 s or first 256 KB, whichever comes first)
       if (terminalRecord._policyScanActive) {
         if (Date.now() - terminalRecord.startTime > GEMINI_POLICY_SCAN_MS
@@ -1720,6 +2017,9 @@ export class TerminalManager {
     });
 
     this.terminals.set(id, terminalRecord);
+    for (const fn of this._terminalStartedListeners) {
+      try { fn(id, cliSessionId, !!resumeSessionId); } catch (e) {}
+    }
     logger.info('TERMINAL:SPAWNED', `Successfully spawned ${id} ConPTY (PID ${ptyProcess.pid}) in ${targetCwd}`, {
       id,
       pid: ptyProcess.pid,
@@ -1934,6 +2234,33 @@ export class TerminalManager {
     term.ptyProcess.write(data);
   }
 
+  /**
+   * BUG-037: Switches a terminal's active cliSessionId and records the resume timestamp.
+   * @param {string} id
+   * @param {string} sessionId
+   * @param {number} resumeAt
+   * @returns {string|null} Old session ID
+   */
+  switchCliSession(id, sessionId, resumeAt) {
+    const term = this.terminals.get(id);
+    if (!term) return null;
+    const oldId = term.cliSessionId;
+    term.cliSessionId = sessionId;
+    term.lastResumeHandledAt = resumeAt;
+    return oldId;
+  }
+
+  /**
+   * BUG-037: Marks a /resume command as handled so it is not re-evaluated.
+   * @param {string} id
+   * @param {number} resumeAt
+   */
+  markResumeHandled(id, resumeAt) {
+    const term = this.terminals.get(id);
+    if (!term) return;
+    term.lastResumeHandledAt = resumeAt;
+  }
+
   /** Visible text at the bottom of a terminal (ANSI stripped). */
   getScreenTail(id, chars = 2500) {
     const term = this.terminals.get(id);
@@ -1949,7 +2276,9 @@ export class TerminalManager {
       lastOutputAt: term.lastOutputAt,
       lastUserInputAt: term.lastUserInputAt,
       lastInjectAt: term.lastInjectAt,
-      startTime: term.startTime
+      startTime: term.startTime,
+      titleState: term.geminiTitleState || null,
+      titleAt: term.geminiTitleAt || 0
     };
   }
 
@@ -2030,7 +2359,7 @@ export class TerminalManager {
     return false;
   }
 
-  _cleanupTerminalConfig(id, instanceId = null, targetCwd = null) {
+  _cleanupTerminalConfig(id, instanceId = null, targetCwd = null, isDisplacedLive = false) {
     if (instanceId && this.activeInstanceIds.get(id) !== instanceId) {
       // Newer instance has already started; do not touch active config
       return;
@@ -2085,9 +2414,15 @@ export class TerminalManager {
             }
             const displaced = this._displacedGeminiEntries.get(serverKey);
             if (displaced) {
-              current.mcpServers[serverKey] = displaced;
-              this._displacedGeminiEntries.delete(serverKey);
-              logger.info('TERMINAL:CONFIG_RESTORED', `Put back another OrcheDev server's '${serverKey}' entry in ${extPath}`);
+              if (isDisplacedLive) {
+                current.mcpServers[serverKey] = displaced;
+                this._displacedGeminiEntries.delete(serverKey);
+                logger.info('TERMINAL:CONFIG_RESTORED', `Put back another OrcheDev server's '${serverKey}' entry in ${extPath}`);
+              } else {
+                delete current.mcpServers[serverKey];
+                this._displacedGeminiEntries.delete(serverKey);
+                logger.info('TERMINAL:CONFIG_STALE_DROPPED', `Dropped dead Gemini extension entry '${serverKey}' instead of restoring it (port is dead)`);
+              }
             } else {
               delete current.mcpServers[serverKey];
             }
@@ -2134,7 +2469,16 @@ export class TerminalManager {
       this._memoryThresholdState.delete(id);
       this._hibernating.delete(id);
       this._idleSince.delete(id);
-      this._cleanupTerminalConfig(id, instanceId, term.cwd);
+
+      const serverKey = this._geminiServerName(id);
+      const displaced = this._displacedGeminiEntries.get(serverKey);
+      let isDisplacedLive = false;
+      if (displaced) {
+        const info = parseEntryPortAndToken(displaced);
+        isDisplacedLive = info && info.port ? await probeServerLiveness(info.port, 1000) : false;
+      }
+
+      this._cleanupTerminalConfig(id, instanceId, term.cwd, isDisplacedLive);
       logger.info('TERMINAL:TERMINATED', `Terminal ${id} (PID ${term.pid}) terminated successfully`, {
         id,
         pid: term.pid
@@ -2175,6 +2519,8 @@ export class TerminalManager {
         cols: lastSize?.cols || 80,
         rows: lastSize?.rows || 24,
         cliSessionId: null,
+        logSessionId: null,
+        resumeSizeBytes: null,
         memory: null,
         outOfMemory: oom,
         policyRejected: false,
@@ -2194,6 +2540,8 @@ export class TerminalManager {
       startTime: term.startTime,
       exitCode: term.exitCode,
       cliSessionId: term.cliSessionId || null,
+      logSessionId: term.geminiLogSessionId || null,
+      resumeSizeBytes: term.resumeSizeBytes || null,
       approvalMode: term.approvalMode || null,
       memory: hib ? null : mem,
       outOfMemory: oom || !!term.outOfMemory,
@@ -2247,8 +2595,15 @@ export class TerminalManager {
   async _liveDisplacedGeminiEntries() {
     const live = new Map();
     for (const [key, entry] of this._displacedGeminiEntries) {
-      const port = this._geminiEntryPort(entry);
-      if (port && await this._isPortListening(port)) live.set(key, entry);
+      const info = parseEntryPortAndToken(entry);
+      if (info && info.port && await probeServerLiveness(info.port, 1000)) {
+        live.set(key, entry);
+      } else {
+        logger.info('TERMINAL:CONFIG_STALE_DROPPED',
+          `Dropping dead Gemini extension entry '${key}' on shutdown instead of restoring it (port ${info?.port || 'unknown'} is not listening)`,
+          { serverKey: key, port: info?.port }
+        );
+      }
     }
     return live;
   }

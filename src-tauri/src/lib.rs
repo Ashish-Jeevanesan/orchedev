@@ -10,6 +10,7 @@
 //!      demand from the tray menu).
 
 mod server;
+mod startup;
 mod updates;
 
 use std::sync::Mutex;

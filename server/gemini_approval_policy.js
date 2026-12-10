@@ -168,19 +168,36 @@ function lastHeaderMatch(headerLines, regex) {
   return null;
 }
 
+export const HIDDEN_LINES_MARKER = /\.\.\.\s+(?:(?:first|last)\s+)?\d+\s+(?:lines?\s+)?hidden\b/i;
+
 /** The command of the newest shell prompt, or { error } when it cannot be read safely. */
-function extractRequestedCommand(pre) {
+export function extractRequestedCommand(pre, { allowMultiLine = false } = {}) {
   const { body, header } = splitPromptRegion(pre);
   if (body) {
-    // One line only: a wrapped, multi-line or truncated ("... hidden ...") command may hold
-    // text we cannot see, so it always goes to the human.
-    if (body.length !== 1) return { error: 'multi-line-command' };
-    return { command: body[0].trim() };
+    if (body.length === 1) {
+      // (Apollo) A line Gemini cut off ("…") or a hidden-lines marker hides text we cannot
+      // check, such as a "; rm -rf" tail after a safe-looking start. Always ask the human.
+      if (isTruncatedLine(body[0])) return { error: 'command-truncated' };
+      return { command: body[0].trim(), lines: [body[0].trim()] };
+    }
+    if (allowMultiLine) {
+      if (body.some(isTruncatedLine)) {
+        return { error: 'multi-line-hidden' };
+      }
+      return { command: body.join('\n'), lines: body };
+    }
+    return { error: 'multi-line-command' };
   }
   // No body box (older builds): "Shell <command>" on the header line. \b keeps a window
   // title such as "Windows PowerShell 5.1" from matching.
   const m = lastHeaderMatch(header, /\b(?:Shell|run_shell_command)\s{1,4}(.+)$/);
-  return m ? { command: m[1].trim() } : { error: 'command-not-parsed' };
+  if (m && isTruncatedLine(m[1])) return { error: 'command-truncated' };
+  return m ? { command: m[1].trim(), lines: [m[1].trim()] } : { error: 'command-not-parsed' };
+}
+
+/** A command line that hides text: a hidden-lines marker, or cut off with "…". */
+function isTruncatedLine(line) {
+  return HIDDEN_LINES_MARKER.test(line) || String(line).trim().endsWith('…');
 }
 
 /** The target file of the newest edit prompt, or null. */
@@ -222,9 +239,27 @@ function evaluateShellPrompt(region, sleepMode = false) {
     return { isPrompt: true, decision: 'ESCALATE', reason: 'untrusted-input-marker' };
   }
 
-  const { command, error } = extractRequestedCommand(region.pre);
+  const { command, lines, error } = extractRequestedCommand(region.pre, { allowMultiLine: sleepMode });
   if (!command) {
     return { isPrompt: true, decision: 'ESCALATE', reason: error || 'command-not-parsed' };
+  }
+
+  if (lines && lines.length > 1) {
+    // Multi-line in Sleep Mode: verify every line on its own, joined with '', and joined with ' '
+    for (const line of lines) {
+      if (hasChainingOrPiping(line) || DANGEROUS_PATTERNS.some((p) => p.test(line))) {
+        return { isPrompt: true, decision: 'ESCALATE', reason: 'matches-dangerous-pattern', command };
+      }
+    }
+    const joinEmpty = lines.join('');
+    if (hasChainingOrPiping(joinEmpty) || DANGEROUS_PATTERNS.some((p) => p.test(joinEmpty))) {
+      return { isPrompt: true, decision: 'ESCALATE', reason: 'matches-dangerous-pattern', command };
+    }
+    const joinSpace = lines.join(' ');
+    if (hasChainingOrPiping(joinSpace) || DANGEROUS_PATTERNS.some((p) => p.test(joinSpace))) {
+      return { isPrompt: true, decision: 'ESCALATE', reason: 'matches-dangerous-pattern', command };
+    }
+    return { isPrompt: true, decision: 'AUTO_APPROVE', reason: 'sleep-mode-multi-line', command };
   }
 
   if (hasChainingOrPiping(command) || DANGEROUS_PATTERNS.some((p) => p.test(command))) {
@@ -266,6 +301,21 @@ function evaluateEditPrompt(region, context) {
         decision: 'AUTO_APPROVE',
         reason: `delegated-task:${task.correlationId}`,
         command: fileName
+      };
+    }
+  }
+
+  // BUG-036: Check if file matches expected files of a recently timed-out task
+  const timedOutTasks = (context && context.recentlyTimedOutTasks) || [];
+  for (const task of timedOutTasks) {
+    const matchedEntry = fileMatchesExpected(fileName, task.expectedFiles);
+    if (matchedEntry) {
+      return {
+        isPrompt: true,
+        decision: 'ESCALATE',
+        reason: 'timed-out-task',
+        command: fileName,
+        correlationId: task.correlationId
       };
     }
   }

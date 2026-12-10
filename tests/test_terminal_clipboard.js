@@ -13,6 +13,8 @@ import { fileURLToPath } from 'url';
 import { WorkbenchServer } from '../server/server.js';
 import { makeTempHome } from './helpers/temp_home.js';
 
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
 let passed = 0;
 let failed = 0;
 const assert = (cond, desc, detail = '') => {
@@ -111,19 +113,24 @@ async function main() {
   process.env.FAKE_ECHO_NO_BRACKET = '0';
   process.env.FAKE_ECHO_MOUSE = '0';
 
+  const stubPath = path.join(ROOT, 'tests', 'helpers', 'stub_cli.mjs');
   const server = new WorkbenchServer({
     cwd: work,
     port: 0,
     homeDir,
     blankStart: false,
-    dbPath: path.join(work, 'cb.db')
+    dbPath: path.join(work, 'cb.db'),
+    cliOverrides: { gemini: stubPath }
   });
 
   // Pre-seed an active workspace so workbench-layout and terminal-wrapper are visible immediately
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
   const wsRecord = { id: 'ws-main', name: 'Main WS', rootDir: work, createdAt: Date.now(), updatedAt: Date.now() };
   server.store.saveWorkspace(wsRecord);
   server.store.setActiveWorkspace('ws-main');
   server.store.setSetting('notice.privacyAcknowledged', true);
+  server.store.setSetting('onboarding.completed', true);
+  server.store.setSetting('onboarding.lastSeenVersion', pkgVersion);
   server.activeWorkspaceId = 'ws-main';
 
   let proc = null;

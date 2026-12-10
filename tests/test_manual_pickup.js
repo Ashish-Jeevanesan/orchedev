@@ -4,6 +4,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { fileURLToPath } from 'url';
 import { WorkDispatcher } from '../server/work_dispatcher.js';
 import { IntercomService, DelegationState } from '../server/intercom_service.js';
 import { TerminalManager } from '../server/terminal_manager.js';
@@ -177,6 +178,7 @@ async function runTests() {
     console.log('\n[Part 6] REST endpoint POST /api/terminals/:id/pickup');
     const tmpHome = path.join(tmpRoot, 'home');
     fs.mkdirSync(tmpHome, { recursive: true });
+    const stubPath = fileURLToPath(new URL('./helpers/stub_cli.mjs', import.meta.url));
     const server = new WorkbenchServer({
       cwd: serverCwd,
       port: 0,
@@ -185,7 +187,8 @@ async function runTests() {
       dispatch: true,
       usageScan: false,
       agentApproval: 'auto',
-      homeDir: tmpHome
+      homeDir: tmpHome,
+      cliOverrides: { claude: stubPath, gemini: stubPath }
     });
 
     const { port, sessionToken } = await server.start();

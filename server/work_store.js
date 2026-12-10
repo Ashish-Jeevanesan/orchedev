@@ -23,7 +23,7 @@ process.emitWarning = function (warning, ...args) {
 const { DatabaseSync } = await import('node:sqlite');
 process.emitWarning = originalEmitWarning;
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (
@@ -85,6 +85,38 @@ const SCHEMA = `
     key   TEXT PRIMARY KEY,
     value TEXT
   );
+  CREATE TABLE IF NOT EXISTS worker_sessions (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    terminal_id        TEXT NOT NULL,
+    agent              TEXT NOT NULL,
+    cli_session_id     TEXT NOT NULL,
+    generation         INTEGER NOT NULL,
+    owned              INTEGER NOT NULL DEFAULT 1,
+    started_at         INTEGER NOT NULL,
+    ended_at           INTEGER,
+    end_reason         TEXT,
+    task_count         INTEGER NOT NULL DEFAULT 0,
+    last_task_id       TEXT,
+    model              TEXT,
+    last_input_tokens  INTEGER,
+    peak_input_tokens  INTEGER,
+    file_bytes         INTEGER,
+    deleted_at         INTEGER,
+    mirror_deleted_at  INTEGER,
+    cwd                TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_ws_terminal ON worker_sessions (terminal_id, ended_at);
+  CREATE TABLE IF NOT EXISTS task_handoffs (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id            TEXT NOT NULL,
+    from_session_id    TEXT,
+    to_session_id      TEXT,
+    created_at         INTEGER NOT NULL,
+    source             TEXT NOT NULL,
+    content            TEXT NOT NULL,
+    context_tokens     INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_handoff_task ON task_handoffs (task_id, id);
 `;
 
 export class WorkStore {
@@ -121,6 +153,11 @@ export class WorkStore {
           db.exec('ALTER TABLE tasks ADD COLUMN workspace_id TEXT;');
         }
         db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks (workspace_id);');
+        // BUG-041: a worker session's project folder, so clean-up finds its chat files after a workspace switch
+        const wsCols = db.prepare('PRAGMA table_info(worker_sessions)').all().map(c => c.name);
+        if (!wsCols.includes('cwd')) {
+          db.exec('ALTER TABLE worker_sessions ADD COLUMN cwd TEXT;');
+        }
         db.exec(`
           CREATE TABLE IF NOT EXISTS workspaces (
             id             TEXT PRIMARY KEY,
@@ -254,6 +291,9 @@ export class WorkStore {
     this.db.exec('BEGIN');
     try {
       for (const t of tasks) {
+        const taskData = { ...t };
+        if (taskData.phase === undefined) taskData.phase = 'working';
+        if (taskData.sessionCount === undefined) taskData.sessionCount = 0;
         this.stmts.upsertTask.run(
           t.correlationId,
           Number.isFinite(t.queueSeq) ? t.queueSeq : null,
@@ -264,7 +304,7 @@ export class WorkStore {
           t.queuedAt || null,
           now,
           t.workspaceId || t.workspace_id || null,
-          JSON.stringify(t)
+          JSON.stringify(taskData)
         );
       }
       this.db.exec('COMMIT');
@@ -282,6 +322,8 @@ export class WorkStore {
         if (row.workspace_id && !t.workspaceId) {
           t.workspaceId = row.workspace_id;
         }
+        if (t.phase === undefined) t.phase = 'working';
+        if (t.sessionCount === undefined) t.sessionCount = 0;
         out.push(t);
       } catch (e) {
         logger.warn('STORE:TASK_ROW_SKIPPED', `Skipped unreadable task row: ${e.message}`);
@@ -434,8 +476,13 @@ export class WorkStore {
 
   // ── Events ─────────────────────────────────────────────────────────────────
 
-  addEvent({ correlationId = null, type, actor = 'system', summary = '' }) {
-    this.stmts.addEvent.run(correlationId, Date.now(), String(type), String(actor || 'system'), String(summary || '').slice(0, 2000));
+  addEvent(first, type, actor = 'system', summary = '') {
+    if (typeof first === 'object' && first !== null) {
+      const { correlationId = null, type: t, actor: a = 'system', summary: s = '' } = first;
+      this.stmts.addEvent.run(correlationId, Date.now(), String(t), String(a || 'system'), String(s || '').slice(0, 2000));
+    } else {
+      this.stmts.addEvent.run(first || null, Date.now(), String(type), String(actor || 'system'), String(summary || '').slice(0, 2000));
+    }
   }
 
   listEvents(correlationId) {
@@ -493,6 +540,122 @@ export class WorkStore {
 
   setSetting(key, value) {
     this.stmts.setSetting.run(key, JSON.stringify(value));
+  }
+
+  // ── Worker Sessions & Handoffs ─────────────────────────────────────────────
+
+  openWorkerSession({ terminalId, agent, cliSessionId, generation, owned = 1, startedAt = Date.now(), cwd = null }) {
+    const res = this.db.prepare(`
+      INSERT INTO worker_sessions (terminal_id, agent, cli_session_id, generation, owned, started_at, task_count, cwd)
+      VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(terminalId, agent, cliSessionId, generation, owned ? 1 : 0, startedAt, cwd);
+    return {
+      id: Number(res.lastInsertRowid),
+      terminalId,
+      agent,
+      cliSessionId,
+      generation,
+      owned: owned ? 1 : 0,
+      startedAt,
+      taskCount: 0,
+      cwd
+    };
+  }
+
+  endWorkerSession(id, endReason, endedAt = Date.now()) {
+    return this.db.prepare(`
+      UPDATE worker_sessions
+      SET ended_at = ?, end_reason = ?
+      WHERE id = ? AND ended_at IS NULL
+    `).run(endedAt, endReason, id);
+  }
+
+  updateWorkerSession(id, updates = {}) {
+    const fields = [];
+    const values = [];
+    const map = {
+      taskCount: 'task_count',
+      lastTaskId: 'last_task_id',
+      model: 'model',
+      lastInputTokens: 'last_input_tokens',
+      peakInputTokens: 'peak_input_tokens',
+      fileBytes: 'file_bytes',
+      deletedAt: 'deleted_at',
+      mirrorDeletedAt: 'mirror_deleted_at',
+      endedAt: 'ended_at',
+      endReason: 'end_reason'
+    };
+    for (const [key, col] of Object.entries(map)) {
+      if (updates[key] !== undefined) {
+        fields.push(`${col} = ?`);
+        values.push(updates[key]);
+      }
+    }
+    if (fields.length === 0) return;
+    values.push(id);
+    this.db.prepare(`UPDATE worker_sessions SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  }
+
+  listWorkerSessions({ terminalId, retired } = {}) {
+    let sql = 'SELECT * FROM worker_sessions';
+    const conds = [];
+    const params = [];
+    if (terminalId) {
+      conds.push('terminal_id = ?');
+      params.push(terminalId);
+    }
+    if (retired === true) {
+      conds.push('ended_at IS NOT NULL');
+    } else if (retired === false) {
+      conds.push('ended_at IS NULL');
+    }
+    if (conds.length > 0) {
+      sql += ' WHERE ' + conds.join(' AND ');
+    }
+    sql += ' ORDER BY started_at DESC, id DESC';
+    const rows = this.db.prepare(sql).all(...params);
+    return rows.map(r => ({
+      id: r.id,
+      terminalId: r.terminal_id,
+      agent: r.agent,
+      cliSessionId: r.cli_session_id,
+      generation: r.generation,
+      owned: r.owned,
+      startedAt: r.started_at,
+      endedAt: r.ended_at,
+      endReason: r.end_reason,
+      taskCount: r.task_count,
+      lastTaskId: r.last_task_id,
+      model: r.model,
+      lastInputTokens: r.last_input_tokens,
+      peakInputTokens: r.peak_input_tokens,
+      fileBytes: r.file_bytes,
+      deletedAt: r.deleted_at,
+      mirrorDeletedAt: r.mirror_deleted_at,
+      cwd: r.cwd
+    }));
+  }
+
+  addHandoff({ taskId, fromSessionId = null, toSessionId = null, source = 'agent', content, contextTokens = null, createdAt = Date.now() }) {
+    const res = this.db.prepare(`
+      INSERT INTO task_handoffs (task_id, from_session_id, to_session_id, created_at, source, content, context_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(taskId, fromSessionId, toSessionId, createdAt, source, content, contextTokens);
+    return Number(res.lastInsertRowid);
+  }
+
+  /** Records which CLI session a handoff was resumed in. */
+  setHandoffToSession(handoffId, toSessionId) {
+    this.db.prepare('UPDATE task_handoffs SET to_session_id = ? WHERE id = ?').run(toSessionId, handoffId);
+  }
+
+  listHandoffs(taskId) {
+    const rows = this.db.prepare(`
+      SELECT id, task_id AS taskId, from_session_id AS fromSessionId, to_session_id AS toSessionId,
+             created_at AS createdAt, source, content, context_tokens AS contextTokens
+      FROM task_handoffs WHERE task_id = ? ORDER BY id ASC
+    `).all(taskId);
+    return rows;
   }
 
   close() {

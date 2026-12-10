@@ -17,22 +17,42 @@ import { UsageTracker, parseGeminiFooterQuota } from './usage_tracker.js';
 import { CliSessionRegistry } from './cli_session_registry.js';
 import { SessionPairings } from './session_pairings.js';
 import { TaskCoordinatorService } from './task_coordinator_service.js';
-import { IntercomService, TaskSecurityError } from './intercom_service.js';
+import { IntercomService, TaskSecurityError, capturePartialWorkSinceBaseline } from './intercom_service.js';
 import { WorkspaceAuthorizationService } from './workspace_authorization.js';
 import { logger } from './logger.js';
-import { UI_PREF_KEYS, UI_PREF_MAX_BODY, validateUiPref, readUiPrefs, uiPrefsScriptTag } from './ui_prefs_store.js';
+import { UI_PREF_KEYS, UI_PREF_MAX_BODY, validateUiPref, readUiPrefs, uiPrefsScriptTag, platformHtmlClass } from './ui_prefs_store.js';
 import { OsNotifier } from './os_notifier.js';
 import { ResourceGuard } from './resource_guard.js';
 import { KeepAwakeService } from './keep_awake.js';
 import { evaluate as evaluateGeminiApprovalPrompt } from './gemini_approval_policy.js';
 import { TranscriptMirror } from './transcript_mirror.js';
+import { findGeminiProjectDir, resolveGeminiSwitch, readGeminiContext } from './gemini_active_session.js';
+import { WorkerSessions } from './worker_sessions.js';
+import { buildTurnNudgeMessage } from './work_dispatcher.js';
 import { fileURLToPath as __toPath } from 'url';
+import { formatHandoffPrompt } from './handoff_text.js';
+import { isValidSemver, compareSemver } from './semver.js';
+import { parseChangelogRange } from './changelog_parser.js';
 
 // The desktop shell passes its own version; npm start falls back to package.json.
 const APP_VERSION = process.env.ORCHEDEV_VERSION || (() => {
   try { return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version; } catch (e) { return null; }
 })();
 const __serverDir = path.dirname(__toPath(import.meta.url));
+
+let _cachedChangelog = null;
+function getChangelogContent() {
+  if (_cachedChangelog !== null) return _cachedChangelog;
+  try {
+    const changelogPath = path.join(__serverDir, '..', 'CHANGELOG.md');
+    if (fs.existsSync(changelogPath)) {
+      _cachedChangelog = fs.readFileSync(changelogPath, 'utf8');
+      return _cachedChangelog;
+    }
+  } catch {}
+  _cachedChangelog = '';
+  return _cachedChangelog;
+}
 
 function openFolderPicker() {
   return new Promise((resolve, reject) => {
@@ -108,11 +128,19 @@ export class WorkbenchServer {
     blankStart = false,
     homeDir = null,
     tempDir = null,
-    prePrepare = true
+    prePrepare = true,
+    serverInstanceId = null,
+    cliOverrides = null,
+    sleepSwitchMaxWaitMinutes = null
   }) {
+    this.serverInstanceId = serverInstanceId || crypto.randomUUID();
     this.cwd = cwd;
     this.homeDir = homeDir || os.homedir();
-    this.tempDir = tempDir || os.tmpdir(); // only /api/integrations/remove reads this (tests pass a scratch folder)
+    const isIsolated = path.resolve(this.homeDir) !== path.resolve(os.homedir());
+    this.tempDir = tempDir || (isIsolated ? path.join(this.homeDir, 'tmp') : os.tmpdir());
+    this.cliOverrides = cliOverrides || null;
+    this._sleepSwitchMaxWaitMinutesOverride = sleepSwitchMaxWaitMinutes;
+    this._now = () => Date.now();
     this.prePrepare = prePrepare !== false;
     this.usageScanning = usageScan; // scan ~/.codex and ~/.gemini for plan usage
     this.port = port;
@@ -141,13 +169,40 @@ export class WorkbenchServer {
     this.dispatchOptions = dispatch;
     this.dispatcher = null;
 
-    this.terminalManager = new TerminalManager({ cwd, profileStorePath, store: this.store, homeDir: this.homeDir });
+    this.terminalManager = new TerminalManager({
+      cwd,
+      profileStorePath,
+      store: this.store,
+      homeDir: this.homeDir,
+      tempDir: this.tempDir,
+      serverInstanceId: this.serverInstanceId,
+      cliOverrides: this.cliOverrides
+    });
     this.cliSessionRegistry = new CliSessionRegistry({ cwd, homeDir: this.homeDir });
     this.sessionPairings = new SessionPairings({ cwd });
     this.transcriptMirror = new TranscriptMirror({ cwd, homeDir: this.homeDir });
-    this.terminalManager.onGlobalExit((id) => {
+    this.terminalManager.onGlobalExit((id, exitCode) => {
       this._mirrorTerminal(id);
-      this._releaseAgentPeer(id, 'Terminal process exited');
+      const termRec = this.terminalManager.terminals.get(id);
+      // If the terminal has already restarted into a new RUNNING process, ignore the old process's exit
+      if (termRec && termRec.status === 'RUNNING') {
+        return;
+      }
+      // 'turn_error' belongs to the turn-stall path (Part B); a process exit is 'exited'
+      this.workerSessions?.onTerminalExited(id, 'exited');
+      const inst = this.terminalManager.getInstance(id);
+      const isGemini = inst?.integration === 'gemini' || id.startsWith('gemini');
+      const isRelaunch = exitCode === 199 && isGemini && termRec?.noRelaunch;
+      if (isRelaunch) {
+        this._releaseAgentPeer(id, 'Gemini relaunching (exit 199)', { tasks: 'grace' });
+      } else {
+        const codeStr = exitCode !== null && exitCode !== undefined ? `code ${exitCode}` : 'unknown code';
+        const exitErr = `Agent '${id}' exited (${codeStr}) during execution`;
+        this._releaseAgentPeer(id, exitErr, { tasks: 'fail', error: exitErr });
+        if (!this.intercomService?.isReconnectExpected?.(id)) {
+          this.intercomService?.abandonReconnect(id, exitErr);
+        }
+      }
       this._recordSessionPairing();
     });
     this.terminalManager.onResumeFailure(({ id, resumeSessionId, exitCode }) => {
@@ -251,10 +306,14 @@ export class WorkbenchServer {
     // passed with --policy) still refuse calls. Off: --approval-mode default and OrcheDev's
     // prompt rules (gemini_approval_policy.js). Off on every process start; never persisted.
     this._geminiSleepMode = false;
-    // BUG-019: Gemini terminals waiting to switch --approval-mode until their turn ends.
-    this._geminiModePending = new Set();
+    // BUG-019 / BUG-035: Gemini terminals waiting to switch --approval-mode until their turn ends (or forced at safe point).
+    // Map of terminalId -> { since: number, mode: string, overdue: boolean, forced: boolean }
+    this._geminiModePending = new Map();
     this._geminiModeSwitching = new Set();
     this._geminiModeTimer = null;
+    // BUG-040: Gemini stall tracking: terminalId -> { task, at, error, nudged }
+    this._geminiStalls = new Map();
+    this._geminiTurnCheckTimer = null;
 
     this.osNotifier = new OsNotifier({ desktop: process.env.ORCHEDEV_DESKTOP === '1' });
     this.resourceGuard = null;
@@ -297,12 +356,34 @@ export class WorkbenchServer {
     });
     this.resourceGuard.start();
 
+    this.workerSessions = new WorkerSessions({
+      store: this.store,
+      terminals: this.terminalManager,
+      intercom: this.intercomService,
+      transcriptMirror: this.transcriptMirror,
+      broadcast: (type, payload) => this.broadcastEvent(type, payload),
+      homeDir: this.homeDir,
+      cwd: this.cwd,
+      onThreshold: (terminalId, ctx) => this._onWorkerSessionThreshold(terminalId, ctx)
+    });
+
+    this.terminalManager.onTerminalStarted((id, cliSessionId, resumed) => {
+      this.workerSessions?.onTerminalStarted(id, cliSessionId, resumed);
+    });
+
+    this.intercomService.events.on('task:transition', ({ task, to }) => {
+      if (to === 'RUNNING' && task?.toAgent) {
+        this.workerSessions?.onTaskClaimed(task.toAgent, task.correlationId);
+      }
+    });
+
     if (this.dispatchOptions) {
       this.dispatcher = new WorkDispatcher({
         intercom: this.intercomService,
         terminalManager: this.terminalManager,
         store: this.store,
         resourceGuard: this.resourceGuard,
+        sessions: this.workerSessions,
         broadcast: (type, payload) => this.broadcastEvent(type, payload),
         options: typeof this.dispatchOptions === 'object' ? this.dispatchOptions : {}
       });
@@ -315,7 +396,10 @@ export class WorkbenchServer {
       broadcast: (type, payload) => this.broadcastEvent(type, payload),
       extraWaiting: (id) => {
         const blk = this._geminiApprovalBlocks.get(id);
-        return blk ? `Waiting for you to answer a permission prompt${blk.command ? `: ${blk.command}` : ''}` : null;
+        if (blk) return `Waiting for you to answer a permission prompt${blk.command ? `: ${blk.command}` : ''}`;
+        const stall = this._geminiStalls?.get(id);
+        if (stall) return `Gemini stopped (${stall.error}) while on task ${stall.task.correlationId}. Type "continue" in its terminal`;
+        return null;
       }
     });
     this.activity.start();
@@ -366,20 +450,24 @@ export class WorkbenchServer {
     return new Promise((resolve, reject) => {
       // Bind strictly to 127.0.0.1 (loopback only)
       this.server.listen(this.port, '127.0.0.1', () => {
-        this.allocatedPort = this.server.address().port;
-        this.terminalManager.setWorkbenchConnection({
-          port: this.allocatedPort,
-          sessionToken: this.sessionToken
-        });
-        if (this.prePrepare) {
-          for (const id of ['claude', 'gemini']) {
-            try {
-              this.terminalManager.getTerminalConfig(id);
-            } catch (err) {
-              logger.warn('TERMINAL:PREPARE_SKIPPED', `Could not pre-prepare ${id} MCP configuration: ${err.message}`);
+        (async () => {
+          this.allocatedPort = this.server.address().port;
+          this.terminalManager.setWorkbenchConnection({
+            port: this.allocatedPort,
+            sessionToken: this.sessionToken
+          });
+          try {
+            await this.terminalManager.probeAndCleanStaleGeminiExtension();
+          } catch (e) {}
+          if (this.prePrepare) {
+            for (const id of ['claude', 'gemini']) {
+              try {
+                this.terminalManager.getTerminalConfig(id);
+              } catch (err) {
+                logger.warn('TERMINAL:PREPARE_SKIPPED', `Could not pre-prepare ${id} MCP configuration: ${err.message}`);
+              }
             }
           }
-        }
         console.log(`[WorkbenchServer] Listening strictly on 127.0.0.1:${this.allocatedPort}`);
         this._mirrorUpdateSettings();
 
@@ -402,6 +490,19 @@ export class WorkbenchServer {
           }
         });
 
+        // BUG-040: Periodic turn-end stall check for Gemini terminals
+        if (!this._geminiTurnCheckTimer) {
+          this._geminiTurnCheckTimer = setInterval(() => {
+            this._reconcileGeminiApprovalModes('turn check tick');
+            for (const inst of this.terminalManager.instances.values()) {
+              if (inst.integration === 'gemini') {
+                this._checkGeminiTurnEnd(inst.id);
+              }
+            }
+          }, 2000);
+          this._geminiTurnCheckTimer.unref?.();
+        }
+
         // 10s debounced mirror trigger on any terminal output (ensures mid-turn and chunked output are mirrored)
         this.terminalManager.onAnyOutput((id) => this._scheduleDebouncedMirror(id));
 
@@ -420,6 +521,7 @@ export class WorkbenchServer {
           port: this.allocatedPort,
           sessionToken: this.sessionToken
         });
+        })().catch(reject);
       });
 
       this.server.on('error', reject);
@@ -549,6 +651,7 @@ export class WorkbenchServer {
     });
     // Transcripts can be many MB: mirror through the per-terminal debounce, not on every quiet event.
     this.terminalManager.onQuietOutput(id, () => this._scheduleDebouncedMirror(id));
+    this.terminalManager.onQuietOutput(id, () => this._checkGeminiTurnEnd(id));
   }
 
   _watchClaudeTerminal(id) {
@@ -569,14 +672,24 @@ export class WorkbenchServer {
 
   _mirrorTerminal(id) {
     if (!id) return;
-    const status = this.terminalManager.getStatus(id);
-    if (!status?.cliSessionId) return;
     const inst = this.terminalManager.getInstance(id);
     const integration = inst?.integration || (id.startsWith('claude') ? 'claude' : id.startsWith('gemini') ? 'gemini' : null);
+    if (integration === 'gemini') {
+      this._refreshGeminiSession(id);
+    }
+    const status = this.terminalManager.getStatus(id);
+    if (!status?.cliSessionId) return;
     if (integration === 'claude') {
       this.transcriptMirror.mirrorClaude(status.cliSessionId, this.currentProjectCwd);
     } else if (integration === 'gemini') {
       this.transcriptMirror.mirrorGemini(status.cliSessionId, this.currentProjectCwd);
+      const chatPath = this.transcriptMirror.getGeminiChatPath(status.cliSessionId, this.currentProjectCwd);
+      if (chatPath && this.workerSessions) {
+        const ctx = readGeminiContext(chatPath);
+        if (ctx) {
+          this.workerSessions.updateContext(id, ctx);
+        }
+      }
     }
     this._recordSessionPairing();
   }
@@ -593,9 +706,14 @@ export class WorkbenchServer {
           )
         : [];
 
+      const recentlyTimedOutTasks = this.intercomService
+        ? this.intercomService.getRecentlyTimedOutTasks(terminalId)
+        : [];
+
       const result = evaluateGeminiApprovalPrompt(snapshot, {
         claimedDelegatedTasks,
         claimedClaudeDelegatedTasks: claimedDelegatedTasks,
+        recentlyTimedOutTasks,
         sleepMode: this._geminiSleepMode
       });
 
@@ -615,6 +733,8 @@ export class WorkbenchServer {
 
       if (result.decision === 'AUTO_APPROVE') {
         const now = Date.now();
+        const activeTask = claimedDelegatedTasks[0] || null;
+        if (activeTask) activeTask.lastApprovalAt = now;
         const cd = this._geminiCooldowns.get(terminalId);
         if (cd && cd.command === result.command && (now - cd.at) < 1500) {
           return;
@@ -629,6 +749,13 @@ export class WorkbenchServer {
           reason: result.reason,
           sleepMode: this._geminiSleepMode
         });
+        if (this._geminiSleepMode) {
+          logger.info('GEMINI_APPROVAL:SLEEP_APPROVED', `Auto-approved in Sleep Mode (${result.reason})`, {
+            terminalId,
+            command: result.command,
+            reason: result.reason
+          });
+        }
         this.broadcastEvent('gemini_approval', {
           terminalId,
           decision: 'AUTO_APPROVED',
@@ -661,6 +788,13 @@ export class WorkbenchServer {
           reason: result.reason,
           correlationId: block.correlationId
         });
+        if (this._geminiSleepMode) {
+          logger.info('GEMINI_APPROVAL:SLEEP_BLOCKED', `Blocked in Sleep Mode (${result.reason})`, {
+            terminalId,
+            command: result.command || null,
+            reason: result.reason
+          });
+        }
 
         if (!alreadyBlockedOnSame) {
           this.broadcastEvent('gemini_approval', {
@@ -727,23 +861,87 @@ export class WorkbenchServer {
     }
   }
 
+  /**
+   * BUG-035: Safe point check for forced approval mode switch.
+   * Safe point requires:
+   * 1. activity.titleState is 'ready' (between turns) or 'action' (waiting for approval, tool not run);
+   * 2. no output for >= 1.5s;
+   * 3. not 'working'.
+   */
+  _geminiAtSafePoint(id) {
+    const act = this.terminalManager.getActivity(id);
+    if (!act) return false;
+    const titleState = act.titleState;
+    if (titleState === 'working') return false;
+    if (titleState !== 'ready' && titleState !== 'action') return false;
+    // (Apollo) lastOutputAt is real time (the PTY stamps it), so compare with real time. The
+    // _now hook only fakes the pending bound; with it here, a test's jump past the bound
+    // made every check "quiet".
+    const lastOutput = act.lastOutputAt || 0;
+    if (Date.now() - lastOutput < 1500) return false;
+    return true;
+  }
+
   _reconcileGeminiApprovalModes(reason) {
     const desired = this._desiredGeminiApprovalMode();
     const wrong = this._geminiTerminalsInWrongMode();
+    const boundMs = (this.getSleepSwitchMaxWaitMinutes() || 5) * 60 * 1000;
+    const now = this._now();
+
     for (const id of wrong) {
       if (this._geminiModeSwitching.has(id)) continue;
       if (this._geminiTerminalIsIdle(id)) {
-        this._geminiModePending.delete(id);
+        if (this._geminiModePending.has(id)) {
+          this._geminiModePending.delete(id);
+          this.broadcastEvent('gemini_mode_pending', { terminalId: id, mode: null });
+        }
         this._switchGeminiApprovalMode(id, desired, reason).catch((err) => {
           logger.error('GEMINI_APPROVAL_MODE:SWITCH_FAILED', `Could not switch ${id} to ${desired}: ${err.message}`, { terminalId: id });
         });
       } else if (!this._geminiModePending.has(id)) {
-        this._geminiModePending.add(id);
+        this._geminiModePending.set(id, { since: now, mode: desired, overdue: false, forced: false });
         this._logGeminiApprovalMode(id, desired, `${reason}; waiting for the current turn or task to finish`, { pending: true });
+        this.broadcastEvent('gemini_mode_pending', { terminalId: id, mode: desired, since: now, overdue: false });
+      } else {
+        const info = this._geminiModePending.get(id);
+        const elapsed = now - info.since;
+        if (elapsed >= boundMs) {
+          if (!info.overdue) {
+            info.overdue = true;
+            logger.info('GEMINI_APPROVAL_MODE:SWITCH_OVERDUE', `Gemini terminal '${id}' pending switch to ${desired} is overdue (${Math.round(elapsed / 1000)}s >= ${Math.round(boundMs / 1000)}s bound)`, {
+              terminalId: id,
+              mode: desired,
+              elapsedMs: elapsed,
+              boundMs
+            });
+            this.broadcastEvent('gemini_mode_pending', { terminalId: id, mode: desired, since: info.since, overdue: true });
+          }
+          if (this._geminiAtSafePoint(id)) {
+            info.forced = true;
+            this._geminiModePending.delete(id);
+            this.broadcastEvent('gemini_mode_pending', { terminalId: id, mode: null });
+            this._geminiApprovalBlocks.delete(id);
+            const waitedM = Math.round(elapsed / 60000);
+            const act = this.terminalManager.getActivity(id);
+            const task = this.intercomService?.getActiveTask(id);
+            logger.info('GEMINI_APPROVAL_MODE:FORCED_AFTER_WAIT', `Forcing Gemini approval mode switch for '${id}' to ${desired} after ${Math.round(elapsed / 1000)}s wait`, {
+              terminalId: id,
+              waitedMs: elapsed,
+              titleState: act?.titleState || null,
+              task: task?.correlationId || null
+            });
+            this._switchGeminiApprovalMode(id, desired, `Sleep Mode: forced after ${waitedM}m`).catch((err) => {
+              logger.error('GEMINI_APPROVAL_MODE:SWITCH_FAILED', `Could not force switch ${id} to ${desired}: ${err.message}`, { terminalId: id });
+            });
+          }
+        }
       }
     }
-    for (const id of [...this._geminiModePending]) {
-      if (!wrong.includes(id)) this._geminiModePending.delete(id);
+    for (const id of [...this._geminiModePending.keys()]) {
+      if (!wrong.includes(id)) {
+        this._geminiModePending.delete(id);
+        this.broadcastEvent('gemini_mode_pending', { terminalId: id, mode: null });
+      }
     }
     if (this._geminiModePending.size > 0 && !this._geminiModeTimer) {
       this._geminiModeTimer = setInterval(() => this._reconcileGeminiApprovalModes('turn finished'), 2000);
@@ -752,11 +950,155 @@ export class WorkbenchServer {
       clearInterval(this._geminiModeTimer);
       this._geminiModeTimer = null;
     }
+
+    return this._runGeminiHandoffs();
+  }
+
+  /** BUG-041 (Apollo): one handoff pass at a time. The pass awaits (the partial-work
+   *  capture, the restart), and the 2 s tick must not start a second pass that writes a
+   *  second fallback handoff or restarts the terminal twice. Returns the pass, for tests. */
+  _runGeminiHandoffs() {
+    if (this._geminiHandoffPass) return this._geminiHandoffPass;
+    this._geminiHandoffPass = this._reconcileGeminiHandoffs()
+      .catch((err) => {
+        logger.error('SESSION:HANDOFF_PASS_FAILED', `Handoff check failed: ${err.message}`, { error: err.message });
+      })
+      .finally(() => { this._geminiHandoffPass = null; });
+    return this._geminiHandoffPass;
+  }
+
+  _onWorkerSessionThreshold(terminalId, ctx) {
+    const task = this.intercomService?.getActiveTask?.(terminalId);
+    if (!task || task.state !== 'RUNNING') return;
+    if (task.phase === 'working' || task.phase === 'resumed') {
+      task.phase = 'handoff_requested';
+      task.handoffRequestedAt = this._now();
+      task._handoffPromptTyped = false;
+      this.store?.addEvent(
+        task.correlationId,
+        'HANDOFF_REQUESTED',
+        'server',
+        `Context threshold reached (${ctx.inputTokens || 0} tokens, ${ctx.pct || 0}%); handoff requested`
+      );
+      this.intercomService?._persist?.();
+      this.broadcastEvent?.('task_updated', { task });
+    }
+  }
+
+  async _reconcileGeminiHandoffs() {
+    for (const inst of this.terminalManager.instances.values()) {
+      if (inst.integration !== 'gemini') continue;
+      const id = inst.id;
+      const task = this.intercomService?.getActiveTask?.(id);
+      if (!task || task.state !== 'RUNNING') continue;
+
+      const now = this._now();
+
+      // Fallback (3.5): phase 'handoff_requested' and (now - task.handoffRequestedAt >= 10 min OR ctx.pct >= 90)
+      if (task.phase === 'handoff_requested') {
+        const sess = this.workerSessions?.getActiveSession(id);
+        const windows = this.workerSessions?.getContextWindows?.() || {};
+        const windowTokens = (sess?.model && windows[sess.model]) || windows.default || 1_000_000;
+        const pct = (windowTokens > 0 && sess?.lastInputTokens != null)
+          ? Math.round((sess.lastInputTokens / windowTokens) * 100)
+          : 0;
+
+        const reqAt = task.handoffRequestedAt || 0;
+        const is10m = (now - reqAt >= 10 * 60 * 1000);
+        if (is10m || pct >= 90) {
+          let partialWork = null;
+          try {
+            const baseline = this.intercomService?.claimBaselines?.get(task.correlationId) || null;
+            partialWork = await capturePartialWorkSinceBaseline(task.cwd, baseline);
+          } catch (e) {}
+
+          const lastProgress = (task.progressHistory && task.progressHistory.length > 0)
+            ? task.progressHistory[task.progressHistory.length - 1]
+            : null;
+          const lastMessage = lastProgress
+            ? `${lastProgress.step}${lastProgress.message ? ': ' + lastProgress.message : ''}`
+            : 'No progress reported yet.';
+
+          const parts = [
+            `[Auto-generated handoff]`,
+            `Original instructions:\n${task.instructions || ''}`,
+            `Last progress report:\n${lastMessage}`
+          ];
+          if (partialWork?.summary) {
+            parts.push(`Work detected since claim:\n${partialWork.summary}`);
+          } else if (partialWork?.files && partialWork.files.length > 0) {
+            parts.push(`Files modified:\n${partialWork.files.map((f) => f.path || f).join('\n')}`);
+          } else {
+            parts.push(`Work detected since claim:\nNo modified files detected.`);
+          }
+          const autoContent = parts.join('\n\n');
+
+          const fromSessionId = sess?.cliSessionId || this.terminalManager?.getStatus?.(id)?.cliSessionId || null;
+          const contextTokens = sess?.lastInputTokens || null;
+
+          this.store?.addHandoff?.({
+            taskId: task.correlationId,
+            fromSessionId,
+            toSessionId: null,
+            source: 'auto_generated',
+            content: autoContent,
+            contextTokens
+          });
+
+          task.handoffCount = (task.handoffCount || 0) + 1;
+          task.phase = 'handoff_written';
+          this.store?.addEvent?.(
+            task.correlationId,
+            'HANDOFF_AUTO_GENERATED',
+            'server',
+            `Auto-generated handoff created (reason: ${pct >= 90 ? 'pct >= 90%' : '10 min elapsed'})`
+          );
+          if (!task.humanWaitSince) {
+            task.humanWaitSince = now;
+            task.pauseReason = 'handoff';
+          }
+          this.intercomService?._persist?.();
+          this.broadcastEvent?.('task_updated', { task });
+        }
+      }
+
+      // Restart (3.4): phase 'handoff_written' and safe point reached
+      if (task.phase === 'handoff_written') {
+        if (!this._geminiAtSafePoint(id)) continue;
+        if (this._geminiModeSwitching.has(id)) continue;
+
+        // 30 s retry limit
+        if (!this._lastHandoffRestartAttempt) this._lastHandoffRestartAttempt = new Map();
+        const lastAttempt = this._lastHandoffRestartAttempt.get(id) || 0;
+        if (now - lastAttempt < 30000) continue;
+        this._lastHandoffRestartAttempt.set(id, now);
+
+        task.phase = 'restarting';
+        this.intercomService?._persist?.();
+        this.intercomService?.expectReconnect?.(id, 'context handoff');
+        this.workerSessions?.retireSession?.(id, 'context_threshold');
+        this._releaseAgentPeer(id, 'context handoff', { tasks: 'grace' });
+
+        try {
+          await this.terminalManager.restartTerminal(id, {});
+        } catch (err) {
+          logger.error('SESSION:HANDOFF_RESTART_FAILED', `Failed to restart terminal '${id}' for handoff: ${err.message}`, {
+            terminalId: id,
+            correlationId: task.correlationId,
+            error: err.message
+          });
+          task.phase = 'handoff_written';
+          this.intercomService?._persist?.();
+        }
+      }
+    }
   }
 
   async _switchGeminiApprovalMode(id, mode, reason) {
     this._geminiModeSwitching.add(id);
     try {
+      this._refreshGeminiSession(id);
+      if (mode) this.terminalManager.setGeminiApprovalMode(mode);
       const st = this.terminalManager.getStatus(id);
       const sessionId = st?.cliSessionId || null;
       // BUG-018: resume only the terminal's own session, and only if its file still exists
@@ -767,6 +1109,7 @@ export class WorkbenchServer {
         const restored = this.transcriptMirror.restoreGemini(sessionId, this.currentProjectCwd);
         if (restored?.exists !== false) resumeSessionId = sessionId;
       }
+      this.intercomService?.expectReconnect(id, 'approval mode switch');
       this._releaseAgentPeer(id, `Switching Gemini approval mode to ${mode}`);
       await this.terminalManager.restartTerminal(id, resumeSessionId ? { resumeSessionId } : {});
       this._recordSessionPairing();
@@ -778,6 +1121,223 @@ export class WorkbenchServer {
       this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
     } finally {
       this._geminiModeSwitching.delete(id);
+    }
+  }
+
+  /**
+   * BUG-037: Refreshes a Gemini terminal's active cliSessionId if it switched sessions via /resume.
+   * @param {string} id
+   */
+  _refreshGeminiSession(id) {
+    if (!id) return;
+    const inst = this.terminalManager.getInstance(id);
+    if (inst?.integration !== 'gemini') return;
+    const st = this.terminalManager.getStatus(id);
+    if (!st || st.status !== 'RUNNING') return;
+
+    const projectDir = findGeminiProjectDir(this.homeDir, this.currentProjectCwd);
+    if (!projectDir) return;
+
+    const others = [];
+    for (const otherInst of this.terminalManager.instances.values()) {
+      if (otherInst.id === id || otherInst.integration !== 'gemini') continue;
+      const otherSt = this.terminalManager.getStatus(otherInst.id);
+      if (otherSt && otherSt.status === 'RUNNING') {
+        const otherTerm = this.terminalManager.terminals.get(otherInst.id);
+        others.push({
+          id: otherInst.id,
+          logSessionId: otherSt.logSessionId,
+          currentSessionId: otherSt.cliSessionId,
+          startTime: otherSt.startTime,
+          lastResumeHandledAt: otherTerm?.lastResumeHandledAt || 0
+        });
+      }
+    }
+
+    const term = this.terminalManager.terminals.get(id);
+    const terminalInfo = {
+      id,
+      logSessionId: st.logSessionId,
+      currentSessionId: st.cliSessionId,
+      startTime: st.startTime,
+      lastResumeHandledAt: term?.lastResumeHandledAt || 0
+    };
+
+    const res = resolveGeminiSwitch({
+      projectDir,
+      terminal: terminalInfo,
+      others,
+      now: Date.now()
+    });
+
+    if (res.action === 'switch') {
+      const oldId = this.terminalManager.switchCliSession(id, res.sessionId, res.resumeAt);
+      let bytes = 0;
+      try {
+        bytes = fs.statSync(res.filePath).size;
+      } catch (e) {}
+      logger.info('MIRROR:GEMINI_SESSION_SWITCHED', `Gemini terminal '${id}' switched session from ${oldId ? oldId.slice(0, 8) : 'none'} to ${res.sessionId.slice(0, 8)} (${path.basename(res.filePath)})`, {
+        terminalId: id,
+        from: oldId,
+        to: res.sessionId,
+        file: res.filePath,
+        bytes
+      });
+      this.workerSessions?.onSessionSwitched(id, oldId, res.sessionId);
+      this._recordSessionPairing();
+      this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+    } else if (res.action === 'ambiguous') {
+      // (Apollo) Mark handled only once settled: the next message may still disambiguate it.
+      if (res.settled) this.terminalManager.markResumeHandled(id, res.resumeAt);
+      if (!this._geminiAmbiguousLogged) this._geminiAmbiguousLogged = new Map();
+      if (this._geminiAmbiguousLogged.get(id) === res.resumeAt) return;
+      this._geminiAmbiguousLogged.set(id, res.resumeAt);
+      logger.warn('MIRROR:GEMINI_SESSION_SWITCH_AMBIGUOUS', `Gemini /resume in terminal '${id}' is ambiguous; refusing to switch session`, {
+        terminalId: id,
+        candidateIds: res.candidateIds || []
+      });
+    } else if (res.action === 'refused') {
+      this.terminalManager.markResumeHandled(id, res.resumeAt);
+      logger.warn('MIRROR:GEMINI_SESSION_SWITCH_REFUSED', `Gemini /resume in terminal '${id}' targeted session owned by running terminal '${res.otherId}'; refusing to switch`, {
+        terminalId: id,
+        otherId: res.otherId,
+        sessionId: res.sessionId
+      });
+    } else if (res.action === 'none' && res.resumeAt) {
+      this.terminalManager.markResumeHandled(id, res.resumeAt);
+    }
+  }
+
+  /**
+   * BUG-040: Detects when a Gemini terminal enters title state 'ready' mid-task without reporting.
+   * @param {string} id
+   */
+  _checkGeminiTurnEnd(id) {
+    if (!id) return;
+    const inst = this.terminalManager.getInstance(id);
+    if (inst?.integration !== 'gemini') return;
+
+    const task = this.intercomService?.getActiveTask?.(id);
+    const stall = this._geminiStalls.get(id);
+    const act = this.terminalManager.getActivity(id);
+    const titleState = act?.titleState || null;
+    const titleAt = act?.titleAt || 0;
+    const peer = this.intercomService?.activePeers?.get(id);
+    const lastToolCallAt = peer?.lastToolCallAt || 0;
+
+    // Clear stall if titleState became working, a tool was called, or task left RUNNING
+    if (stall) {
+      const taskEnded = !task || task.state !== 'RUNNING';
+      const resumedWorking = titleState === 'working' && titleAt > stall.at;
+      const toolCalled = lastToolCallAt > stall.at;
+      if (taskEnded || resumedWorking || toolCalled) {
+        this._geminiStalls.delete(id);
+        logger.info('GEMINI:TURN_RESUMED', `Gemini terminal '${id}' resumed activity on task ${stall.task.correlationId}`, {
+          terminalId: id,
+          task: stall.task.correlationId
+        });
+        this.broadcastEvent('gemini_turn_resumed', { terminalId: id, task: stall.task.correlationId });
+      }
+    }
+
+    if (!task || task.state !== 'RUNNING') return;
+    // (Apollo) A worker that ended its turn to WAIT is not stalled: it delegated a sub-task
+    // (delegate_task returns at once; the report is typed in later, BUG-004) or asked its
+    // parent a question. Neither call updates lastToolCallAt, so check them here.
+    if (task.adviceStatus === 'PENDING') return;
+    if ((this.intercomService.getOpenSubtasks?.(task) || []).length > 0) return;
+
+    // Check stall conditions:
+    // (1) task in RUNNING (checked above)
+    // (2) titleState === 'ready' for >= 5 s (Date.now() - titleAt >= 5000)
+    // (3) titleAt > task.startedAt
+    // (4) peer.lastToolCallAt is older than titleAt (!peer?.lastToolCallAt || peer.lastToolCallAt < titleAt)
+    const taskStart = task.startedAt || task.claimTime || 0;
+    const isReadyStall = (titleState === 'ready') &&
+      (Date.now() - titleAt >= 5000) &&
+      (titleAt > taskStart) &&
+      (!lastToolCallAt || lastToolCallAt < titleAt);
+
+    if (!isReadyStall) return;
+
+    if (task.phase === 'handoff_requested') {
+      if (!task._handoffPromptTyped) {
+        task._handoffPromptTyped = true;
+        const msg = formatHandoffPrompt(task.correlationId);
+        this.dispatcher?._enqueue({
+          terminalId: id,
+          correlationId: task.correlationId,
+          kind: 'handoff_prompt',
+          message: msg
+        });
+      }
+      return;
+    }
+
+    // Extract error text from terminal screen tail (last 2500 chars with ANSI stripped)
+    const tail = this.terminalManager.getScreenTail(id, 2500);
+    const m = [...tail.matchAll(/✕ \[API Error: ([^\]\n]{1,300})/g)];
+    const apiError = m.length > 0 ? m[m.length - 1][1].trim() : null;
+    const errorText = apiError ? `API Error: ${apiError}` : 'ended its turn without reporting';
+
+    const currentStall = this._geminiStalls.get(id);
+    if (currentStall && currentStall.task.correlationId === task.correlationId) {
+      return;
+    }
+
+    const wasNudged = !!task._turnNudged;
+    const meta = this.terminalManager.getInstance(id);
+    const name = meta?.name || meta?.label || id;
+
+    if (wasNudged) {
+      // Second stall after nudge: no second nudge; log, notify, and stay waiting
+      logger.warn('GEMINI:TURN_STALLED_AGAIN', `Gemini terminal '${id}' stalled again on task ${task.correlationId}: ${errorText}`, {
+        terminalId: id,
+        task: task.correlationId,
+        error: errorText
+      });
+      this.broadcastEvent('gemini_turn_stalled', { terminalId: id, task: task.correlationId, error: errorText });
+      this.osNotifier?.notify({
+        title: `${name} stopped while working on a task`,
+        body: errorText
+      });
+      this._geminiStalls.set(id, { task, at: Date.now(), error: errorText, nudged: true });
+      return;
+    }
+
+    // New stall
+    if (apiError) {
+      logger.info('GEMINI:TURN_ABORTED', `Gemini terminal '${id}' turn aborted on task ${task.correlationId}: ${errorText}`, {
+        terminalId: id,
+        task: task.correlationId,
+        error: errorText
+      });
+    } else {
+      logger.info('GEMINI:TURN_ENDED_WITHOUT_REPORT', `Gemini terminal '${id}' ended turn without reporting task ${task.correlationId}`, {
+        terminalId: id,
+        task: task.correlationId,
+        error: errorText
+      });
+    }
+
+    this.broadcastEvent('gemini_turn_stalled', { terminalId: id, task: task.correlationId, error: errorText });
+    this.osNotifier?.notify({
+      title: `${name} stopped while working on a task`,
+      body: errorText
+    });
+
+    if (this._geminiSleepMode) {
+      const msg = buildTurnNudgeMessage(task, errorText);
+      this.dispatcher?._enqueue({
+        terminalId: id,
+        correlationId: task.correlationId,
+        kind: 'turn_nudge',
+        message: msg
+      });
+      task._turnNudged = true;
+      this._geminiStalls.set(id, { task, at: Date.now(), error: errorText, nudged: true });
+    } else {
+      this._geminiStalls.set(id, { task, at: Date.now(), error: errorText, nudged: false });
     }
   }
 
@@ -810,13 +1370,13 @@ export class WorkbenchServer {
    * send a clean disconnect. Mark the peer offline right away so a replacement session can
    * register immediately (instead of hitting ERR_SESSION_CONFLICT for ~15s).
    */
-  _releaseAgentPeer(agentId, reason) {
+  _releaseAgentPeer(agentId, reason, { tasks = 'fail', error = null } = {}) {
     if (!this.intercomService) return;
     const peer = this.intercomService.activePeers.get(agentId);
     if (!peer || peer.status === 'OFFLINE') return;
     try {
-      this.intercomService.disconnectAgent({ agentId, sessionId: peer.sessionId });
-      logger.info('INTERCOM:PEER_RELEASED', `Released MCP peer '${agentId}' (${reason})`, { agentId, reason });
+      this.intercomService.disconnectAgent({ agentId, sessionId: peer.sessionId, tasks, error });
+      logger.info('INTERCOM:PEER_RELEASED', `Released MCP peer '${agentId}' (${reason})`, { agentId, reason, tasks });
     } catch (e) {
       logger.warn('INTERCOM:PEER_RELEASE_WARN', `Could not release MCP peer '${agentId}': ${e.message}`);
     }
@@ -910,6 +1470,7 @@ export class WorkbenchServer {
       nodeHeapMb: this.terminalManager ? this.terminalManager.getNodeHeapMb() : 4096,
       strictMcp: this.terminalManager ? this.terminalManager.getStrictMcp() : (this.store ? this.store.getSetting('agents.strictMcp', false) === true : false),
       hibernateMinutes: this.terminalManager ? this.terminalManager.getHibernateMinutes() : (this.store ? Number(this.store.getSetting('agents.hibernateMinutes', 0)) : 0),
+      sleepSwitchMaxWaitMinutes: this.getSleepSwitchMaxWaitMinutes(),
       keepAwake: this.keepAwakeService ? this.keepAwakeService.getStatus() : {
         enabled: this.store.getSetting('power.keepAwake', true) !== false,
         held: false,
@@ -917,8 +1478,25 @@ export class WorkbenchServer {
         agents: []
       },
       autoCheckUpdates: this.getAutoCheckUpdates(),
-      privacyNoticeAcknowledged: this.store ? (this.store.getSetting('notice.privacyAcknowledged', false) === true) : false
+      privacyNoticeAcknowledged: this.store ? (this.store.getSetting('notice.privacyAcknowledged', false) === true) : false,
+      sessionPolicyGemini: this.store ? this.store.getSetting('agents.sessionPolicy.gemini', 'per_task') : 'per_task',
+      sessionPolicyCodex: this.store ? this.store.getSetting('agents.sessionPolicy.codex', 'per_task') : 'per_task',
+      sessionPolicyClaude: this.store ? this.store.getSetting('agents.sessionPolicy.claude', 'continue') : 'continue',
+      sessionEveryN: this.store ? Number(this.store.getSetting('agents.sessionEveryN', 5)) : 5,
+      keepRetiredSessionDays: this.store ? Number(this.store.getSetting('agents.keepRetiredSessionDays', 7)) : 7,
+      handoffThresholdPct: this.store ? Number(this.store.getSetting('agents.handoffThresholdPct', 60)) : 60,
+      handoffMaxTokens: this.store ? Number(this.store.getSetting('agents.handoffMaxTokens', 400000)) : 400000
     };
+  }
+
+  getSleepSwitchMaxWaitMinutes() {
+    if (this._sleepSwitchMaxWaitMinutesOverride !== null && this._sleepSwitchMaxWaitMinutesOverride !== undefined) {
+      const n = Number(this._sleepSwitchMaxWaitMinutesOverride);
+      if (Number.isFinite(n) && n >= 1 && n <= 60) return Math.round(n);
+    }
+    const raw = this.store ? this.store.getSetting('agents.sleepSwitchMaxWaitMinutes', 5) : 5;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 1 && n <= 60 ? Math.round(n) : 5;
   }
 
   _json(res, status, body) {
@@ -1990,6 +2568,15 @@ export class WorkbenchServer {
       }));
     }
 
+    if (req.method === 'GET' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/handoffs')) {
+      const match = pathname.match(/^\/api\/tasks\/([^/]+)\/handoffs$/);
+      if (match) {
+        const taskId = decodeURIComponent(match[1]);
+        const handoffs = this.store ? this.store.listHandoffs(taskId) : [];
+        return this._json(res, 200, handoffs);
+      }
+    }
+
     if (pathname === '/api/tasks' && req.method === 'POST') {
       try {
         const body = await this._readBody(req, res);
@@ -2252,10 +2839,74 @@ export class WorkbenchServer {
           }
           this.store.setSetting('agents.hibernateMinutes', n);
         }
+        if (data.sleepSwitchMaxWaitMinutes !== undefined) {
+          if (typeof data.sleepSwitchMaxWaitMinutes !== 'number' || !Number.isFinite(data.sleepSwitchMaxWaitMinutes)) {
+            return this._json(res, 400, { error: 'sleepSwitchMaxWaitMinutes must be an integer between 1 and 60' });
+          }
+          const n = Math.round(data.sleepSwitchMaxWaitMinutes);
+          if (n < 1 || n > 60) {
+            return this._json(res, 400, { error: 'sleepSwitchMaxWaitMinutes must be an integer between 1 and 60' });
+          }
+          this.store.setSetting('agents.sleepSwitchMaxWaitMinutes', n);
+          this._sleepSwitchMaxWaitMinutesOverride = n;
+        }
         if (data.keepAwake !== undefined) {
           const val = !!data.keepAwake;
           this.store.setSetting('power.keepAwake', val);
           this.keepAwakeService?.setEnabled(val);
+        }
+        if (data.sessionPolicyGemini !== undefined || data['agents.sessionPolicy.gemini'] !== undefined) {
+          const val = data.sessionPolicyGemini ?? data['agents.sessionPolicy.gemini'];
+          if (!['continue', 'per_task', 'every_n'].includes(val)) {
+            return this._json(res, 400, { error: 'agents.sessionPolicy.gemini must be continue, per_task, or every_n' });
+          }
+          this.store.setSetting('agents.sessionPolicy.gemini', val);
+        }
+        if (data.sessionPolicyCodex !== undefined || data['agents.sessionPolicy.codex'] !== undefined) {
+          const val = data.sessionPolicyCodex ?? data['agents.sessionPolicy.codex'];
+          if (!['continue', 'per_task', 'every_n'].includes(val)) {
+            return this._json(res, 400, { error: 'agents.sessionPolicy.codex must be continue, per_task, or every_n' });
+          }
+          this.store.setSetting('agents.sessionPolicy.codex', val);
+        }
+        if (data.sessionPolicyClaude !== undefined || data['agents.sessionPolicy.claude'] !== undefined) {
+          const val = data.sessionPolicyClaude ?? data['agents.sessionPolicy.claude'];
+          if (!['continue', 'per_task', 'every_n'].includes(val)) {
+            return this._json(res, 400, { error: 'agents.sessionPolicy.claude must be continue, per_task, or every_n' });
+          }
+          this.store.setSetting('agents.sessionPolicy.claude', val);
+        }
+        if (data.sessionEveryN !== undefined || data['agents.sessionEveryN'] !== undefined) {
+          const raw = data.sessionEveryN ?? data['agents.sessionEveryN'];
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n < 2 || n > 20 || !Number.isInteger(n)) {
+            return this._json(res, 400, { error: 'agents.sessionEveryN must be an integer between 2 and 20' });
+          }
+          this.store.setSetting('agents.sessionEveryN', n);
+        }
+        if (data.keepRetiredSessionDays !== undefined || data['agents.keepRetiredSessionDays'] !== undefined) {
+          const raw = data.keepRetiredSessionDays ?? data['agents.keepRetiredSessionDays'];
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n < 0 || n > 90 || !Number.isInteger(n)) {
+            return this._json(res, 400, { error: 'agents.keepRetiredSessionDays must be an integer between 0 and 90' });
+          }
+          this.store.setSetting('agents.keepRetiredSessionDays', n);
+        }
+        if (data.handoffThresholdPct !== undefined || data['agents.handoffThresholdPct'] !== undefined) {
+          const raw = data.handoffThresholdPct ?? data['agents.handoffThresholdPct'];
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n < 30 || n > 90 || !Number.isInteger(n)) {
+            return this._json(res, 400, { error: 'agents.handoffThresholdPct must be an integer between 30 and 90' });
+          }
+          this.store.setSetting('agents.handoffThresholdPct', n);
+        }
+        if (data.handoffMaxTokens !== undefined || data['agents.handoffMaxTokens'] !== undefined) {
+          const raw = data.handoffMaxTokens ?? data['agents.handoffMaxTokens'];
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n < 50000 || n > 2000000 || !Number.isInteger(n)) {
+            return this._json(res, 400, { error: 'agents.handoffMaxTokens must be an integer between 50000 and 2000000' });
+          }
+          this.store.setSetting('agents.handoffMaxTokens', n);
         }
         const settings = this.getSettings();
         this.broadcastEvent('settings_changed', settings);
@@ -2323,6 +2974,140 @@ export class WorkbenchServer {
       }
     }
 
+    // Onboarding status endpoint (Section 8 points 3, 6)
+    if (pathname === '/api/onboarding/status' && req.method === 'GET') {
+      const isSemver = isValidSemver(APP_VERSION);
+      const privacyAck = this.store ? (this.store.getSetting('notice.privacyAcknowledged', false) === true) : false;
+      const completedWelcome = this.store ? (this.store.getSetting('onboarding.completed', false) === true) : false;
+
+      let rawLastSeen = this.store ? this.store.getSetting('onboarding.lastSeenVersion', null) : null;
+      let lastSeen = (rawLastSeen && isValidSemver(rawLastSeen)) ? rawLastSeen : null;
+
+      let needsWelcome = false;
+      let needsWhatsNew = false;
+      let changelog = [];
+
+      if (!completedWelcome && !privacyAck) {
+        needsWelcome = true;
+      } else if (isSemver) {
+        if (privacyAck && !lastSeen) {
+          needsWhatsNew = true;
+          const changelogText = getChangelogContent();
+          const parsed = parseChangelogRange(changelogText, { maxInclusive: APP_VERSION });
+          if (parsed.length > 0) {
+            changelog = [parsed[0]];
+          }
+        } else if (lastSeen) {
+          const cmp = compareSemver(APP_VERSION, lastSeen);
+          if (cmp === 1) {
+            needsWhatsNew = true;
+            const changelogText = getChangelogContent();
+            changelog = parseChangelogRange(changelogText, { minExclusive: lastSeen, maxInclusive: APP_VERSION });
+          }
+        }
+      }
+
+      return this._json(res, 200, {
+        currentVersion: APP_VERSION || null,
+        lastSeenVersion: lastSeen,
+        needsWelcome,
+        needsWhatsNew,
+        autoCheckUpdates: this.getAutoCheckUpdates(),
+        changelog
+      });
+    }
+
+    // Onboarding changelog endpoint (Section 8 point 5)
+    if (pathname === '/api/onboarding/changelog' && req.method === 'GET') {
+      const limitRaw = parsedUrl.searchParams.get('limit');
+      let limit = 3;
+      if (limitRaw !== null) {
+        if (!/^\d+$/.test(limitRaw)) {
+          return this._json(res, 400, { error: 'limit must be an integer between 1 and 10' });
+        }
+        limit = parseInt(limitRaw, 10);
+        if (limit < 1 || limit > 10) {
+          return this._json(res, 400, { error: 'limit must be an integer between 1 and 10' });
+        }
+      }
+
+      const changelogText = getChangelogContent();
+      const isSemver = isValidSemver(APP_VERSION);
+      let list = [];
+      if (isSemver) {
+        list = parseChangelogRange(changelogText, { maxInclusive: APP_VERSION });
+      } else {
+        list = parseChangelogRange(changelogText);
+      }
+      const sliced = list.slice(0, limit);
+      return this._json(res, 200, {
+        currentVersion: APP_VERSION || null,
+        changelog: sliced
+      });
+    }
+
+    // Onboarding dismiss endpoint (Section 8 point 7)
+    if (pathname === '/api/onboarding/dismiss' && req.method === 'POST') {
+      try {
+        const bodyStr = await this._readBody(req, res, 4096, 400);
+        let data;
+        try {
+          data = JSON.parse(bodyStr || '{}');
+        } catch {
+          return this._json(res, 400, { error: 'Invalid JSON' });
+        }
+
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          return this._json(res, 400, { error: 'Request body must be a JSON object' });
+        }
+
+        const allowedKeys = new Set(['completedWelcome', 'autoCheckUpdates', 'acknowledgedVersion']);
+        for (const k of Object.keys(data)) {
+          if (!allowedKeys.has(k)) {
+            return this._json(res, 400, { error: `Unknown key: ${k}` });
+          }
+        }
+
+        if (data.completedWelcome !== undefined && typeof data.completedWelcome !== 'boolean') {
+          return this._json(res, 400, { error: 'completedWelcome must be a boolean' });
+        }
+
+        if (data.autoCheckUpdates !== undefined && typeof data.autoCheckUpdates !== 'boolean') {
+          return this._json(res, 400, { error: 'autoCheckUpdates must be a boolean' });
+        }
+
+        if (data.acknowledgedVersion !== undefined) {
+          if (typeof data.acknowledgedVersion !== 'string' || data.acknowledgedVersion !== APP_VERSION) {
+            return this._json(res, 400, { error: `acknowledgedVersion must equal current server version (${APP_VERSION})` });
+          }
+        }
+
+        // All validations passed — execute writes
+        if (data.autoCheckUpdates !== undefined) {
+          this.setAutoCheckUpdates(data.autoCheckUpdates);
+        }
+
+        if (data.acknowledgedVersion !== undefined) {
+          if (this.store && isValidSemver(APP_VERSION)) {
+            this.store.setSetting('onboarding.lastSeenVersion', APP_VERSION);
+          }
+        }
+
+        if (data.completedWelcome && this.store) {
+          this.store.setSetting('onboarding.completed', true);
+          this.store.setSetting('notice.privacyAcknowledged', true);
+          if (isValidSemver(APP_VERSION)) {
+            this.store.setSetting('onboarding.lastSeenVersion', APP_VERSION);
+          }
+        }
+
+        return this._json(res, 200, { ok: true });
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return; // _readBody already responded with 400
+        return this._json(res, 400, { error: e.message });
+      }
+    }
+
     const autoPickupMatch = pathname.match(/^\/api\/terminals\/([a-z0-9-]+)\/autopickup$/);
     if (autoPickupMatch && req.method === 'POST') {
       try {
@@ -2374,7 +3159,12 @@ export class WorkbenchServer {
       try {
         const data = JSON.parse(await this._readBody(req, res));
         const request = this.intercomService.requestAdvice(data);
-        return this._json(res, 200, { status: 'pending', request });
+        const resObj = { status: 'pending', request };
+        const task = this.intercomService.getDelegation(data.correlationId);
+        if (task && task.phase === 'handoff_requested') {
+          resObj.handoffRequested = { correlationId: data.correlationId };
+        }
+        return this._json(res, 200, resObj);
       } catch (e) {
         if (e.message === 'Payload Too Large') return;
         return this._json(res, e.name === 'TaskSecurityError' ? 403 : 400, { error: e.message, code: e.code });
@@ -2388,6 +3178,10 @@ export class WorkbenchServer {
         req.on('close', () => { closed = true; });
         const result = await this.intercomService.waitForAdvice(data.correlationId, Number(data.timeoutMs) || 60000);
         if (closed) return;
+        const task = this.intercomService.getDelegation(data.correlationId);
+        if (task && task.phase === 'handoff_requested') {
+          result.handoffRequested = { correlationId: data.correlationId };
+        }
         return this._json(res, 200, result);
       } catch (e) {
         if (e.message === 'Payload Too Large') return;
@@ -2443,6 +3237,25 @@ export class WorkbenchServer {
       try {
         const body = await this._readBody(req, res);
         const data = JSON.parse(body);
+
+        if (data.instanceId && this.serverInstanceId && data.instanceId !== this.serverInstanceId) {
+          logger.warn('INTERCOM:FOREIGN_INSTANCE_REJECTED',
+            `Rejected registration from foreign server instance: expected ${this.serverInstanceId}, got ${data.instanceId}`,
+            { agentId: data.agentId, foreignInstanceId: data.instanceId }
+          );
+          return this._json(res, 403, {
+            error: 'Registration rejected: foreign server instance',
+            code: 'ERR_FOREIGN_INSTANCE'
+          });
+        }
+
+        if (!data.instanceId) {
+          logger.info('INTERCOM:REGISTRATION_NO_INSTANCE_ID',
+            `Agent registration for '${data.agentId}' carries no instanceId (backwards compatibility / strict environment mode)`,
+            { agentId: data.agentId }
+          );
+        }
+
         const peer = this.intercomService.registerAgent(data);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: 'registered', peer }));
@@ -2473,7 +3286,7 @@ export class WorkbenchServer {
       try {
         const body = await this._readBody(req, res);
         const data = JSON.parse(body);
-        const ok = this.intercomService.disconnectAgent(data);
+        const ok = this.intercomService.disconnectAgent({ ...data, tasks: 'grace' });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: ok ? 'disconnected' : 'not_found' }));
       } catch (e) {
@@ -2652,6 +3465,9 @@ export class WorkbenchServer {
       // instead of just timing out -- and knows the decision is the human's, not
       // Claude's, to make.
       const responseBody = { ...task };
+      if (task.phase === 'handoff_requested') {
+        responseBody.handoffRequested = { correlationId: task.correlationId };
+      }
       if (this._geminiApprovalBlock && this._geminiApprovalBlock.correlationId === task.correlationId) {
         responseBody.geminiApprovalBlock = {
           ...this._geminiApprovalBlock,
@@ -2714,14 +3530,69 @@ export class WorkbenchServer {
         const body = await this._readBody(req, res);
         const data = JSON.parse(body);
         const result = this.intercomService.reportProgress(data);
+        const responseBody = { ...result };
+        const task = this.intercomService.getDelegation(data.correlationId);
+        if (task && task.phase === 'handoff_requested') {
+          responseBody.handoffRequested = { correlationId: data.correlationId };
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify(responseBody));
       } catch (e) {
         if (e.message === 'Payload Too Large') return;
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: e.message, code: e.code }));
       }
       return;
+    }
+
+    if (pathname === '/api/intercom/handoff' && req.method === 'POST') {
+      try {
+        const body = await this._readBody(req, res);
+        const data = JSON.parse(body);
+        const task = this.intercomService.getDelegation(data.correlationId);
+        if (!task) {
+          return this._json(res, 404, { error: `Task '${data.correlationId}' not found`, code: 'ERR_TASK_NOT_FOUND' });
+        }
+        if (data.agentId !== task.toAgent) {
+          return this._json(res, 403, { error: `Security violation: Agent '${data.agentId}' is not assigned to task '${data.correlationId}'`, code: 'ERR_SECURITY_VIOLATION' });
+        }
+        if (task.state !== 'CLAIMED' && task.state !== 'RUNNING') {
+          return this._json(res, 400, { error: `Task '${data.correlationId}' is in state '${task.state}', must be CLAIMED or RUNNING`, code: 'ERR_INVALID_TASK_STATE' });
+        }
+        if (typeof data.content !== 'string' || data.content.length < 50 || data.content.length > 8192) {
+          return this._json(res, 400, { error: 'Handoff content must be between 50 and 8192 characters', code: 'ERR_INVALID_HANDOFF_LENGTH' });
+        }
+
+        const sess = this.workerSessions?.getActiveSession(task.toAgent);
+        const fromSessionId = sess?.cliSessionId || this.terminalManager?.getStatus?.(task.toAgent)?.cliSessionId || null;
+        const contextTokens = sess?.lastInputTokens || null;
+
+        this.store.addHandoff({
+          taskId: task.correlationId,
+          fromSessionId,
+          toSessionId: null,
+          source: 'agent',
+          content: data.content,
+          contextTokens
+        });
+
+        task.handoffCount = (task.handoffCount || 0) + 1;
+        task.phase = 'handoff_written';
+        this.store.addEvent(task.correlationId, 'HANDOFF_WRITTEN', 'agent', `Handoff written by ${task.toAgent} (${data.content.length} chars)`);
+
+        const now = this._now();
+        if (!task.humanWaitSince) {
+          task.humanWaitSince = now;
+          task.pauseReason = 'handoff';
+        }
+
+        this.intercomService._persist();
+        this.broadcastEvent('task_updated', { task });
+        return this._json(res, 200, { status: 'ok', message: 'Handoff saved. Stop now; OrcheDev will restart you with it.' });
+      } catch (e) {
+        if (e.message === 'Payload Too Large') return;
+        return this._json(res, 400, { error: e.message, code: 'ERR_INVALID_PARAMETERS' });
+      }
     }
 
     if (pathname === '/api/intercom/complete' && req.method === 'POST') {
@@ -2766,7 +3637,7 @@ export class WorkbenchServer {
     res.end(JSON.stringify({ error: 'Endpoint not found' }));
   }
 
-  _readBody(req, res, maxBytes = 1048576) {
+  _readBody(req, res, maxBytes = 1048576, limitStatusCode = 413) {
     return new Promise((resolve, reject) => {
       const contentLength = parseInt(req.headers['content-length'], 10);
       if (!isNaN(contentLength) && contentLength > maxBytes) {
@@ -2775,8 +3646,8 @@ export class WorkbenchServer {
         req.on('end', () => {
           if (!responded) {
             responded = true;
-            res.writeHead(413, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Payload Too Large: Content-Length exceeds 1MB limit' }));
+            res.writeHead(limitStatusCode, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: `Payload Too Large: Content-Length exceeds limit` }));
           }
         });
         req.resume();
@@ -2794,8 +3665,8 @@ export class WorkbenchServer {
           responded = true;
           req.on('data', () => {});
           req.on('end', () => {
-            res.writeHead(413, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Payload Too Large: Streamed body exceeds 1MB limit' }));
+            res.writeHead(limitStatusCode, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: `Payload Too Large: Streamed body exceeds limit` }));
           });
           req.resume();
           return reject(new Error('Payload Too Large'));
@@ -2888,10 +3759,15 @@ export class WorkbenchServer {
 
       // BUG-030: seed the page with the stored UI preferences (validated, escaped) before
       // first paint, so the theme and layout survive the desktop app's new port at each launch.
+      // BUG-043: add class="os-mac" to <html lang="en"> on macOS for font smoothing.
       if (filePath === '/index.html') {
         try {
           const prefs = readUiPrefs(this.store);
           let html = fs.readFileSync(realTarget, 'utf8');
+          const macClass = platformHtmlClass(process.platform);
+          if (macClass) {
+            html = html.replace('<html lang="en">', `<html lang="en" class="${macClass}">`);
+          }
           if (Object.keys(prefs).length > 0) {
             html = html.replace('<head>', `<head>
   ${uiPrefsScriptTag(prefs)}`);
@@ -3233,6 +4109,7 @@ export class WorkbenchServer {
     this.keepAwakeService = null;
     this.activity?.stop();
     if (this._geminiModeTimer) { clearInterval(this._geminiModeTimer); this._geminiModeTimer = null; }
+    if (this._geminiTurnCheckTimer) { clearInterval(this._geminiTurnCheckTimer); this._geminiTurnCheckTimer = null; }
     this.usage?.stop();
     await this.terminalManager.shutdownAll();
     if (this.coordinatorService) {
@@ -3240,6 +4117,9 @@ export class WorkbenchServer {
     }
     if (this.intercomService) {
       await this.intercomService.shutdown();
+    }
+    if (this.workerSessions) {
+      this.workerSessions.shutdown();
     }
     if (this.store) {
       // Let the last queued persistence settle, then close the database cleanly

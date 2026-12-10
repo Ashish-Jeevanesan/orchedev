@@ -34,6 +34,7 @@ export class TerminalViewController {
     this.statuses = {};
     this.profiles = [];
     this.queueStatus = { workers: {}, pendingDeliveries: [] };
+    this.contextByTerminal = new Map();
 
     this.sessions = {};
     for (const id of PRIMARY_IDS) {
@@ -1007,6 +1008,7 @@ export class TerminalViewController {
   _renderApprovalModeBadge(id, status) {
     const tab = document.getElementById(`tab-${id}`);
     if (!tab) return;
+    this._renderContextBadge(id, this.contextByTerminal?.get(id));
     const yolo = status && status.status === 'RUNNING' && status.approvalMode === 'yolo';
     let badge = document.getElementById(`yolo-badge-${id}`);
     if (!badge) {
@@ -1020,6 +1022,84 @@ export class TerminalViewController {
       if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
     }
     badge.hidden = !yolo;
+    if (yolo) {
+      this._renderModePendingBadge(id, null);
+    }
+  }
+
+  handleWorkerContext({ terminalId, inputTokens, windowTokens, pct, model }) {
+    if (!terminalId) return;
+    const info = { inputTokens, windowTokens, pct, model };
+    this.contextByTerminal.set(terminalId, info);
+    this._renderContextBadge(terminalId, info);
+  }
+
+  _renderContextBadge(id, ctx) {
+    const tab = document.getElementById(`tab-${id}`);
+    if (!tab) return;
+    let badge = document.getElementById(`ctx-badge-${id}`);
+    if (!ctx || ctx.pct === null || ctx.pct === undefined) {
+      if (badge) badge.hidden = true;
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.id = `ctx-badge-${id}`;
+      badge.className = 'badge badge-xs badge-info ctx-badge';
+      const close = tab.querySelector('.tab-close');
+      if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
+    }
+    badge.hidden = false;
+    badge.textContent = `ctx ${ctx.pct}%`;
+    const tokensDesc = ctx.inputTokens ? `${Number(ctx.inputTokens).toLocaleString()} tokens` : '';
+    const modelDesc = ctx.model ? ` (${ctx.model})` : '';
+    const windowDesc = ctx.windowTokens ? ` of ${Math.round(ctx.windowTokens / 1000)}k limit` : '';
+    badge.title = `Context: ${ctx.pct}%${tokensDesc ? ` · ${tokensDesc}${windowDesc}` : ''}${modelDesc}`;
+  }
+
+  /** "YOLO…" badge on a Gemini tab while approval mode switch is pending (BUG-035). */
+  _renderModePendingBadge(id, info) {
+    const tab = document.getElementById(`tab-${id}`);
+    if (!tab) return;
+    let badge = document.getElementById(`yolo-pending-badge-${id}`);
+    if (!info || !info.mode) {
+      if (badge) badge.remove();
+      if (this._modePendingIntervals && this._modePendingIntervals.has(id)) {
+        clearInterval(this._modePendingIntervals.get(id));
+        this._modePendingIntervals.delete(id);
+      }
+      return;
+    }
+
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.id = `yolo-pending-badge-${id}`;
+      badge.className = 'badge badge-xs badge-ghost yolo-pending-badge';
+      badge.textContent = 'YOLO…';
+      const close = tab.querySelector('.tab-close');
+      if (close) tab.insertBefore(badge, close); else tab.appendChild(badge);
+    }
+
+    const updateTitle = () => {
+      const elapsedMins = Math.max(1, Math.round((Date.now() - (info.since || Date.now())) / 60000));
+      if (info.overdue) {
+        badge.title = `Sleep Mode: switching Gemini to YOLO at the next safe point (waiting ${elapsedMins}m)`;
+      } else {
+        badge.title = `Sleep Mode: switching Gemini to YOLO after the current turn (waiting ${elapsedMins}m)`;
+      }
+    };
+    updateTitle();
+
+    // (Apollo) Restart the timer on every update: an old timer would keep the first `info`
+    // and turn an "overdue" title back into "after the current turn" every 30 s.
+    if (!this._modePendingIntervals) this._modePendingIntervals = new Map();
+    if (this._modePendingIntervals.has(id)) clearInterval(this._modePendingIntervals.get(id));
+    this._modePendingIntervals.set(id, setInterval(updateTitle, 30000));
+  }
+
+  updateModePending(payload) {
+    if (!payload || !payload.terminalId) return;
+    this._renderModePendingBadge(payload.terminalId, payload);
   }
 
   /** "OOM" badge on a tab while that terminal exited due to out-of-memory. */

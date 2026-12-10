@@ -946,6 +946,7 @@ export class TaskViewController {
         <dl class="kv-grid">
           <dt>Duration</dt><dd>${elapsed}</dd>
           <dt>Folder</dt><dd class="mono">${this._escape(task.cwd || '-')}</dd>
+          <dt>Sessions</dt><dd>${task.sessionCount !== undefined ? task.sessionCount : (['RUNNING', 'CLAIMED', 'COMPLETED', 'FAILED', 'TIMED_OUT'].includes(task.state) ? 1 : 0)} &middot; Handoffs: ${task.handoffCount || 0}${task.handoffCount > 0 ? ` <button class="btn btn-xs btn-ghost btn-view-handoffs" data-task-id="${this._escape(task.correlationId)}" title="View handoffs">View</button>` : ''}</dd>
           <dt>Storage</dt><dd>Durable (work queue database)</dd>
         </dl>
       </div>
@@ -1135,6 +1136,47 @@ export class TaskViewController {
           await this.cancelTask(task.correlationId);
         }
       });
+    }
+
+    const btnViewHandoffs = this.detailContainer.querySelector('.btn-view-handoffs');
+    if (btnViewHandoffs) {
+      btnViewHandoffs.addEventListener('click', (e) => {
+        e.preventDefault();
+        this.viewHandoffs(btnViewHandoffs.dataset.taskId);
+      });
+    }
+  }
+
+  async viewHandoffs(taskId) {
+    if (!taskId) return;
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/handoffs`, {
+        headers: this.token ? { 'X-Session-Token': this.token } : {}
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const handoffs = await res.json();
+      if (!Array.isArray(handoffs) || handoffs.length === 0) {
+        await dialogService.alert({
+          title: 'Task Handoffs',
+          message: 'No handoffs recorded for this task.'
+        });
+        return;
+      }
+      const text = handoffs.map((h, i) => {
+        const time = new Date(h.createdAt).toLocaleTimeString();
+        const src = h.source === 'auto_generated' ? 'Auto-generated' : 'Agent';
+        const hdr = `--- Handoff #${i + 1} (${src}, ${time}) ---`;
+        return `${hdr}\n${h.content}`;
+      }).join('\n\n');
+
+      await dialogService.alert({
+        title: `Handoffs for Task ${taskId}`,
+        message: text
+      });
+    } catch (err) {
+      if (typeof this.onToast === 'function') {
+        this.onToast(`Could not load handoffs: ${err.message}`, 'error');
+      }
     }
   }
 

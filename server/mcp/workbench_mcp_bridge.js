@@ -6,6 +6,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import crypto from 'crypto';
+import { appendHandoffPrompt } from '../handoff_text.js';
 
 // Parse command-line args and environment variables
 const args = process.argv.slice(2);
@@ -300,6 +301,25 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
         }
       },
       {
+        name: 'write_handoff',
+        description: 'Save a handoff summary when context is getting large so OrcheDev can restart you in a fresh session and resume this task.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            correlationId: {
+              type: 'string',
+              description: 'The correlation ID of the task you are working on.'
+            },
+            content: {
+              type: 'string',
+              description: 'Handoff content (50-8192 chars): goal, done so far (files changed), what is left, decisions, exact next step.'
+            }
+          },
+          required: ['correlationId', 'content'],
+          additionalProperties: false
+        }
+      },
+      {
         name: 'report_task_completion',
         description: 'Finish the task you claimed and send your report back to the delegating agent. The summary is the report: say what you did, why, and anything they should review. OrcheDev then gives you the next queued task.',
         inputSchema: {
@@ -520,6 +540,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         const b = task.geminiApprovalBlock;
         text += `\n\n[BLOCKED ON GEMINI APPROVAL] Gemini has been waiting ${b.waitingSeconds}s for a human to answer its own permission prompt (${b.command || 'unknown command/file'}, reason: ${b.reason}). This is not something you can or should approve yourself -- tell the user Gemini needs their input in its terminal, and wait for them before assuming this task has progressed.`;
       }
+      text = appendHandoffPrompt(text, task, AGENT_ID);
       return {
         content: [
           {
@@ -530,15 +551,34 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
 
-    const WORKER_TOOLS = ['get_inbox', 'claim_task', 'report_progress', 'report_task_completion', 'report_task_failure', 'ask_parent', 'wait_for_advice'];
+    const WORKER_TOOLS = ['get_inbox', 'claim_task', 'report_progress', 'write_handoff', 'report_task_completion', 'report_task_failure', 'ask_parent', 'wait_for_advice'];
     if (WORKER_TOOLS.includes(name) && !CAN_WORK) {
       throw new Error(`Agent '${AGENT_ID}' (role: ${ROLE}) does not receive delegated tasks`);
     }
 
+    if (name === 'write_handoff') {
+      const { correlationId, content } = toolArgs || {};
+      const res = await coordinatorFetch('/api/intercom/handoff', 'POST', {
+        agentId: AGENT_ID,
+        sessionId: SESSION_ID,
+        correlationId,
+        content
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: res.message || 'Handoff saved. Stop now; OrcheDev will restart you with it.'
+          }
+        ]
+      };
+    }
+
     if (name === 'ask_parent' || name === 'wait_for_advice') {
       const { correlationId, question } = toolArgs || {};
+      let lastRes = null;
       if (name === 'ask_parent') {
-        await coordinatorFetch('/api/intercom/advice/request', 'POST', {
+        lastRes = await coordinatorFetch('/api/intercom/advice/request', 'POST', {
           agentId: AGENT_ID,
           sessionId: SESSION_ID,
           correlationId,
@@ -549,15 +589,20 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       const deadline = Date.now() + 8 * 60 * 1000;
       while (Date.now() < deadline) {
         const r = await coordinatorFetch('/api/intercom/advice/wait', 'POST', { correlationId, timeoutMs: 60000 });
+        lastRes = r;
         if (r.status === 'answered') {
+          let text = `Answer from ${r.answeredBy} for task ${correlationId}:\n${r.answer}\n\nContinue the task with this guidance.`;
+          text = appendHandoffPrompt(text, r);
           return {
-            content: [{ type: 'text', text: `Answer from ${r.answeredBy} for task ${correlationId}:\n${r.answer}\n\nContinue the task with this guidance.` }]
+            content: [{ type: 'text', text }]
           };
         }
         if (r.status !== 'pending') break;
       }
+      let text = `No answer yet for task ${correlationId}. Call wait_for_advice to keep waiting (the question stays open; an answer that arrives meanwhile will also be typed into this terminal).`;
+      text = appendHandoffPrompt(text, lastRes);
       return {
-        content: [{ type: 'text', text: `No answer yet for task ${correlationId}. Call wait_for_advice to keep waiting (the question stays open; an answer that arrives meanwhile will also be typed into this terminal).` }]
+        content: [{ type: 'text', text }]
       };
     }
 
@@ -600,13 +645,15 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         step,
         message
       });
+      let text = res.throttled
+        ? `Progress reported for task '${correlationId}' (coalesced)`
+        : `Progress reported for task '${correlationId}': ${step}`;
+      text = appendHandoffPrompt(text, res);
       return {
         content: [
           {
             type: 'text',
-            text: res.throttled
-              ? `Progress reported for task '${correlationId}' (coalesced)`
-              : `Progress reported for task '${correlationId}': ${step}`
+            text
           }
         ]
       };
@@ -614,7 +661,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     if (name === 'report_task_completion') {
       const { correlationId, summary, modifiedFiles, testResults } = toolArgs || {};
-      await coordinatorFetch('/api/intercom/complete', 'POST', {
+      const res = await coordinatorFetch('/api/intercom/complete', 'POST', {
         agentId: AGENT_ID,
         sessionId: SESSION_ID,
         correlationId,
@@ -622,11 +669,14 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         modifiedFiles: modifiedFiles || [],
         testResults: testResults || null
       });
+      const text = res?.lateRecorded
+        ? `Task '${correlationId}' was marked TIMED_OUT earlier; your completion has been recorded as late and delivered to your parent.`
+        : `Task '${correlationId}' marked COMPLETED and reported back to the delegating agent!`;
       return {
         content: [
           {
             type: 'text',
-            text: `Task '${correlationId}' marked COMPLETED and reported back to the delegating agent!`
+            text
           }
         ]
       };
@@ -680,6 +730,7 @@ async function registerWithCoordinator() {
     pid: process.pid,
     cliVersion: process.version,
     cwd: BRIDGE_CWD,
+    instanceId: process.env.ORCHEDEV_INSTANCE_ID || null,
     capabilities: [
       ...(CAN_DELEGATE ? ['planning', 'delegation', 'verification'] : []),
       ...(CAN_WORK ? ['implementation', 'refactoring', 'testing'] : [])

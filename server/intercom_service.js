@@ -5,9 +5,179 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { EventEmitter } from 'events';
 import { logger } from './logger.js';
 import { WorkspaceAuthorizationService } from './workspace_authorization.js';
+
+const execFileAsync = promisify(execFile);
+const FIVE_MB = 5 * 1024 * 1024;
+const MAX_BASELINE_ENTRIES = 2000;
+
+function hashFileOrStat(fullPath) {
+  try {
+    const stat = fs.statSync(fullPath);
+    if (stat.isDirectory()) return 'dir';
+    if (stat.size > FIVE_MB) {
+      return `size_mtime:${stat.size}:${stat.mtimeMs}`;
+    }
+    const buf = fs.readFileSync(fullPath);
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return 'missing';
+  }
+}
+
+/**
+ * BUG-036 (C3, C4, D1): Asynchronously captures baseline git snapshot at task claim time.
+ * Uses `git status --porcelain=v1 -z --untracked-files=all` and hashes existing files.
+ * Capped at 2,000 entries.
+ */
+export async function captureWorkspaceBaseline(cwd) {
+  if (!cwd) return null;
+  try {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 2000,
+      maxBuffer: 4 * 1024 * 1024
+    });
+
+    const entries = stdout.split('\0').filter(Boolean);
+    if (entries.length > MAX_BASELINE_ENTRIES) {
+      logger.warn('INTERCOM:BASELINE_TRUNCATED', `Baseline snapshot in ${cwd} exceeded ${MAX_BASELINE_ENTRIES} entries (${entries.length}); truncated`, { cwd, count: entries.length });
+    }
+
+    const baseline = new Map();
+    for (const entry of entries.slice(0, MAX_BASELINE_ENTRIES)) {
+      const code = entry.slice(0, 2);
+      const relPath = entry.slice(3).trim();
+      if (!relPath) continue;
+      const fullPath = path.resolve(cwd, relPath);
+      const signature = hashFileOrStat(fullPath);
+      baseline.set(relPath, { code, signature });
+    }
+
+    return {
+      entries: baseline,
+      truncated: entries.length > MAX_BASELINE_ENTRIES
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * BUG-036 (D2, Apollo): true when any uncommitted file in cwd (tracked or untracked) was
+ * modified at or after sinceMs. Async git (no shell, 2 s timeout); false when cwd isn't a repo.
+ */
+export async function hasRecentWorkingTreeChangeSince(cwd, sinceMs) {
+  try {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], {
+      cwd, encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024
+    });
+    for (const entry of stdout.split('\0').filter(Boolean).slice(0, MAX_BASELINE_ENTRIES)) {
+      const relPath = entry.slice(3).trim();
+      if (!relPath) continue;
+      const st = fs.statSync(path.resolve(cwd, relPath), { throwIfNoEntry: false });
+      if (st && st.mtimeMs >= sinceMs) return true;
+    }
+  } catch {}
+  return false;
+}
+
+/**
+ * BUG-036 (C3, C4, D1): Asynchronously computes files modified since claim baseline.
+ * Reports only newly added files or files whose code/content hash changed.
+ * Capped at 50 files and 2 KB text.
+ */
+export async function capturePartialWorkSinceBaseline(cwd, baselineSnapshot) {
+  if (!cwd) return null;
+  try {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 2000,
+      maxBuffer: 4 * 1024 * 1024
+    });
+
+    const currentEntries = stdout.split('\0').filter(Boolean);
+    // No usable claim-time baseline (git failed at claim, or the server restarted: a Map
+    // does not survive the JSON work store). Then nothing can be attributed to the worker:
+    // say so instead of blaming it for every file that was already dirty.
+    if (!(baselineSnapshot?.entries instanceof Map)) {
+      return {
+        modifiedCount: null,
+        files: [],
+        summary: `No claim-time baseline, so the worker's changes can't be separated from earlier uncommitted work (${currentEntries.length} uncommitted file(s) in ${cwd}). Check git status there.`
+      };
+    }
+    const baselineMap = baselineSnapshot.entries;
+    const baselineTruncated = baselineSnapshot?.truncated || false;
+
+    if (baselineTruncated || currentEntries.length > MAX_BASELINE_ENTRIES) {
+      return {
+        modifiedCount: currentEntries.length,
+        files: [],
+        summary: 'Too many changes to list (baseline exceeded 2,000 files)'
+      };
+    }
+
+    const changedFiles = [];
+
+    for (const entry of currentEntries) {
+      const code = entry.slice(0, 2);
+      const relPath = entry.slice(3).trim();
+      if (!relPath) continue;
+      const fullPath = path.resolve(cwd, relPath);
+
+      if (!baselineMap.has(relPath)) {
+        changedFiles.push({ path: relPath, code });
+      } else {
+        const base = baselineMap.get(relPath);
+        if (base.code !== code) {
+          changedFiles.push({ path: relPath, code });
+        } else {
+          const currentSig = hashFileOrStat(fullPath);
+          if (currentSig !== base.signature) {
+            changedFiles.push({ path: relPath, code });
+          }
+        }
+      }
+    }
+
+    if (changedFiles.length === 0) {
+      return {
+        modifiedCount: 0,
+        files: [],
+        summary: 'Working directory clean relative to task claim baseline (no worker changes)'
+      };
+    }
+
+    const fileList = changedFiles.slice(0, 50).map(f => `${f.code} ${f.path}`);
+    const summaryLines = [
+      `Partial work: ${changedFiles.length} file(s) modified since task claim.`,
+      `Files (up to 50):`,
+      ...fileList.map(f => `  ${f}`)
+    ];
+    if (changedFiles.length > 50) {
+      summaryLines.push(`  ... (${changedFiles.length - 50} more)`);
+    }
+
+    return {
+      modifiedCount: changedFiles.length,
+      files: changedFiles.slice(0, 50).map(f => f.path),
+      summary: summaryLines.join('\n').slice(0, 2048)
+    };
+  } catch (err) {
+    return {
+      modifiedCount: 0,
+      files: [],
+      summary: `Unable to inspect git workspace: ${err.message}`
+    };
+  }
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Structured Typed Errors
@@ -169,7 +339,10 @@ export class IntercomService {
     queueMode = false,
     resumeInterrupted = false,
     approvalPolicy = null,
-    activeWorkspaceId = null
+    activeWorkspaceId = null,
+    taskTimeoutExtension = true,
+    workerReconnectGraceMs = 90000,
+    timeouts = null
   } = {}) {
     this.cwd = path.resolve(cwd);
     this.broadcastEvent = eventBroadcaster; // (type, payload) => void
@@ -185,11 +358,15 @@ export class IntercomService {
 
     // Configurable decoupled timeout budgets
     this.timeouts = {
-      defaultTimeoutMs,
-      approvalTimeoutMs,
-      claimTimeoutMs,
-      executionTimeoutMs
+      defaultTimeoutMs: timeouts?.defaultTimeoutMs || defaultTimeoutMs,
+      approvalTimeoutMs: timeouts?.approvalTimeoutMs || approvalTimeoutMs,
+      claimTimeoutMs: timeouts?.claimTimeoutMs || claimTimeoutMs,
+      executionTimeoutMs: timeouts?.executionTimeoutMs || executionTimeoutMs,
+      workerReconnectGraceMs: timeouts?.workerReconnectGraceMs || workerReconnectGraceMs
     };
+
+    // BUG-042: Planned reconnect markers: agentId -> { reason: string, expiresAt: number }
+    this.plannedReconnects = new Map();
 
     // Registered agent peers: agentId -> PeerRecord
     this.activePeers = new Map();
@@ -210,6 +387,8 @@ export class IntercomService {
     // Durable work queue options
     this.store = store;                           // WorkStore (SQLite) — authoritative when present
     this.queueMode = !!queueMode;                 // FIFO, one task per worker, queued tasks never expire
+    this.taskTimeoutExtension = taskTimeoutExtension !== false; // BUG-036: Activity-based clock extension
+    this.recentlyTimedOutTasks = new Map();       // BUG-036: Recently timed-out tasks for policy recognition (TTL 15m)
     this.resumeInterrupted = !!resumeInterrupted; // re-queue in-flight tasks after a restart instead of failing them
     this.approvalPolicy = typeof approvalPolicy === 'function' ? approvalPolicy : null;
     this.events = new EventEmitter();             // in-process hooks for the work dispatcher
@@ -236,12 +415,61 @@ export class IntercomService {
       if (Number.isFinite(t.queueSeq) && t.queueSeq >= this.nextQueueSeq) this.nextQueueSeq = t.queueSeq + 1;
     }
 
+    // BUG-036: Track last tick timestamp for clock suspend / system sleep detection
+    this.lastLifecycleTickAt = Date.now();
+
     // Heartbeat & lifecycle timeout check interval (2500ms evaluation cadence)
     this.heartbeatTimer = setInterval(() => {
-      this._checkHeartbeats();
-      this._checkLifecycleTimeouts();
+      this._onHeartbeatAndLifecycleTick();
     }, 2500);
     this.heartbeatTimer.unref();
+  }
+
+  /**
+   * BUG-036 (C6a–C6d): Evaluates clock suspend / system sleep detection, adjusts
+   * active task pausedMs budgets, postpones heartbeat timeouts on sleep resumption,
+   * and triggers lifecycle timeout checks.
+   */
+  _onHeartbeatAndLifecycleTick() {
+    const now = Date.now();
+    const tickDelta = now - (this.lastLifecycleTickAt || now);
+    this.lastLifecycleTickAt = now;
+
+    let sleepDetected = false;
+    // C6a: Threshold is 60s (60,000ms) to avoid false positives during heavy event loop load
+    if (tickDelta > 60000) {
+      sleepDetected = true;
+      const sleepMs = tickDelta - 2500;
+      logger.info('INTERCOM:CLOCK_SUSPEND_DETECTED',
+        `System sleep detected: ${Math.round(sleepMs / 1000)}s pause added to active task clocks`,
+        { sleepMs, tickDelta }
+      );
+
+      // C6b: Do not add sleepMs to tasks with humanWaitSince set (to avoid double-counting on resume)
+      for (const task of this.delegations.values()) {
+        if (TERMINAL_STATES.has(task.state)) continue;
+        if (!task.humanWaitSince) {
+          task.pausedMs = (task.pausedMs || 0) + sleepMs;
+        }
+      }
+    }
+
+    // C6d: after a sleep every peer looks hours late. Skipping one 2.5 s tick isn't enough
+    // (the check is now - lastHeartbeat >= 30 s), so restart each live peer's heartbeat clock:
+    // it gets the full 30 s to send its next heartbeat (bridges send one every 10 s).
+    if (!sleepDetected) {
+      this._checkHeartbeats();
+    } else {
+      for (const peer of this.activePeers.values()) {
+        if (peer.status !== AgentStatus.OFFLINE) peer.lastHeartbeat = now;
+      }
+      logger.info('INTERCOM:HEARTBEAT_CHECK_POSTPONED',
+        'Heartbeat clocks restarted after system sleep; peers have one full timeout to check in'
+      );
+    }
+
+    // C6c: Evaluated after suspend detection so task clocks are updated
+    this._checkLifecycleTimeouts();
   }
 
   addAllowedRoot(rootPath) {
@@ -402,6 +630,9 @@ export class IntercomService {
           task.toSessionId = null;
           task.lastWakeAt = null;
           task.wakeCount = 0;
+          if (['handoff_requested', 'handoff_written', 'restarting'].includes(task.phase)) {
+            task.phase = 'working';
+          }
           if (task.adviceStatus === 'PENDING') task.adviceStatus = null;
           task.stateHistory.push({
             from: previousState,
@@ -824,6 +1055,48 @@ export class IntercomService {
 
     this.activePeers.set(agentId, peer);
 
+    // BUG-042: Reconnected worker task resumption
+    let hasReconnectedTask = false;
+    for (const task of this.delegations.values()) {
+      if (task.toAgent === agentId && task.reconnectWaitUntil) {
+        hasReconnectedTask = true;
+        const downMs = task.humanWaitSince ? (now - task.humanWaitSince) : 0;
+        if (task.humanWaitSince) {
+          task.pausedMs = (task.pausedMs || 0) + downMs;
+          task.humanWaitSince = null;
+          task.pauseReason = null;
+        }
+        const reason = task.reconnectReason || 'reconnect';
+        task.reconnectWaitUntil = null;
+        task.reconnectReason = null;
+        task.toSessionId = sessionId;
+        task.claimedBySession = sessionId;
+
+        logger.info('INTERCOM:WORKER_RECONNECTED', `Worker '${agentId}' reconnected after ${Math.round(downMs / 1000)}s for task ${task.correlationId}`, {
+          correlationId: task.correlationId,
+          agentId,
+          downMs,
+          sessionId
+        });
+
+        this._emitEvent({
+          eventType: 'WORKER_RECONNECTED',
+          correlationId: task.correlationId,
+          agentId,
+          summary: `Worker '${agentId}' reconnected after ${Math.round(downMs / 1000)}s for task ${task.correlationId}`,
+          details: { correlationId: task.correlationId, agentId, downMs, sessionId }
+        });
+
+        this.events.emit('task:worker_reconnected', { task, reason });
+      }
+    }
+
+    if (hasReconnectedTask) {
+      peer.status = AgentStatus.BUSY;
+    }
+    // (Apollo) The planned restart is over once the new session is in.
+    this.plannedReconnects.delete(agentId);
+
     logger.info('INTERCOM:AGENT_REGISTERED', `Agent '${agentId}' registered (session: ${sessionId}, gen: ${nextGen}, PID: ${pid}, CWD: ${peer.cwd})`, {
       agentId,
       sessionId,
@@ -888,36 +1161,123 @@ export class IntercomService {
     return true;
   }
 
-  disconnectAgent({ agentId, sessionId }) {
+  /**
+   * BUG-042: Marks that the next disconnect of this agent is planned (reconnect expected within 60s).
+   * @param {string} agentId
+   * @param {string} [reason='planned restart']
+   */
+  expectReconnect(agentId, reason = 'planned restart') {
+    if (!agentId) return;
+    this.plannedReconnects.set(agentId, {
+      reason,
+      expiresAt: Date.now() + 60000
+    });
+  }
+
+  /** BUG-042: true while a planned restart of this agent is expected to reconnect. */
+  isReconnectExpected(agentId) {
+    const planned = this.plannedReconnects.get(agentId);
+    return !!planned && Date.now() <= planned.expiresAt;
+  }
+
+  /**
+   * BUG-042: Immediately fails every task of the agent waiting for reconnect.
+   * @param {string} agentId
+   * @param {string} [error='Worker disconnected']
+   * @returns {number} Number of abandoned tasks failed
+   */
+  abandonReconnect(agentId, error = 'Worker disconnected') {
+    if (!agentId) return 0;
+    this.plannedReconnects.delete(agentId);
+    let count = 0;
+    for (const [corrId, task] of this.delegations.entries()) {
+      if (task.toAgent === agentId && task.reconnectWaitUntil) {
+        task.reconnectWaitUntil = null;
+        task.reconnectReason = null;
+        if (task.humanWaitSince) {
+          task.pausedMs = (task.pausedMs || 0) + (Date.now() - task.humanWaitSince);
+          task.humanWaitSince = null;
+          task.pauseReason = null;
+        }
+        this.failTask({
+          agentId,
+          correlationId: corrId,
+          error
+        });
+        count++;
+      }
+    }
+    return count;
+  }
+
+  disconnectAgent({ agentId, sessionId, tasks = 'fail', error = null }) {
     const peer = this.activePeers.get(agentId);
-    if (!peer || peer.sessionId !== sessionId) {
+    if (!peer || (sessionId && peer.sessionId !== sessionId)) {
       return false;
     }
 
     peer.status = AgentStatus.OFFLINE;
 
-    logger.info('INTERCOM:AGENT_DISCONNECTED', `Agent '${agentId}' disconnected (session: ${sessionId})`, {
+    logger.info('INTERCOM:AGENT_DISCONNECTED', `Agent '${agentId}' disconnected (session: ${sessionId || peer.sessionId})`, {
       agentId,
-      sessionId
+      sessionId: sessionId || peer.sessionId
     });
 
     this._emitEvent({
       eventType: 'SESSION_DISCONNECTED',
       level: 'WARN',
       agentId,
-      summary: `Agent '${agentId}' disconnected (session: ${sessionId})`,
-      details: { agentId, sessionId }
+      summary: `Agent '${agentId}' disconnected (session: ${sessionId || peer.sessionId})`,
+      details: { agentId, sessionId: sessionId || peer.sessionId }
     });
 
-    // Abort any pending tasks currently running on this agent that was confirmed disconnected
+    // Check if a planned reconnect was expected
+    let taskHandling = tasks;
+    let plannedReason = null;
+    const planned = this.plannedReconnects.get(agentId);
+    if (planned) {
+      if (Date.now() <= planned.expiresAt) {
+        taskHandling = 'grace';
+        plannedReason = planned.reason;
+      } else {
+        this.plannedReconnects.delete(agentId);
+      }
+      // (Apollo) Keep a live plan: the planned restart also kills the old process, and the
+      // exit listener must still see the plan then. It ends when the worker re-registers.
+    }
+
+    const now = Date.now();
     for (const [corrId, task] of this.delegations.entries()) {
       if (task.toAgent === agentId && (task.state === DelegationState.CLAIMED || task.state === DelegationState.RUNNING)) {
-        this.failTask({
-          agentId,
-          sessionId,
-          correlationId: corrId,
-          error: `Agent '${agentId}' disconnected during execution`
-        });
+        if (taskHandling === 'grace') {
+          const graceMs = this.timeouts.workerReconnectGraceMs || 90000;
+          task.reconnectWaitUntil = now + graceMs;
+          task.reconnectReason = plannedReason || 'MCP connection closed';
+          if (!task.humanWaitSince) {
+            task.humanWaitSince = now;
+            task.pauseReason = 'reconnect';
+          }
+          logger.info('INTERCOM:WORKER_RECONNECT_WAIT', `Task ${corrId} waiting up to ${Math.round(graceMs / 1000)}s for agent '${agentId}' to reconnect (${task.reconnectReason})`, {
+            correlationId: corrId,
+            agentId,
+            graceMs,
+            reason: task.reconnectReason
+          });
+          this._emitEvent({
+            eventType: 'WORKER_RECONNECT_WAIT',
+            correlationId: corrId,
+            agentId,
+            summary: `Waiting for ${agentId} to reconnect (${task.reconnectReason})`,
+            details: { correlationId: corrId, agentId, graceMs, reason: task.reconnectReason }
+          });
+          this._persist();
+        } else {
+          this.failTask({
+            agentId,
+            correlationId: corrId,
+            error: error || `Agent '${agentId}' disconnected during execution`
+          });
+        }
       }
     }
 
@@ -1383,6 +1743,10 @@ export class IntercomService {
       throw new TaskSecurityError(`Security violation: Task '${correlationId}' is assigned to '${task.toAgent}', not '${agentId}'`, 'ERR_SECURITY_VIOLATION');
     }
 
+    if (task.state === DelegationState.TIMED_OUT) {
+      throw new TaskStateError(`ERR_TASK_TIMED_OUT: Task '${correlationId}' has timed out`, 'ERR_TASK_TIMED_OUT', { correlationId });
+    }
+
     // Working-directory isolation check: Must match task requirement
     const agentCwd = cwd ? path.resolve(cwd) : peer.cwd;
     if (task.cwd && path.resolve(task.cwd).toLowerCase() !== path.resolve(agentCwd).toLowerCase()) {
@@ -1436,6 +1800,13 @@ export class IntercomService {
     this._transitionTask(task, DelegationState.CLAIMED, `Claimed by ${agentId} session ${peer.sessionId}`, agentId);
     this._transitionTask(task, DelegationState.RUNNING, 'Execution started', agentId);
 
+    // BUG-036 (C3, C4, D1): Asynchronously capture pre-existing dirty files baseline snapshot
+    this._trackGit(captureWorkspaceBaseline(task.cwd)).then((baseline) => {
+      task.baselineSnapshot = baseline;
+    }).catch(() => {
+      task.baselineSnapshot = null;
+    });
+
     if (this.broadcastEvent) {
       this.broadcastEvent('peer_status', this.getPeers());
     }
@@ -1448,6 +1819,7 @@ export class IntercomService {
     if (!peer || (sessionId && peer.sessionId !== sessionId)) {
       throw new TaskSecurityError(`Security violation: Stale or unauthenticated session ID for agent '${agentId}'`, 'ERR_SECURITY_VIOLATION');
     }
+    peer.lastToolCallAt = Date.now();
 
     const task = this.delegations.get(correlationId);
     if (!task) {
@@ -1487,9 +1859,10 @@ export class IntercomService {
       });
 
       return {
-        success: false,
+        success: true,
         timedOut: true,
         lateRecorded: true,
+        message: 'recorded as late; your parent has it',
         summary: task.lateCompletion.summary,
         correlationId
       };
@@ -1593,7 +1966,7 @@ export class IntercomService {
     task.completedAt = Date.now();
     task.error = error || 'Task failed without specific error';
 
-    if (peer) {
+    if (peer && peer.status !== AgentStatus.OFFLINE) {
       const hasOtherActiveTasks = Array.from(this.delegations.values()).some(
         t => t.correlationId !== correlationId && t.toAgent === agentId && (t.state === DelegationState.CLAIMED || t.state === DelegationState.RUNNING)
       );
@@ -1628,12 +2001,17 @@ export class IntercomService {
       throw new TaskSecurityError(`Security violation: Task '${correlationId}' is not assigned to '${agentId}'`, 'ERR_SECURITY_VIOLATION');
     }
 
+    if (task.state === DelegationState.TIMED_OUT) {
+      throw new TaskStateError(`ERR_TASK_TIMED_OUT: Task '${correlationId}' has timed out; cease execution`, 'ERR_TASK_TIMED_OUT', { correlationId });
+    }
+
     if (task.state !== DelegationState.CLAIMED && task.state !== DelegationState.RUNNING) {
       throw new TaskStateError(`Invalid state: Cannot report progress on task in state '${task.state}'`, 'ERR_INVALID_TRANSITION');
     }
 
     // Rate-limiting / Coalescing: Minimum 400ms between progress events per correlationId
     const now = Date.now();
+    peer.lastToolCallAt = now;
     this.lastProgressTimes = this.lastProgressTimes || new Map();
     const lastTime = this.lastProgressTimes.get(correlationId) || 0;
     if (now - lastTime < 400) {
@@ -1675,7 +2053,7 @@ export class IntercomService {
       // 1. Approval timeout
       if (task.state === DelegationState.APPROVAL_REQUESTED) {
         const budget = task.approvalTimeoutMs || this.timeouts.approvalTimeoutMs;
-        const elapsed = now - (task.approvalRequestedAt || task.createdAt);
+        const elapsed = now - (task.approvalRequestedAt || task.createdAt) - (task.pausedMs || 0);
         if (elapsed > budget) {
           task.completedAt = now;
           task.timeoutInfo = {
@@ -1694,7 +2072,7 @@ export class IntercomService {
       // 2. Claim timeout
       else if (task.state === DelegationState.QUEUED_FOR_CLAIM || task.state === 'QUEUED') {
         const budget = this._claimBudget(task);
-        const elapsed = now - (task.approvedAt || task.createdAt);
+        const elapsed = now - (task.approvedAt || task.createdAt) - (task.pausedMs || 0);
         if (budget !== null && elapsed > budget) {
           task.completedAt = now;
           task.timeoutInfo = {
@@ -1712,8 +2090,37 @@ export class IntercomService {
       }
       // 3. Execution timeout
       else if (task.state === DelegationState.CLAIMED || task.state === DelegationState.RUNNING) {
+        // BUG-042: Reconnect grace period
+        if (task.reconnectWaitUntil) {
+          if (now > task.reconnectWaitUntil) {
+            const reason = task.reconnectReason || 'MCP connection closed';
+            const graceS = Math.round((this.timeouts.workerReconnectGraceMs || 90000) / 1000);
+            task.reconnectWaitUntil = null;
+            task.reconnectReason = null;
+            if (task.humanWaitSince) {
+              task.pausedMs = (task.pausedMs || 0) + (now - task.humanWaitSince);
+              task.humanWaitSince = null;
+              task.pauseReason = null;
+            }
+            this.failTask({
+              agentId: task.toAgent,
+              correlationId: task.correlationId,
+              error: `Worker did not reconnect within ${graceS}s (${reason})`
+            });
+            continue;
+          }
+          if (!task.humanWaitSince) {
+            task.humanWaitSince = now;
+            logger.info('INTERCOM:CLOCK_PAUSED', `Time limit for ${task.correlationId} paused: waiting for worker to reconnect`, { correlationId: task.correlationId, reason: 'reconnect' });
+          }
+          task.pauseReason = 'reconnect';
+          continue;
+        }
+
         // Time spent waiting for the parent's advice does not count against the worker
         if (task.adviceStatus === 'PENDING') continue;
+        // Nor does time between handoff_written and resume
+        if (task.phase === 'handoff_written' || task.phase === 'restarting' || task.pauseReason === 'handoff') continue;
         // Nor does time the worker spends waiting for the human (a permission prompt or a
         // question on its screen): a locked PC must not time the task out.
         const waitingOnHuman = this.waitingOnHuman ? !!this.waitingOnHuman(task) : false;
@@ -1739,6 +2146,65 @@ export class IntercomService {
         const budget = task.executionTimeoutMs || this.timeouts.executionTimeoutMs;
         const elapsed = now - (task.startedAt || task.claimTime || task.createdAt) - (task.pausedMs || 0);
         if (elapsed > budget) {
+          // BUG-036 (C5, D2): Activity extension check
+          const allowExtension = this.taskTimeoutExtension !== false && !task.extendedOnce;
+          if (allowExtension) {
+            const peer = this.activePeers.get(task.toAgent);
+            const lastToolCall = peer?.lastToolCallAt || 0;
+            const lastProgress = (task.progressHistory?.length > 0)
+              ? task.progressHistory[task.progressHistory.length - 1].timestamp
+              : 0;
+            const lastApproval = task.lastApprovalAt || 0;
+
+            // D2 (Apollo): did any file in the working tree change in the last 5 minutes? That needs
+            // the CURRENT git status (files the worker newly edits or creates aren't in the claim
+            // baseline), which is async: start the check on this tick and decide on a later one.
+            let hasRecentWorkingTreeChange = false;
+            if (task.cwd) {
+              if (!task.activityCheck) {
+                task.activityCheck = 'pending';
+                this._trackGit(hasRecentWorkingTreeChangeSince(task.cwd, now - 5 * 60 * 1000))
+                  .then((recent) => { task.activityCheck = recent ? 'active' : 'idle'; })
+                  .catch(() => { task.activityCheck = 'idle'; });
+                continue;
+              }
+              if (task.activityCheck === 'pending') continue; // git has a 2 s timeout, so this ends
+              hasRecentWorkingTreeChange = task.activityCheck === 'active';
+              delete task.activityCheck;
+            }
+
+            const mostRecentActivity = Math.max(
+              lastToolCall,
+              lastProgress,
+              lastApproval,
+              hasRecentWorkingTreeChange ? now : 0,
+              task.lastAdviceAt || 0
+            );
+
+            if (now - mostRecentActivity < 5 * 60 * 1000 && mostRecentActivity > (task.startedAt || task.claimTime || 0)) {
+              const extensionMs = 15 * 60 * 1000;
+              task.executionTimeoutMs = budget + extensionMs;
+              task.extendedOnce = true;
+              task.extendedAt = now;
+
+              logger.info('INTERCOM:CLOCK_EXTENDED',
+                `Time limit for ${task.correlationId} extended by ${Math.round(extensionMs / 60000)}m due to authentic worker activity`,
+                { correlationId: task.correlationId, worker: task.toAgent, newBudgetMs: task.executionTimeoutMs }
+              );
+
+              this._emitEvent({
+                eventType: 'TASK_CLOCK_EXTENDED',
+                level: 'INFO',
+                correlationId: task.correlationId,
+                agentId: task.toAgent,
+                summary: `Task ${task.correlationId} time limit extended by 15m due to active execution`,
+                details: { newBudgetMs: task.executionTimeoutMs, extendedAt: now }
+              });
+
+              continue; // Extended! Do not time out
+            }
+          }
+
           task.completedAt = now;
           task.timeoutInfo = {
             code: 'ERR_EXECUTION_TIMEOUT',
@@ -1750,6 +2216,14 @@ export class IntercomService {
           };
           task.error = `ERR_EXECUTION_TIMEOUT: Task execution timed out after ${budget}ms during worker execution (elapsed: ${elapsed}ms)`;
 
+          // Record in recentlyTimedOutTasks map (TTL 15 min) for approval policy
+          this.recentlyTimedOutTasks.set(task.correlationId, {
+            correlationId: task.correlationId,
+            toAgent: task.toAgent,
+            expectedFiles: Array.isArray(task.expectedFiles) ? task.expectedFiles : [],
+            timedOutAt: now
+          });
+
           // ConPTY process preservation & peer status check
           const peer = this.activePeers.get(task.toAgent);
           if (peer) {
@@ -1760,7 +2234,32 @@ export class IntercomService {
           }
 
           this._transitionTask(task, DelegationState.TIMED_OUT, task.error, 'coordinator_timeout');
-          this._resolveWaiters(task.correlationId, { error: task.error, timeoutInfo: task.timeoutInfo });
+
+          // BUG-036 (C3, C4): Asynchronously capture differential partial work and resolve waiters
+          const corrId = task.correlationId;
+          const baseline = task.baselineSnapshot;
+          let waitersResolved = false;
+
+          const resolveOnce = (partialWork) => {
+            // The git capture can finish after shutdown(): never write the store (or resolve) then.
+            if (waitersResolved || this._shutDown) return;
+            waitersResolved = true;
+            task.partialWork = partialWork;
+            this._resolveWaiters(corrId, { error: task.error, timeoutInfo: task.timeoutInfo, partialWork });
+          };
+
+          const fallbackTimer = setTimeout(() => {
+            resolveOnce(task.partialWork || null);
+          }, 3000);
+          fallbackTimer.unref?.();
+
+          this._trackGit(capturePartialWorkSinceBaseline(task.cwd, baseline)).then((partial) => {
+            clearTimeout(fallbackTimer);
+            resolveOnce(partial);
+          }).catch(() => {
+            clearTimeout(fallbackTimer);
+            resolveOnce(null);
+          });
         }
       }
     }
@@ -1917,6 +2416,22 @@ export class IntercomService {
     this._checkLifecycleTimeouts();
   }
 
+  /**
+   * BUG-036: Return recently timed-out tasks (TTL 15m) for policy recognition.
+   */
+  getRecentlyTimedOutTasks(agentId = null) {
+    const now = Date.now();
+    const result = [];
+    for (const [id, entry] of this.recentlyTimedOutTasks.entries()) {
+      if (now - entry.timedOutAt > 15 * 60 * 1000) {
+        this.recentlyTimedOutTasks.delete(id);
+      } else if (!agentId || entry.toAgent === agentId) {
+        result.push(entry);
+      }
+    }
+    return result;
+  }
+
   getPendingApprovals() {
     const list = [];
     for (const task of this.delegations.values()) {
@@ -1978,6 +2493,10 @@ export class IntercomService {
     }
     if (task.toAgent !== agentId) {
       throw new TaskSecurityError(`Security violation: Task '${correlationId}' is assigned to '${task.toAgent}', not '${agentId}'`, 'ERR_SECURITY_VIOLATION');
+    }
+    if (peer) peer.lastToolCallAt = Date.now();
+    if (task.state === DelegationState.TIMED_OUT) {
+      throw new TaskStateError(`ERR_TASK_TIMED_OUT: Task '${correlationId}' has timed out; parent is no longer awaiting advice`, 'ERR_TASK_TIMED_OUT', { correlationId });
     }
     if (task.state !== DelegationState.RUNNING && task.state !== DelegationState.CLAIMED) {
       throw new TaskStateError(`Advice can only be requested while the task is running (state: ${task.state})`, 'ERR_INVALID_TRANSITION');
@@ -2105,7 +2624,18 @@ export class IntercomService {
     return Array.from(this.delegations.values());
   }
 
+  /** BUG-036: remember a running git call so shutdown() can wait for it (each has a 2 s timeout). */
+  _trackGit(promise) {
+    if (!this._gitCalls) this._gitCalls = new Set();
+    this._gitCalls.add(promise);
+    const done = () => this._gitCalls.delete(promise);
+    promise.then(done, done);
+    return promise;
+  }
+
   async shutdown() {
+    this._shutDown = true; // BUG-036: late async results (partial-work capture) are dropped after this
+    this.plannedReconnects.clear();
     clearInterval(this.heartbeatTimer);
     for (const set of this.adviceWaiters.values()) {
       for (const w of set) {
@@ -2128,8 +2658,17 @@ export class IntercomService {
     this.pendingResolutions.clear();
     this.activePeers.clear();
 
-    // Flush any pending write in the persistence queue before exiting
-    if (this.isPersisting || this.persistWaiters.length > 0) {
+    // BUG-036: wait for running git calls (baseline, activity check, partial work). A git
+    // process keeps the task's folder as its working folder, so a caller that deletes the
+    // folder right after shutdown() would get EBUSY on Windows.
+    if (this._gitCalls && this._gitCalls.size > 0) {
+      await Promise.allSettled([...this._gitCalls]);
+    }
+
+    // Flush any pending write in the persistence queue before exiting. A finished batch can
+    // chain the next one, so wait until nothing is running or queued (bounded): otherwise a
+    // caller that deletes the folder after shutdown() races a half-written temp file (EBUSY).
+    for (let i = 0; i < 50 && (this.isPersisting || this.persistWaiters.length > 0); i++) {
       try {
         await this._persist();
       } catch (e) {}

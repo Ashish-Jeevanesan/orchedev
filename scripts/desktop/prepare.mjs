@@ -11,12 +11,13 @@ import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { markSpawnHelpersExecutable } from './spawn_helpers.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const TAURI = path.join(ROOT, 'src-tauri');
 const STAGE = path.join(TAURI, 'resources', 'app');
 const BIN_DIR = path.join(TAURI, 'binaries');
-const COPY = ['server', 'core', 'public', 'package.json', 'package-lock.json', 'LICENSE'];
+const COPY = ['server', 'core', 'public', 'package.json', 'package-lock.json', 'LICENSE', 'CHANGELOG.md'];
 
 const HOST_TRIPLES = {
   'win32-x64': 'x86_64-pc-windows-msvc',
@@ -83,6 +84,13 @@ const manifest = {
 };
 fs.writeFileSync(path.join(STAGE, '.manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
 console.log(`[prepare] generated .manifest.json with ${manifestFiles.length} files`);
+
+// 2c. node-pty's macOS spawn-helper must be executable (BUG-039)
+const spawnHelpers = markSpawnHelpersExecutable(STAGE);
+console.log(`[prepare] marked ${spawnHelpers.length} spawn-helper file(s) executable`);
+if (process.platform === 'darwin' && spawnHelpers.length === 0) {
+  console.warn('::warning::no node-pty spawn-helper found; macOS terminals will not start');
+}
 
 // 3. Node runtime sidecar (Tauri expects binaries/node-<triple>[.exe])
 fs.mkdirSync(BIN_DIR, { recursive: true });

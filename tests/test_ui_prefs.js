@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { WorkbenchServer } from '../server/server.js';
+import { platformHtmlClass } from '../server/ui_prefs_store.js';
 import { makeTempHome } from './helpers/temp_home.js';
 
 let passed = 0;
@@ -267,6 +268,15 @@ async function run() {
 
   assert(fetchCalls.length === 1, `Burst writes debounced to exactly 1 request (got ${fetchCalls.length})`);
   assert(fetchCalls[0].body.value === 'layout-burst-final', 'Debounced fetch sent latest value');
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Part 4: platformHtmlClass (BUG-043)
+  // ──────────────────────────────────────────────────────────────────────────
+  console.log('\n[Part 4] platformHtmlClass (BUG-043)');
+  assert(platformHtmlClass('darwin') === 'os-mac', "platformHtmlClass('darwin') is 'os-mac'");
+  assert(platformHtmlClass('win32') === '', "platformHtmlClass('win32') is empty string");
+  assert(platformHtmlClass('linux') === '', "platformHtmlClass('linux') is empty string");
+  assert(platformHtmlClass(undefined) === '', "platformHtmlClass(undefined) is empty string");
 
   console.log(`\n===============================================================`);
   console.log(`  Tests completed: ${passed} passed, ${failed} failed`);

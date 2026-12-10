@@ -27,6 +27,15 @@ function assert(condition, desc) {
   else { console.error(`  [FAIL] ${desc}`); failed++; }
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// BUG-036: a timeout decision may wait a tick for the async "is the worker still editing files?" check.
+async function settleTimeout(ic, correlationId) {
+  for (let i = 0; i < 60; i++) {
+    ic._checkLifecycleTimeouts();
+    const t = ic.getDelegation(correlationId);
+    if (t.state === 'TIMED_OUT' || t.activityCheck !== 'pending') { ic._checkLifecycleTimeouts(); return; }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
 async function waitFor(fn, timeoutMs = 10000, stepMs = 150) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -263,7 +272,12 @@ async function run() {
   ic._checkLifecycleTimeouts();
   assert(['CLAIMED', 'RUNNING'].includes(ic.getDelegation(t5.correlationId).state) && ic.getDelegation(t5.correlationId).pausedMs >= 400, 'Waiting time is added to the paused time, not the elapsed time');
   await sleep(300);
-  ic._checkLifecycleTimeouts();
+  // BUG-036: the timeout decision first checks (async git) whether the worker is still editing
+  // files, so it can take a tick or two; tick until decided (bounded).
+  for (let i = 0; i < 60 && ic.getDelegation(t5.correlationId).state !== 'TIMED_OUT'; i++) {
+    ic._checkLifecycleTimeouts();
+    if (ic.getDelegation(t5.correlationId).state !== 'TIMED_OUT') await sleep(50);
+  }
   assert(ic.getDelegation(t5.correlationId).state === 'TIMED_OUT', 'The limit still applies to actual working time');
 
   const enqueued = [];
@@ -278,7 +292,7 @@ async function run() {
   assert(lr && lr.terminalId === 'claude' && lr.message.includes('Late report') && lr.message.includes('Finished anyway') && lr.message.includes('a.sql'), 'Late report with the summary and files is queued for the delegating terminal');
   ic.completeTask({ agentId: 'gemini', sessionId: 's_g', correlationId: t5.correlationId, summary: 'again' });
   assert(enqueued.filter(d => d.kind === 'late_report').length === 1, 'Only one late report per task');
-  ic.shutdown?.();
+  await ic.shutdown?.(); // waits for its final save, so the folder can be deleted
 
   // ── Part 7: a task's time limit pauses while it waits for work it delegated (BUG-004) ──
   console.log('\n[Part 7] Waiting for a delegated sub-task pauses the delegator\'s time limit');
@@ -315,7 +329,7 @@ async function run() {
     const pausedAfterFirstWait = ic7.getDelegation(parent.correlationId).pausedMs;
     assert(pausedAfterFirstWait >= 450, 'The waiting time is added to the paused time');
     await sleep(400);
-    ic7._checkLifecycleTimeouts();
+    await settleTimeout(ic7, parent.correlationId);
     assert(state(parent) === 'TIMED_OUT', 'Time spent working in parallel still counts against the limit');
 
     // A second delegator, this time blocked in a waiting delegate call: always paused
@@ -339,9 +353,9 @@ async function run() {
     ic7._checkLifecycleTimeouts();
     assert(ic7.getDelegation(p2.correlationId).humanWaitSince === null, 'The clock resumes when the sub-task is finished');
     await sleep(400);
-    ic7._checkLifecycleTimeouts();
+    await settleTimeout(ic7, p2.correlationId);
     assert(state(p2) === 'TIMED_OUT', 'After the sub-task the limit applies normally again');
-    ic7.shutdown?.();
+    await ic7.shutdown?.();
   }
 
   // ── Part 6: an interrupted Claude turn (no Stop hook) must not block the queue ──
@@ -363,7 +377,8 @@ async function run() {
     assert(/waiting/.test(aa.hookBlocker('claude') || ''), 'A quiet terminal waiting for permission still counts as waiting');
   }
 
-  fs.rmSync(tmp, { recursive: true, force: true });
+  // BUG-036: a timeout's async `git status` may still have ws7 as its working folder (locked on Windows).
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   console.log('\n===============================================================');
   console.log(`  ACTIVITY & USAGE SUITE: ${passed} PASSED, ${failed} FAILED`);
   console.log('===============================================================');

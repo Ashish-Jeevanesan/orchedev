@@ -19,6 +19,8 @@ export class ActivityViewController {
     this.MAX_TOASTS = 5;
     this.seenEventIds = new Set();
     this.currentCategory = 'ALL'; // 'ALL' | 'TASKS' | 'TERMINALS' | 'SECURITY' | 'ERRORS'
+    this._drawerGen = 0;
+    this._settleCleanup = null;
 
     this._bindEvents();
   }
@@ -83,9 +85,74 @@ export class ActivityViewController {
   toggleDrawer(force = null) {
     if (!this.drawer) return;
     const open = force === null ? !this.drawer.classList.contains('expanded') : !!force;
-    // The chevron rotation is driven by CSS so it follows the sheet's motion
-    this.drawer.classList.toggle('expanded', open);
     if (this.toggleBtn) this.toggleBtn.setAttribute('aria-expanded', String(open));
+
+    const gen = ++this._drawerGen;
+    if (open) {
+      if (this.drawer.classList.contains('is-docked')) {
+        this.drawer.classList.add('no-anim');
+        this.drawer.classList.remove('is-docked');
+        void this.drawer.offsetHeight;
+        this.drawer.classList.remove('no-anim');
+      }
+      this.drawer.classList.add('is-moving');
+      this.drawer.classList.add('expanded');
+      this._settleDrawer(gen, true);
+    } else {
+      this.drawer.classList.add('is-moving');
+      this.drawer.classList.remove('expanded');
+      this._settleDrawer(gen, false);
+    }
+  }
+
+  _settleDrawer(gen, open = false) {
+    const drawer = this.drawer;
+    if (!drawer) return;
+
+    let durationMs = 0;
+    try {
+      const style = window.getComputedStyle(drawer);
+      const props = (style.transitionProperty || '').split(',').map(s => s.trim());
+      const durations = (style.transitionDuration || '').split(',').map(s => s.trim());
+      const idx = props.indexOf('transform');
+      if (idx !== -1 && durations[idx]) {
+        const val = durations[idx];
+        if (val.endsWith('ms')) durationMs = parseFloat(val);
+        else if (val.endsWith('s')) durationMs = parseFloat(val) * 1000;
+      } else if (props.includes('all') && durations[0]) {
+        const val = durations[0];
+        if (val.endsWith('ms')) durationMs = parseFloat(val);
+        else if (val.endsWith('s')) durationMs = parseFloat(val) * 1000;
+      }
+    } catch (e) {}
+
+    let finished = false;
+    let timer = null;
+
+    const onTransitionEnd = (e) => {
+      if (e.target !== drawer || e.propertyName !== 'transform') return;
+      finish();
+    };
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      drawer.removeEventListener('transitionend', onTransitionEnd);
+
+      if (gen !== this._drawerGen) return;
+
+      drawer.classList.remove('is-moving');
+      if (!open || !drawer.classList.contains('expanded')) {
+        drawer.classList.add('is-docked');
+      }
+    };
+
+    drawer.addEventListener('transitionend', onTransitionEnd);
+    timer = setTimeout(finish, (durationMs || 0) + 150);
   }
 
   _classifyEventCategory(evt) {

@@ -6,12 +6,14 @@ import path from 'path';
 import os from 'os';
 import { execSync } from 'child_process';
 import { claudeProjectDirName, resolveClaudeProjectDir } from './cli_session_registry.js';
+import { findGeminiProjectDir, firstLineSessionId } from './gemini_active_session.js';
 import { logger } from './logger.js';
 
 export class TranscriptMirror {
   constructor({ cwd, homeDir = null }) {
     this.cwd = cwd; // Workspace root
     this.homeDir = homeDir || os.homedir();
+    this._liveSync = new Map(); // dst -> { offset, head }
   }
 
   getClaudeMirrorDir() {
@@ -22,12 +24,138 @@ export class TranscriptMirror {
     return path.join(this.cwd, '.workbench_cli_sessions', 'gemini');
   }
 
+  /**
+   * BUG-040: Shared-read, append-only live mirror sync that never locks the source file.
+   * @param {string} src
+   * @param {string} dst
+   * @param {'gemini'|'claude'} [agent='gemini']
+   * @returns {boolean}
+   */
+  syncLiveFile(src, dst, agent = 'gemini') {
+    let fd = null;
+    try {
+      fd = fs.openSync(src, 'r');
+      const stat = fs.fstatSync(fd);
+      const size = stat.size;
+      const headLen = Math.min(size, 4096);
+      const head = Buffer.alloc(headLen);
+      if (headLen > 0) {
+        fs.readSync(fd, head, 0, headLen, 0);
+      }
+
+      let state = this._liveSync.get(dst);
+      if (!state && fs.existsSync(dst)) {
+        try {
+          const dstStat = fs.statSync(dst);
+          const dstHeadLen = Math.min(dstStat.size, 4096);
+          const dstHead = Buffer.alloc(dstHeadLen);
+          if (dstHeadLen > 0) {
+            const dstFd = fs.openSync(dst, 'r');
+            try {
+              fs.readSync(dstFd, dstHead, 0, dstHeadLen, 0);
+            } finally {
+              fs.closeSync(dstFd);
+            }
+          }
+          if (dstHead.equals(head) && dstStat.size <= size) {
+            state = { offset: dstStat.size, head };
+          } else {
+            state = { offset: 0, head };
+          }
+        } catch (e) {
+          state = { offset: 0, head };
+        }
+      }
+
+      let offset = state ? state.offset : 0;
+      // Rewritten = the bytes we saw before at the start of the file are different now. Compare
+      // only those bytes: a file under 4 KB grows inside the head window on every append.
+      const headChanged = !!(state && state.head && (head.length < state.head.length || !head.subarray(0, state.head.length).equals(state.head)));
+      const isFirstCopy = !fs.existsSync(dst) || offset === 0;
+
+      if (size < offset || headChanged) {
+        // Full re-copy: read src in 1 MB chunks through fd into dst + '.tmp', then rename over dst.
+        const tmpDst = dst + '.tmp';
+        const CHUNK_SIZE = 1024 * 1024; // 1 MB
+        const buf = Buffer.alloc(CHUNK_SIZE);
+        const outFd = fs.openSync(tmpDst, 'w');
+        try {
+          let pos = 0;
+          while (pos < size) {
+            const toRead = Math.min(CHUNK_SIZE, size - pos);
+            const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
+            if (bytesRead === 0) break;
+            fs.writeSync(outFd, buf, 0, bytesRead);
+            pos += bytesRead;
+          }
+        } finally {
+          fs.closeSync(outFd);
+        }
+        fs.renameSync(tmpDst, dst);
+        logger.info('MIRROR:RESYNCED', `Resynced ${path.basename(dst)} (${size} bytes)`, { file: path.basename(dst), bytes: size });
+        offset = size;
+      } else if (size > offset) {
+        if (isFirstCopy) {
+          const CHUNK_SIZE = 1024 * 1024;
+          const buf = Buffer.alloc(CHUNK_SIZE);
+          const outFd = fs.openSync(dst, 'w');
+          try {
+            let pos = 0;
+            while (pos < size) {
+              const toRead = Math.min(CHUNK_SIZE, size - pos);
+              const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
+              if (bytesRead === 0) break;
+              fs.writeSync(outFd, buf, 0, bytesRead);
+              pos += bytesRead;
+            }
+          } finally {
+            fs.closeSync(outFd);
+          }
+          const logTag = agent === 'claude' ? 'MIRROR:CLAUDE_COPIED' : 'MIRROR:GEMINI_COPIED';
+          logger.info(logTag, `Mirrored ${agent === 'claude' ? 'Claude transcript' : 'Gemini chat'} ${path.basename(dst)} (${size} bytes)`);
+          offset = size;
+        } else {
+          const added = size - offset;
+          const CHUNK_SIZE = 1024 * 1024;
+          const buf = Buffer.alloc(CHUNK_SIZE);
+          const outFd = fs.openSync(dst, 'a');
+          try {
+            let pos = offset;
+            while (pos < size) {
+              const toRead = Math.min(CHUNK_SIZE, size - pos);
+              const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
+              if (bytesRead === 0) break;
+              fs.writeSync(outFd, buf, 0, bytesRead);
+              pos += bytesRead;
+            }
+          } finally {
+            fs.closeSync(outFd);
+          }
+          const logTag = agent === 'claude' ? 'MIRROR:CLAUDE_APPENDED' : 'MIRROR:GEMINI_APPENDED';
+          logger.info(logTag, `Appended ${added} bytes to ${path.basename(dst)} (total ${size} bytes)`, { file: path.basename(dst), added, total: size });
+          offset = size;
+        }
+      }
+
+      this._liveSync.set(dst, { offset: size, head });
+      try {
+        fs.utimesSync(dst, stat.atime, stat.mtime);
+      } catch (e) {}
+      return true;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch (e) {}
+      }
+    }
+  }
+
   // --- Claude Mirroring ---
 
   mirrorClaude(cliSessionId, projectCwd = null) {
     if (!cliSessionId) return false;
     const targetCwd = projectCwd || this.cwd;
-    const sourceDir = resolveClaudeProjectDir(targetCwd);
+    const baseDir = path.join(this.homeDir, '.claude', 'projects');
+    const sourceDir = resolveClaudeProjectDir(targetCwd, baseDir);
     const sourceFile = path.join(sourceDir, `${cliSessionId}.jsonl`);
 
     if (!fs.existsSync(sourceFile)) {
@@ -51,9 +179,7 @@ export class TranscriptMirror {
         }
       }
 
-      fs.copyFileSync(sourceFile, destFile);
-      logger.info('MIRROR:CLAUDE_COPIED', `Mirrored Claude transcript ${cliSessionId}.jsonl (${sourceStat.size} bytes)`);
-      return true;
+      return this.syncLiveFile(sourceFile, destFile, 'claude');
     } catch (err) {
       logger.warn('MIRROR:CLAUDE_ERROR', `Failed to mirror Claude transcript ${cliSessionId}: ${err.message}`);
       return false;
@@ -63,7 +189,8 @@ export class TranscriptMirror {
   restoreClaude(cliSessionId, projectCwd = null) {
     if (!cliSessionId) return { exists: false, restored: false };
     const targetCwd = projectCwd || this.cwd;
-    const localDir = resolveClaudeProjectDir(targetCwd);
+    const baseDir = path.join(this.homeDir, '.claude', 'projects');
+    const localDir = resolveClaudeProjectDir(targetCwd, baseDir);
     const localFile = path.join(localDir, `${cliSessionId}.jsonl`);
 
     // 1. Check if already present on this device
@@ -97,57 +224,54 @@ export class TranscriptMirror {
 
   // --- Gemini Mirroring ---
 
+  /** The Gemini chat file of this session: named `*-<id8>.jsonl` AND with this sessionId on
+   *  its first line. A name match alone is not enough (BUG-037: 8-character prefixes collide). */
+  getGeminiChatPath(cliSessionId, projectCwd = null) {
+    if (!cliSessionId) return null;
+    const projectDir = findGeminiProjectDir(this.homeDir, projectCwd || this.cwd);
+    if (!projectDir) return null;
+    const chatsDir = path.join(projectDir, 'chats');
+    let files = [];
+    try { files = fs.readdirSync(chatsDir); } catch (e) { return null; }
+    const suffix = `-${cliSessionId.slice(0, 8)}.jsonl`;
+    for (const f of files) {
+      if (!f.endsWith(suffix)) continue;
+      const fp = path.join(chatsDir, f);
+      if (firstLineSessionId(fp) === cliSessionId) return fp;
+    }
+    return null;
+  }
+
   mirrorGemini(cliSessionId, projectCwd = null) {
     if (!cliSessionId) return false;
     const targetCwd = projectCwd || this.cwd;
-    const normCwd = path.resolve(targetCwd).toLowerCase();
-    const geminiTmp = path.join(this.homeDir, '.gemini', 'tmp');
+    const projectDir = findGeminiProjectDir(this.homeDir, targetCwd);
+    if (!projectDir) return false;
 
-    if (!fs.existsSync(geminiTmp)) return false;
+    const chatsDir = path.join(projectDir, 'chats');
+    if (!fs.existsSync(chatsDir)) return false;
 
     // Find the chat file matching cliSessionId
     let sourceFile = null;
     let sourceFileName = null;
 
     try {
-      const dirs = fs.readdirSync(geminiTmp);
-      for (const dir of dirs) {
-        const fullDir = path.join(geminiTmp, dir);
+      const files = fs.readdirSync(chatsDir).filter((f) => f.endsWith('.jsonl'));
+      for (const f of files) {
+        const fp = path.join(chatsDir, f);
         try {
-          if (!fs.statSync(fullDir).isDirectory()) continue;
-        } catch (e) { continue; }
-
-        const rootFile = path.join(fullDir, '.project_root');
-        if (!fs.existsSync(rootFile)) continue;
-
-        let rootPath = '';
-        try {
-          rootPath = path.resolve(fs.readFileSync(rootFile, 'utf8').trim()).toLowerCase();
-        } catch (e) { continue; }
-
-        if (rootPath !== normCwd) continue;
-
-        const chatsDir = path.join(fullDir, 'chats');
-        if (!fs.existsSync(chatsDir)) continue;
-
-        const files = fs.readdirSync(chatsDir).filter(f => f.endsWith('.jsonl'));
-        for (const f of files) {
-          const fp = path.join(chatsDir, f);
-          try {
-            const fd = fs.openSync(fp, 'r');
-            const buf = Buffer.alloc(2048);
-            const bytesRead = fs.readSync(fd, buf, 0, 2048, 0);
-            fs.closeSync(fd);
-            const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0];
-            const parsed = JSON.parse(firstLine);
-            if (parsed.sessionId === cliSessionId || f.includes(cliSessionId.slice(0, 8))) {
-              sourceFile = fp;
-              sourceFileName = f;
-              break;
-            }
-          } catch (e) {}
-        }
-        if (sourceFile) break;
+          const fd = fs.openSync(fp, 'r');
+          const buf = Buffer.alloc(2048);
+          const bytesRead = fs.readSync(fd, buf, 0, 2048, 0);
+          fs.closeSync(fd);
+          const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0];
+          const parsed = JSON.parse(firstLine);
+          if (parsed.sessionId === cliSessionId || f.includes(cliSessionId.slice(0, 8))) {
+            sourceFile = fp;
+            sourceFileName = f;
+            break;
+          }
+        } catch (e) {}
       }
 
       if (!sourceFile) return false;
@@ -168,9 +292,7 @@ export class TranscriptMirror {
         }
       }
 
-      fs.copyFileSync(sourceFile, destFile);
-      logger.info('MIRROR:GEMINI_COPIED', `Mirrored Gemini chat ${sourceFileName} (${sourceStat.size} bytes)`);
-      return true;
+      return this.syncLiveFile(sourceFile, destFile, 'gemini');
     } catch (err) {
       logger.warn('MIRROR:GEMINI_ERROR', `Failed to mirror Gemini chat ${cliSessionId}: ${err.message}`);
       return false;

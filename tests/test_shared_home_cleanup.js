@@ -12,6 +12,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import net from 'net';
 import { fileURLToPath } from 'url';
 import { WorkbenchServer } from '../server/server.js';
 import { TerminalManager } from '../server/terminal_manager.js';
@@ -247,6 +248,126 @@ async function run() {
     assert(!fs.existsSync(claudeA6), '6.10 Server A6 removed its own Claude MCP config');
     await serverB7.shutdown();
     assert(!fs.existsSync(extDir), '6.11 Stale entry of a stopped server is not put back; extension removed');
+
+    // ── Part 7: BUG-038 Liveness Probe & Stale Entry Pruning (B1-B4) ───────────
+    console.log('\n--- Scenario 7: BUG-038 Liveness Probe & Stale Entry Pruning ---');
+
+    // 7.1 Stale dead-port entry for 'workbench' is dropped at startup
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(extPath, JSON.stringify({
+      name: 'orchedev-workbench',
+      version: '1.0.0',
+      mcpServers: {
+        workbench: {
+          command: 'node',
+          args: ['bridge.js', '--port', '64991', '--token', 'dead-token-123']
+        }
+      }
+    }, null, 2), 'utf8');
+
+    const server7_1 = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_1.start();
+    assert(!server7_1.terminalManager._displacedGeminiEntries.has('workbench'),
+      '7.1 Stale dead-port entry dropped at startup; not saved in displaced entries');
+    extContent = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    assert(extContent.mcpServers.workbench.args.includes(String(server7_1.allocatedPort)),
+      '7.1 Extension carries active server port, not dead port 64991');
+
+    await server7_1.shutdown();
+    assert(!fs.existsSync(extDir), '7.1 On clean exit with no other live server, extension directory is unlinked');
+
+    // 7.2 Stale dead-port entry for non-workbench server (e.g. workbench-gemini-2) (B4)
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(extPath, JSON.stringify({
+      name: 'orchedev-workbench',
+      version: '1.0.0',
+      mcpServers: {
+        'workbench-gemini-2': {
+          command: 'node',
+          args: ['bridge.js', '--port', '64992', '--token', 'dead-token-456']
+        }
+      }
+    }, null, 2), 'utf8');
+
+    const server7_2 = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_2.start();
+    assert(!server7_2.terminalManager._displacedGeminiEntries.has('workbench-gemini-2'),
+      '7.2 Dead extra-terminal entry dropped at startup; not displaced');
+    extContent = fs.existsSync(extPath) ? JSON.parse(fs.readFileSync(extPath, 'utf8')) : { mcpServers: {} };
+    assert(!extContent.mcpServers['workbench-gemini-2'], '7.2 Dead workbench-gemini-2 removed from manifest');
+
+    await server7_2.shutdown();
+    assert(!fs.existsSync(extDir), '7.2 Extension directory unlinked after server7_2 shutdown');
+
+    // 7.3 Port open but answers non-OrcheDev (net.createServer closing socket) (B4)
+    const dummyServer = net.createServer((sock) => sock.end());
+    await new Promise((res) => dummyServer.listen(0, '127.0.0.1', res));
+    const dummyPort = dummyServer.address().port;
+
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(extPath, JSON.stringify({
+      name: 'orchedev-workbench',
+      version: '1.0.0',
+      mcpServers: {
+        workbench: {
+          command: 'node',
+          args: ['bridge.js', '--port', String(dummyPort), '--token', 'dummy-token']
+        }
+      }
+    }, null, 2), 'utf8');
+
+    const server7_3 = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_3.start();
+    assert(!server7_3.terminalManager._displacedGeminiEntries.has('workbench'),
+      '7.3 Open port answering non-OrcheDev treated as dead; not displaced');
+    extContent = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    assert(extContent.mcpServers.workbench.args.includes(String(server7_3.allocatedPort)),
+      '7.3 Server7_3 wrote its own active port over non-OrcheDev port');
+
+    await server7_3.shutdown();
+    dummyServer.closeAllConnections?.();
+    dummyServer.close();
+    assert(!fs.existsSync(extDir), '7.3 Extension directory unlinked after dummy server cleanup');
+
+    // 7.4 Live second OrcheDev server displaced and restored on shutdown
+    const server7_A = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_A.start();
+    const port7_A = server7_A.allocatedPort;
+
+    const server7_B = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_B.start();
+    assert(server7_B.terminalManager._displacedGeminiEntries.has('workbench'),
+      '7.4 Server B displaced Server A entry because Server A is actively answering /api/health');
+
+    await server7_B.shutdown();
+    assert(fs.existsSync(extPath), '7.4 Extension file still exists after Server B shutdown');
+    extContent = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    assert(extContent.mcpServers.workbench.args.includes(String(port7_A)),
+      '7.4 Server B restored Server A entry on shutdown');
+
+    await server7_A.shutdown();
+    assert(!fs.existsSync(extDir), '7.4 Extension directory unlinked when Server A (last live server) shuts down');
+
+    // 7.5 (Apollo) A LIVE server's extra-terminal entry (workbench-gemini-2) is kept, not dropped as dead
+    // Server P's port appears only in the extra entry, so only probing that entry can keep it.
+    const server7_P = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_P.start();
+    const port7_P = server7_P.allocatedPort;
+    const server7_L = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_L.start();
+    extContent = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    extContent.mcpServers['workbench-gemini-2'] = { command: 'node', args: ['bridge.js', '--port', String(port7_P), '--token', 'live-extra-token'] };
+    fs.writeFileSync(extPath, JSON.stringify(extContent, null, 2), 'utf8');
+    const server7_M = new WorkbenchServer({ cwd: tmpProject, homeDir: tmpHome, port: 0, usageScan: false, dispatch: false });
+    await server7_M.start();
+    extContent = JSON.parse(fs.readFileSync(extPath, 'utf8'));
+    assert(!!extContent.mcpServers['workbench-gemini-2'] && extContent.mcpServers['workbench-gemini-2'].args.includes(String(port7_P)),
+      '7.5 Live server extra-terminal entry kept at another server start');
+    await server7_M.shutdown();
+    extContent = fs.existsSync(extPath) ? JSON.parse(fs.readFileSync(extPath, 'utf8')) : { mcpServers: {} };
+    assert(!!extContent.mcpServers['workbench-gemini-2'], '7.5 Live server extra-terminal entry still present after the other server exits');
+    await server7_L.shutdown();
+    await server7_P.shutdown();
 
   } catch (err) {
     console.error('Test error:', err);

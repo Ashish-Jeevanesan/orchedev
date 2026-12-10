@@ -7,13 +7,14 @@ import { TaskViewController } from './task_view.js';
 import { ActivityViewController } from './activity_view.js';
 import { dialogService } from './dialog_service.js';
 import { getIcon, initIcons } from './icons.js';
-import { LayoutController } from './ui_motion.js';
+import { LayoutController, openLayer, closeLayer } from './ui_motion.js';
 import { SessionsViewController } from './sessions_view.js';
 import { UsageView } from './usage_view.js';
 import { WorkspacesViewController } from './workspaces_view.js';
 import { NotificationService } from './notification_service.js';
 import { ThemeService } from './theme_service.js';
 import { uiPrefs } from './ui_prefs.js';
+import { GuidedTour } from './guided_tour.js';
 
 function extractAndClearToken() {
   const hash = window.location.hash;
@@ -160,7 +161,7 @@ class WorkbenchApp {
     await this._verifySession();
     uiPrefs.setToken(this.token);
     this._bindGlobalActions();
-    this._maybeShowFirstRunNotice();
+    this._checkOnboarding();
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -225,6 +226,12 @@ class WorkbenchApp {
         } else if (msg.type === 'terminal_status') {
           this.terminalView.updateProcessStatuses(msg.payload);
           this._setSleepModeUi(this._sleepModeEnabled);
+        } else if (msg.type === 'worker_context') {
+          this.terminalView?.handleWorkerContext?.(msg.payload);
+        } else if (msg.type === 'gemini_mode_pending') {
+          if (this.terminalView && typeof this.terminalView.updateModePending === 'function') {
+            this.terminalView.updateModePending(msg.payload);
+          }
         } else if (msg.type === 'peer_status') {
           if (this.terminalView && typeof this.terminalView.updatePeerStatuses === 'function') {
             this.terminalView.updatePeerStatuses(msg.payload);
@@ -415,6 +422,85 @@ class WorkbenchApp {
           ],
           help: 'Stops an idle agent terminal to free its memory and wakes it with its conversation when work arrives or you click its tab. Applies from now on.'
         },
+        {
+          name: 'sleepSwitchMaxWaitMinutes',
+          label: 'Sleep Mode: force YOLO switch after',
+          type: 'number',
+          value: String(s.sleepSwitchMaxWaitMinutes || 5),
+          min: 1,
+          max: 60,
+          help: 'When Sleep Mode is turned on while an agent is busy, OrcheDev waits for the current turn to finish. If the turn takes longer than this bound, it restarts into YOLO at the next safe point (1 to 60 minutes, default 5).'
+        },
+        {
+          name: 'sessionPolicyGemini',
+          label: 'Gemini session policy',
+          type: 'select',
+          value: s.sessionPolicyGemini || 'per_task',
+          options: [
+            { value: 'per_task', label: 'Fresh session per task (default)' },
+            { value: 'continue', label: 'Continue same conversation' },
+            { value: 'every_n', label: 'Fresh session every N tasks' }
+          ],
+          help: 'A fresh session keeps Gemini fast and frees memory. Claude keeps its context across tasks.'
+        },
+        {
+          name: 'sessionPolicyCodex',
+          label: 'Codex session policy',
+          type: 'select',
+          value: s.sessionPolicyCodex || 'per_task',
+          options: [
+            { value: 'per_task', label: 'Fresh session per task (default)' },
+            { value: 'continue', label: 'Continue same conversation' },
+            { value: 'every_n', label: 'Fresh session every N tasks' }
+          ]
+        },
+        {
+          name: 'sessionPolicyClaude',
+          label: 'Claude session policy',
+          type: 'select',
+          value: s.sessionPolicyClaude || 'continue',
+          options: [
+            { value: 'continue', label: 'Continue same conversation (default)' },
+            { value: 'per_task', label: 'Fresh session per task' },
+            { value: 'every_n', label: 'Fresh session every N tasks' }
+          ]
+        },
+        {
+          name: 'sessionEveryN',
+          label: 'New session every N tasks',
+          type: 'number',
+          value: String(s.sessionEveryN || 5),
+          min: 2,
+          max: 20,
+          help: 'When session policy is set to every_n, restarts after this many completed tasks (2 to 20, default 5).'
+        },
+        {
+          name: 'keepRetiredSessionDays',
+          label: 'Keep retired session mirrors (days)',
+          type: 'number',
+          value: String(s.keepRetiredSessionDays ?? 7),
+          min: 0,
+          max: 90,
+          help: 'Days to keep mirrored transcripts of retired sessions before deleting (0 to 90, 0 = delete at once, default 7).'
+        },
+        {
+          name: 'handoffThresholdPct',
+          label: 'Handoff context threshold (%)',
+          type: 'number',
+          value: String(s.handoffThresholdPct || 60),
+          min: 30,
+          max: 90,
+          help: 'Prompt agent to write a handoff when context usage crosses this percentage (30 to 90, default 60).'
+        },
+        {
+          name: 'handoffMaxTokens',
+          label: 'Handoff max tokens cap',
+          type: 'number',
+          value: String(s.handoffMaxTokens || 400000),
+          min: 50000,
+          max: 2000000,
+          help: 'Hard token limit to trigger handoff regardless of model window size (50k to 2M, default 400,000).'
+        },
         // The desktop app always shows approvals as system notifications (server/os_notifier.js);
         // in a browser they need the browser's permission, so the choice is offered there only.
         // The dialog has no checkbox type, hence a select.
@@ -478,10 +564,29 @@ class WorkbenchApp {
             { value: 'notice', label: 'Open the NOTICE file' }
           ],
           help: 'Pages open in your browser after you save.'
+        },
+        {
+          name: 'onboardingHelp',
+          label: 'Welcome Tour & Release Notes',
+          type: 'select',
+          value: 'none',
+          options: [
+            { value: 'none', label: 'Choose an option…' },
+            { value: 'demo', label: 'Start the guided demo (tour of the window)' },
+            { value: 'welcomeTour', label: 'Show the welcome steps, then the demo' },
+            { value: 'whatsNew', label: "What's new in OrcheDev" }
+          ],
+          help: 'Runs after you save. The demo only shows you around; it changes nothing.'
         }
       ]
     });
     if (!values) return;
+    // Run after the Settings dialog has closed: the welcome steps reuse the same dialog element.
+    this._runAfterModalsClose(() => {
+      if (values.onboardingHelp === 'demo') this.startGuidedTour();
+      else if (values.onboardingHelp === 'welcomeTour') this.startWelcomeFlow({ force: true, startTour: true });
+      else if (values.onboardingHelp === 'whatsNew') this.showWhatsNew({ force: true });
+    });
     if (values.desktopUpdates === 'check') {
       try {
         const checkRes = await fetch('/api/desktop/check-updates', {
@@ -520,7 +625,7 @@ class WorkbenchApp {
       }
     }
     if (values.privacy === 'showNotice') {
-      this._maybeShowFirstRunNotice({ force: true });
+      this.startWelcomeFlow({ force: true, startTour: false });
     } else if (values.privacy && values.privacy !== 'none') {
       try {
         await fetch('/api/open-link', {
@@ -545,7 +650,15 @@ class WorkbenchApp {
           ...(String(values.maxRamPct || '').trim() ? { maxRamPct: Number(String(values.maxRamPct).trim()) } : {}),
           ...(values.nodeHeapMb !== undefined ? { nodeHeapMb: Number(values.nodeHeapMb) } : {}),
           ...(values.strictMcp !== undefined ? { strictMcp: values.strictMcp === 'on' } : {}),
-          ...(values.hibernateMinutes !== undefined ? { hibernateMinutes: Number(values.hibernateMinutes) } : {})
+          ...(values.hibernateMinutes !== undefined ? { hibernateMinutes: Number(values.hibernateMinutes) } : {}),
+          ...(values.sleepSwitchMaxWaitMinutes !== undefined ? { sleepSwitchMaxWaitMinutes: Number(values.sleepSwitchMaxWaitMinutes) } : {}),
+          ...(values.sessionPolicyGemini !== undefined ? { sessionPolicyGemini: values.sessionPolicyGemini } : {}),
+          ...(values.sessionPolicyCodex !== undefined ? { sessionPolicyCodex: values.sessionPolicyCodex } : {}),
+          ...(values.sessionPolicyClaude !== undefined ? { sessionPolicyClaude: values.sessionPolicyClaude } : {}),
+          ...(values.sessionEveryN !== undefined ? { sessionEveryN: Number(values.sessionEveryN) } : {}),
+          ...(values.keepRetiredSessionDays !== undefined ? { keepRetiredSessionDays: Number(values.keepRetiredSessionDays) } : {}),
+          ...(values.handoffThresholdPct !== undefined ? { handoffThresholdPct: Number(values.handoffThresholdPct) } : {}),
+          ...(values.handoffMaxTokens !== undefined ? { handoffMaxTokens: Number(values.handoffMaxTokens) } : {})
         })
       });
       const data = await res.json();
@@ -558,53 +671,234 @@ class WorkbenchApp {
     }
   }
 
-  async _maybeShowFirstRunNotice({ force = false } = {}) {
-    // BUG-028: desktop app only, once. Stored on the server, not in localStorage: the desktop
-    // server listens on a new port each launch, so the page's origin (and its storage) changes.
-    if (!force && !this.notificationService?.desktop) return;
-    let current = null;
-    try {
-      const r = await fetch('/api/settings', { headers: { 'X-Session-Token': this.token } });
-      if (r.ok) current = await r.json();
-    } catch {}
-    if (!current) return;
-    if (!force && current.privacyNoticeAcknowledged === true) return;
+  async _runAfterModalsClose(fn, timeoutMs = 5000) {
+    const until = Date.now() + timeoutMs;
+    await new Promise(r => setTimeout(r, 50));
+    while (isAnyModalOpen() && Date.now() < until) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    if (!isAnyModalOpen()) fn();
+  }
 
-    const values = await dialogService.form({
-      title: 'Welcome to OrcheDev — Privacy & System Changes',
-      icon: 'shield',
-      confirmText: 'Get Started',
-      cancelText: 'Later',
-      message: 'OrcheDev has no telemetry, analytics or accounts. The only network request it makes by itself is the update check to github.com, which you can turn off below or in Settings.\n\n'
-        + 'On this computer it adds a small Gemini extension (~/.gemini/extensions/orchedev-workbench) while Gemini terminals run, keeps copies of agent conversations in a .workbench_cli_sessions folder in each project, and asks the system not to sleep while agents work (switchable in Settings).\n\n'
-        + 'Privacy policy: https://orchedev.com/privacy.html',
-      fields: [
-        {
-          name: 'autoCheckUpdates',
-          label: 'Check for updates automatically',
-          type: 'select',
-          value: current.autoCheckUpdates === false ? 'off' : 'on',
-          options: [
-            { value: 'on', label: 'On (checks hourly and on focus, recommended)' },
-            { value: 'off', label: 'Off (manual checks only)' }
-          ],
-          help: 'You can change this at any time in Settings.'
-        }
-      ]
+  async _checkOnboarding() {
+    // Section 8 point 12: If another modal is already open, poll up to 30s. If still blocked, skip.
+    const until = Date.now() + 30000;
+    while (Date.now() < until) {
+      if (!isAnyModalOpen()) break;
+      await new Promise(r => setTimeout(r, 400));
+    }
+    if (isAnyModalOpen()) return;
+
+    let status = null;
+    try {
+      const r = await fetch('/api/onboarding/status', { headers: { 'X-Session-Token': this.token } });
+      if (r.ok) status = await r.json();
+    } catch {}
+    if (!status) return;
+
+    if (status.needsWelcome) {
+      await this.startWelcomeFlow({ status });
+    } else if (status.needsWhatsNew && Array.isArray(status.changelog) && status.changelog.length > 0) {
+      await this.showWhatsNew({ changelog: status.changelog, currentVersion: status.currentVersion });
+    }
+  }
+
+  async startWelcomeFlow({ status = null, force = false, startTour = true } = {}) {
+    const isDesktop = !!this.notificationService?.desktop;
+    const autoCheckDefault = status?.autoCheckUpdates !== false ? 'on' : 'off';
+
+    const steps = [
+      {
+        title: 'Human-Directed Multi-Agent Orchestration',
+        icon: 'bot',
+        body: 'Welcome to OrcheDev! Coordinate Claude Code, Gemini CLI, and specialized agent terminals side by side. You direct the architecture, review decisions, and guide workflows while agents handle focused implementation.'
+      },
+      {
+        title: 'Terminal Canvas & Durable Work Queue',
+        icon: 'terminal',
+        body: 'Every agent runs in its own native ConPTY terminal session. Hand tasks between terminals using the queue or @terminal mentions. Tasks and conversation histories survive restarts and network reconnects.'
+      },
+      {
+        title: 'Interactive Approvals & Sleep Mode',
+        icon: 'sparkles',
+        body: 'Tool executions wait for your review by default. For unattended or overnight tasks, toggle Sleep Mode: Gemini runs in autonomous YOLO mode while OrcheDev enforces hard policy deny-rules against touching secrets or destructive commands.'
+      },
+      {
+        title: 'Zero Telemetry, Complete Local Privacy',
+        icon: 'shield',
+        body: 'OrcheDev has no telemetry, analytics or accounts. The only network request it makes by itself is the update check to github.com, which you can turn off below or in Settings.\n\n'
+          + 'On this computer it adds a small Gemini extension (~/.gemini/extensions/orchedev-workbench) while Gemini terminals run, keeps copies of agent conversations in a .workbench_cli_sessions folder in each project, and asks the system not to sleep while agents work (switchable in Settings).\n\n'
+          + 'Privacy policy: https://orchedev.com/privacy.html',
+        ...(isDesktop ? {
+          fields: [
+            {
+              name: 'autoCheckUpdates',
+              label: 'Check for updates automatically',
+              type: 'select',
+              value: autoCheckDefault,
+              options: [
+                { value: 'on', label: 'On (checks hourly and on focus, recommended)' },
+                { value: 'off', label: 'Off (manual checks only)' }
+              ],
+              help: 'You can change this at any time in Settings.'
+            }
+          ]
+        } : {})
+      }
+    ];
+
+    const res = await dialogService.steps({
+      steps,
+      finishText: 'Get Started',
+      skipText: 'Skip',
+      icon: 'sparkles',
+      skipStepIndex: steps.length - 1
     });
 
-    if (values) {
+    const autoCheck = res.values?.autoCheckUpdates !== undefined
+      ? (res.values.autoCheckUpdates === 'on' || res.values.autoCheckUpdates === true)
+      : (status?.autoCheckUpdates !== false);
+
+    // Section 8 point 13: Skip or Finish sets completedWelcome: true and acknowledges privacy
+    try {
+      await fetch('/api/onboarding/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+        body: JSON.stringify({
+          completedWelcome: true,
+          autoCheckUpdates: autoCheck,
+          acknowledgedVersion: status?.currentVersion || undefined
+        })
+      });
+    } catch {}
+
+    if (startTour && res.finished) {
+      this.startGuidedTour();
+    }
+  }
+
+  async showWhatsNew({ changelog = null, currentVersion = null, force = false } = {}) {
+    let list = changelog;
+    let ver = currentVersion;
+
+    if (force || !list) {
       try {
-        await fetch('/api/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
-          body: JSON.stringify({
-            privacyNoticeAcknowledged: true,
-            autoCheckUpdates: values.autoCheckUpdates !== 'off'
-          })
-        });
+        const r = await fetch('/api/onboarding/changelog?limit=3', { headers: { 'X-Session-Token': this.token } });
+        if (r.ok) {
+          const s = await r.json();
+          list = s.changelog;
+          ver = s.currentVersion || ver;
+        }
       } catch {}
     }
+
+    if (!Array.isArray(list) || list.length === 0) {
+      this.activityView.toast('No release notes available for this version', 'info');
+      return;
+    }
+
+    let modal = document.getElementById('modal-whats-new');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'modal-whats-new';
+      modal.className = 'modal-backdrop';
+      modal.style.display = 'none';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-labelledby', 'whats-new-title');
+      document.body.appendChild(modal);
+    }
+
+    modal.innerHTML = `
+      <div class="modal-dialog modal-dialog-md" role="document">
+        <div class="modal-header">
+          <div class="modal-title" id="whats-new-title">
+            <span class="modal-icon">${getIcon('sparkles', 18, 'dialog-icon')}</span>
+            <span>What's New in OrcheDev${ver ? ` v${ver}` : ''}</span>
+          </div>
+          <button class="btn-close" id="btn-whats-new-close" title="Close (Esc)" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="changelog-content" id="changelog-modal-body"></div>
+        </div>
+        <div class="modal-footer" style="display:flex;justify-content:space-between;">
+          <button class="btn btn-sm btn-secondary" id="btn-whats-new-tour">Take the tour</button>
+          <button class="btn btn-sm btn-primary" id="btn-whats-new-gotit">Got it</button>
+        </div>
+      </div>
+    `;
+
+    const container = modal.querySelector('#changelog-modal-body');
+    renderChangelogToDom(list, container);
+
+    const dismissServer = async () => {
+      if (ver) {
+        try {
+          await fetch('/api/onboarding/dismiss', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+            body: JSON.stringify({ acknowledgedVersion: ver })
+          });
+        } catch {}
+      }
+    };
+
+    return new Promise((resolve) => {
+      let closed = false;
+      const close = async (startTour = false) => {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener('keydown', onKey, true);
+        closeLayer(modal, () => {
+          modal.remove();
+        });
+        await dismissServer();
+        if (startTour) this.startGuidedTour();
+        resolve();
+      };
+
+      const onKey = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          close(false);
+          return;
+        }
+        if (e.key === 'Tab') {
+          const focusable = Array.from(modal.querySelectorAll('button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'));
+          if (focusable.length > 0) {
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (e.shiftKey) {
+              if (document.activeElement === first || !modal.contains(document.activeElement)) {
+                e.preventDefault();
+                last.focus();
+              }
+            } else {
+              if (document.activeElement === last || !modal.contains(document.activeElement)) {
+                e.preventDefault();
+                first.focus();
+              }
+            }
+          }
+        }
+      };
+      document.addEventListener('keydown', onKey, true);
+
+      modal.querySelector('#btn-whats-new-close')?.addEventListener('click', () => close(false));
+      modal.querySelector('#btn-whats-new-gotit')?.addEventListener('click', () => close(false));
+      modal.querySelector('#btn-whats-new-tour')?.addEventListener('click', () => close(true));
+
+      openLayer(modal);
+
+      requestAnimationFrame(() => {
+        modal.querySelector('#btn-whats-new-gotit')?.focus();
+      });
+    });
+  }
+
+  startGuidedTour() {
+    const tour = new GuidedTour();
+    tour.start();
   }
 
   setWorkingFolderDisplay(cwd, allowedRoots = null) {
@@ -1077,6 +1371,109 @@ class WorkbenchApp {
       : 'Sleep Mode is OFF. Turn it on for unattended work: Gemini approves everything (YOLO) while Sleep Mode is on.';
   }
 }
+
+export function isAnyModalOpen() {
+  const backdrops = document.querySelectorAll('.modal-backdrop');
+  for (const el of backdrops) {
+    if (el.style.display && el.style.display !== 'none') return true;
+    try {
+      const style = window.getComputedStyle(el);
+      if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') return true;
+    } catch {}
+  }
+  const tour = document.getElementById('orchedev-tour-root');
+  if (tour && tour.style.display !== 'none') {
+    try {
+      const style = window.getComputedStyle(tour);
+      if (style.display !== 'none' && style.visibility !== 'hidden') return true;
+    } catch {}
+  }
+  const whatsNew = document.getElementById('modal-whats-new');
+  if (whatsNew && whatsNew.style.display !== 'none') {
+    try {
+      const style = window.getComputedStyle(whatsNew);
+      if (style.display !== 'none' && style.visibility !== 'hidden') return true;
+    } catch {}
+  }
+  return false;
+}
+
+// Section 8 point 4: Safe client-side changelog rendering using pure DOM nodes.
+// Markdown links render as text only. innerHTML is never used for changelog text.
+export function renderChangelogToDom(versions, container) {
+  if (!container) return;
+  container.innerHTML = '';
+  for (const v of versions) {
+    const block = document.createElement('div');
+    block.className = 'changelog-version-block';
+
+    const h = document.createElement('h4');
+    h.className = 'changelog-version-header';
+    h.textContent = `v${v.version}${v.date ? ` — ${v.date}` : ''}`;
+    block.appendChild(h);
+
+    for (const sec of v.sections) {
+      const secTitle = document.createElement('div');
+      secTitle.className = 'changelog-section-title';
+      secTitle.textContent = sec.title;
+      block.appendChild(secTitle);
+
+      const ul = document.createElement('ul');
+      ul.className = 'changelog-items-list';
+
+      for (const item of sec.items) {
+        const li = document.createElement('li');
+        appendFormattedText(li, item.text);
+
+        if (Array.isArray(item.children) && item.children.length > 0) {
+          const subUl = document.createElement('ul');
+          subUl.className = 'changelog-sub-items';
+          for (const sub of item.children) {
+            const subLi = document.createElement('li');
+            appendFormattedText(subLi, sub);
+            subUl.appendChild(subLi);
+          }
+          li.appendChild(subUl);
+        }
+        ul.appendChild(li);
+      }
+      block.appendChild(ul);
+    }
+    container.appendChild(block);
+  }
+}
+
+function appendFormattedText(parentEl, rawText) {
+  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g;
+  let lastIdx = 0;
+  let match;
+
+  while ((match = tokenRegex.exec(rawText)) !== null) {
+    if (match.index > lastIdx) {
+      parentEl.appendChild(document.createTextNode(rawText.slice(lastIdx, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = token.slice(2, -2);
+      parentEl.appendChild(strong);
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      const code = document.createElement('code');
+      code.textContent = token.slice(1, -1);
+      parentEl.appendChild(code);
+    } else if (token.startsWith('[') && token.includes('](')) {
+      const linkText = token.slice(1, token.indexOf(']('));
+      parentEl.appendChild(document.createTextNode(linkText));
+    }
+    lastIdx = tokenRegex.lastIndex;
+  }
+  if (lastIdx < rawText.length) {
+    parentEl.appendChild(document.createTextNode(rawText.slice(lastIdx)));
+  }
+}
+
+window.isAnyModalOpen = isAnyModalOpen;
+window.renderChangelogToDom = renderChangelogToDom;
 
 window.addEventListener('DOMContentLoaded', () => {
   const app = new WorkbenchApp();

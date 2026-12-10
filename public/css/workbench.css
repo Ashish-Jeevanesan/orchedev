@@ -220,10 +220,13 @@ body {
   color: var(--text-main);
   background: var(--bg-app);
   overflow: hidden;
-  -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   display: flex;
   flex-direction: column;
+}
+
+html.os-mac body {
+  -webkit-font-smoothing: antialiased;
 }
 
 button,
@@ -1199,9 +1202,10 @@ body.is-resizing .term-instance-container {
 .search-icon-wrap {
   position: absolute;
   left: 10px;
-  top: 50%;
-  transform: translateY(-50%);
+  top: 0;
+  bottom: 0;
   display: inline-flex;
+  align-items: center;
   color: var(--text-dim);
   pointer-events: none;
 }
@@ -2197,7 +2201,24 @@ body.is-resizing .term-instance-container {
   transform: translateY(calc(100% - var(--drawer-bar-h)));
   transition: transform var(--dur-sheet) var(--ease-sheet), box-shadow var(--dur-sheet) var(--ease-sheet);
   height: min(320px, 45vh);
+}
+
+.activity-drawer.is-moving {
   will-change: transform;
+}
+
+.activity-drawer.is-docked {
+  height: var(--drawer-bar-h);
+  transform: none;
+  transition: none;
+}
+
+.activity-drawer.is-docked .drawer-body {
+  visibility: hidden;
+}
+
+.activity-drawer.no-anim {
+  transition: none;
 }
 
 .activity-drawer.expanded {
@@ -2883,6 +2904,16 @@ body.no-transition *::after {
   display: none !important;
 }
 
+/* BUG-041: Context monitoring badge */
+.ctx-badge {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  opacity: 0.85;
+}
+.ctx-badge[hidden] {
+  display: none !important;
+}
+
 .auto-run {
   flex-shrink: 0;
   gap: 6px;
@@ -3251,4 +3282,139 @@ body.no-transition *::after {
   #btn-open-sessions .btn-text {
     display: none;
   }
+}
+
+/* ────────────────────────── Guided Tour & Onboarding (Section 8) ────────────────────────── */
+.orchedev-tour-root {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  pointer-events: none;
+}
+
+.tour-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+}
+
+.tour-spotlight {
+  position: absolute;
+  border-radius: var(--radius-sm, 6px);
+  box-shadow: 0 0 0 3px var(--accent, #0a84ff), 0 0 24px rgba(10, 132, 255, 0.35);
+  pointer-events: none;
+  transition: top 0.2s ease, left 0.2s ease, width 0.2s ease, height 0.2s ease;
+}
+
+.tour-card {
+  position: absolute;
+  width: 320px;
+  background: var(--bg-surface-elevated, var(--bg-secondary, #252836));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
+  border-radius: var(--radius-md, 8px);
+  padding: 14px 16px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  color: var(--text, #ffffff);
+  pointer-events: auto;
+  z-index: 10001;
+  transition: top 0.2s ease, left 0.2s ease;
+}
+
+.tour-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.tour-card-badge {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent, #0a84ff);
+}
+
+.tour-btn-close {
+  background: none;
+  border: none;
+  color: var(--text-muted, #8e8e93);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.tour-btn-close:hover {
+  color: var(--text, #ffffff);
+}
+
+.tour-card-title {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.tour-card-body {
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted, #c7c7cc);
+}
+
+.tour-card-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.tour-footer-nav {
+  display: flex;
+  gap: 8px;
+}
+
+/* Changelog display in modal */
+.changelog-content {
+  max-height: 60vh;
+  overflow-y: auto;
+  padding-right: 8px;
+}
+
+.changelog-version-block {
+  margin-bottom: 20px;
+}
+
+.changelog-version-header {
+  font-size: 15px;
+  font-weight: 700;
+  margin: 0 0 8px;
+  color: var(--accent, #0a84ff);
+}
+
+.changelog-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted, #8e8e93);
+  margin: 10px 0 4px;
+}
+
+.changelog-items-list {
+  margin: 0 0 10px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.changelog-items-list li {
+  margin-bottom: 6px;
+}
+
+.changelog-sub-items {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+  list-style-type: circle;
 }

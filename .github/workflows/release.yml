@@ -123,6 +123,89 @@ jobs:
           args: --target ${{ matrix.target }} ${{ steps.sign.outputs.extra }}
           includeUpdaterJson: ${{ steps.sign.outputs.signed == 'true' }}
           updaterJsonPreferNsis: true
+      - name: Check the macOS app starts
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          set -e
+          APP=$(ls -d src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app 2>/dev/null || true)
+          if [ -z "$APP" ] || [ ! -d "$APP" ]; then
+            echo "::error::macOS app bundle not found in src-tauri/target/${{ matrix.target }}/release/bundle/macos/"
+            exit 1
+          fi
+          echo "Found app bundle: $APP"
+
+          # 2. Check JIT entitlement on bundled Node sidecar
+          NODE_BIN="$APP/Contents/MacOS/node"
+          if [ ! -f "$NODE_BIN" ]; then
+            echo "::error::node sidecar not found at $NODE_BIN"
+            exit 1
+          fi
+          if ! codesign -d --entitlements - "$NODE_BIN" 2>&1 | grep -q "allow-jit"; then
+            echo "::error::node sidecar has no JIT entitlement"
+            exit 1
+          fi
+          echo "codesign JIT entitlement check: PASS"
+
+          # 3. Prove JIT, native module and spawn-helper via node-pty spawn /bin/echo
+          PTY_MODULE="$APP/Contents/Resources/app/node_modules/@homebridge/node-pty-prebuilt-multiarch"
+          PTY_OUT=$("$NODE_BIN" -e "const p=require('$PTY_MODULE'); const t=p.spawn('/bin/echo',['pty-ok']); t.onData(d=>{if(d.includes('pty-ok')){console.log('ok');process.exit(0)}}); setTimeout(()=>process.exit(2),10000)" 2>&1) || true  # set -e must not skip the error below
+          if ! printf '%s\n' "$PTY_OUT" | grep -qx "ok"; then
+            echo "::error::node-pty spawn test failed: $PTY_OUT"
+            exit 1
+          fi
+          echo "node-pty spawn test: PASS"
+
+          # 4. Headless server prints ORCHEDEV_READY within 60 s, then close stdin to exit
+          TMP_CWD=$(mktemp -d)
+          LAUNCHER="$APP/Contents/Resources/app/server/launcher.js"
+          "$NODE_BIN" -e '
+          const { spawn } = require("child_process");
+          const launcher = process.argv[1];
+          const cwd = process.argv[2];
+          const child = spawn(process.execPath, [launcher], {
+            env: { ...process.env, HEADLESS: "1", ORCHEDEV_DESKTOP: "1", WORKBENCH_CWD: cwd },
+            stdio: ["pipe", "pipe", "inherit"]
+          });
+          let ready = false;
+          let buf = "";
+          const timer = setTimeout(() => {
+            console.error("::error::Headless server timed out waiting for ORCHEDEV_READY");
+            child.kill("SIGKILL");
+            process.exit(1);
+          }, 60000);
+
+          child.stdout.setEncoding("utf8");
+          child.stdout.on("data", (chunk) => {
+            buf += chunk;
+            const lines = buf.split("\n");
+            buf = lines.pop();
+            for (const line of lines) {
+              if (line.startsWith("ORCHEDEV_READY ")) {
+                ready = true;
+                console.log("Server reported ready");  // never print the line: it has the session token
+                clearTimeout(timer);
+                child.stdin.end();
+                setTimeout(() => {
+                  console.error("::error::Server did not shut down within 20 s of stdin closing");
+                  child.kill("SIGKILL");
+                  process.exit(1);
+                }, 20000).unref();
+              }
+            }
+          });
+
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            if (!ready) {
+              console.error("::error::Server exited before reporting ORCHEDEV_READY, code:", code);
+              process.exit(1);
+            }
+            console.log("Headless server shut down cleanly after stdin closed");
+            process.exit(0);
+          });
+          ' "$LAUNCHER" "$TMP_CWD"
+          echo "Headless server start test: PASS"
 
   publish:
     needs: [create-release, build]

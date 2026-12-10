@@ -70,6 +70,44 @@ for (const key of ['appPosition', 'applicationFolderPosition']) {
   assert(!!p && p.x > 0 && p.y > 0 && p.x < (dmg.windowSize?.width || 0) && p.y < (dmg.windowSize?.height || 0), `dmg.${key} is inside the window`);
 }
 
+console.log('\n[Installer branding] macOS (Entitlements)');
+const entitlements = conf.bundle?.macOS?.entitlements;
+assert(!!entitlements && fs.existsSync(path.join(TAURI, entitlements)), 'bundle.macOS.entitlements points at an existing file', String(entitlements));
+if (entitlements && fs.existsSync(path.join(TAURI, entitlements))) {
+  const plistText = fs.readFileSync(path.join(TAURI, entitlements), 'utf8');
+  assert(plistText.includes('com.apple.security.cs.allow-jit'), 'entitlements.plist includes allow-jit');
+  assert(plistText.includes('com.apple.security.cs.allow-unsigned-executable-memory'), 'entitlements.plist includes allow-unsigned-executable-memory');
+  assert(plistText.includes('com.apple.security.cs.disable-library-validation'), 'entitlements.plist includes disable-library-validation');
+}
+
+console.log('\n[Installer packaging] Runtime preparation');
+const preparePath = path.join(ROOT, 'scripts', 'desktop', 'prepare.mjs');
+assert(fs.existsSync(preparePath), 'prepare.mjs exists');
+const prepareText = fs.readFileSync(preparePath, 'utf8');
+// prepare.mjs runs npm ci at import, so check its wiring as text and the helper itself by running it
+const npmAt = prepareText.indexOf("execSync('npm ci");
+const markAt = prepareText.indexOf('markSpawnHelpersExecutable(STAGE)');
+assert(/import \{ markSpawnHelpersExecutable \} from '\.\/spawn_helpers\.mjs'/.test(prepareText), 'prepare.mjs imports markSpawnHelpersExecutable');
+assert(npmAt > -1 && markAt > npmAt, 'prepare.mjs marks spawn-helper files after npm ci has staged node_modules');
+
+const { markSpawnHelpersExecutable } = await import('../scripts/desktop/spawn_helpers.mjs');
+const os = await import('os');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orchedev_spawnhelper_'));
+try {
+  const mk = (rel, mode = 0o644) => { const f = path.join(tmp, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, 'x'); fs.chmodSync(f, mode); return f; };
+  const a = mk('node_modules/@homebridge/node-pty-prebuilt-multiarch/build/Release/spawn-helper');
+  const b = mk('node_modules/@homebridge/node-pty-prebuilt-multiarch/prebuilds/darwin-arm64/spawn-helper');
+  mk('node_modules/x/spawn-helper.txt');
+  fs.mkdirSync(path.join(tmp, 'node_modules/y/spawn-helper'), { recursive: true });
+  const marked = markSpawnHelpersExecutable(tmp).map((p) => path.resolve(p)).sort();
+  assert(JSON.stringify(marked) === JSON.stringify([a, b].map((p) => path.resolve(p)).sort()), 'marks every nested spawn-helper file and nothing else', JSON.stringify(marked));
+  if (process.platform !== 'win32') {
+    assert((fs.statSync(a).mode & 0o111) === 0o111 && (fs.statSync(b).mode & 0o111) === 0o111, 'spawn-helper files are executable after marking');
+  }
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
 console.log('\n[Installer branding] Product metadata');
 assert(conf.productName === 'OrcheDev', 'productName is OrcheDev');
 assert(/Ashish Jeevanesan/.test(conf.bundle?.publisher || ''), 'publisher is set');

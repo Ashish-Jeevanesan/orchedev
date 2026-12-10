@@ -12,6 +12,7 @@
 import { WorkbenchServer } from '../server/server.js';
 import { TerminalManager } from '../server/terminal_manager.js';
 import { evaluate } from '../server/gemini_approval_policy.js';
+import { logger } from '../server/logger.js';
 import {
   DENIED_COMMAND_RULES,
   DENIED_FILE_RULES,
@@ -443,6 +444,281 @@ async function run() {
     failed++;
   } finally {
     await server.shutdown();
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Part 5: BUG-035 Multi-line Safety, Bound & Safe Point
+  // ──────────────────────────────────────────────────────────────────────────
+  console.log('\n--- Part 5: BUG-035 Multi-line Safety, Bound & Safe Point ---');
+
+  function shellBox(cmdLines, desc = 'run command') {
+    const inner = Array.isArray(cmdLines) ? cmdLines : [cmdLines];
+    return [
+      '╭──────────────────────────────────────────╮',
+      '│ ? Shell ' + desc + ' │',
+      '│ ╭────────────────────────────────────╮ │',
+      ...inner.map((l) => '│ │ ' + l + ' │ │'),
+      '│ ╰────────────────────────────────────╯ │',
+      '│ Allow execution of [Shell]? │',
+      '│ ● 1. Allow once │',
+      '│   2. Allow for this session │',
+      '│   3. No, suggest changes (esc) │',
+      '╰──────────────────────────────────────────╯',
+      ''
+    ].join('\r\n');
+  }
+
+  // P1 Sleep Mode, two safe lines → AUTO_APPROVE sleep-mode-multi-line
+  const resP1 = evaluate(shellBox(['git status', 'git diff']), { sleepMode: true });
+  assert(resP1.decision === 'AUTO_APPROVE' && resP1.reason === 'sleep-mode-multi-line', 'P1 Sleep Mode: two safe lines auto-approved (sleep-mode-multi-line)');
+
+  // P2 Sleep Mode, ... first 12 lines hidden (Ctrl+O to show) ... → escalate multi-line-hidden
+  const resP2 = evaluate(shellBox(['cat a.txt', '... first 12 lines hidden (Ctrl+O to show) ...', 'echo done']), { sleepMode: true });
+  assert(resP2.decision === 'ESCALATE' && resP2.reason === 'multi-line-hidden', 'P2 Sleep Mode: hidden marker escalates (multi-line-hidden)');
+
+  // P3 Narrow form ... 12 hidden (Ctrl+O) ... → escalate multi-line-hidden
+  const resP3 = evaluate(shellBox(['cat a.txt', '... 12 hidden (Ctrl+O) ...', 'echo done']), { sleepMode: true });
+  assert(resP3.decision === 'ESCALATE' && resP3.reason === 'multi-line-hidden', 'P3 Sleep Mode: narrow hidden marker escalates (multi-line-hidden)');
+
+  // P4 Line ending in … → escalate multi-line-hidden
+  const resP4 = evaluate(shellBox(['git log --oneline --graph…', 'echo done']), { sleepMode: true });
+  assert(resP4.decision === 'ESCALATE' && resP4.reason === 'multi-line-hidden', 'P4 Sleep Mode: line ending in … escalates (multi-line-hidden)');
+
+  // P5 Remove-Ite / m wrapped → escalate matches-dangerous-pattern (caught by '' join)
+  const resP5 = evaluate(shellBox(['Remove-Ite', 'm file.txt']), { sleepMode: true });
+  assert(resP5.decision === 'ESCALATE' && resP5.reason === 'matches-dangerous-pattern', 'P5 Sleep Mode: wrapped dangerous command caught by empty join (matches-dangerous-pattern)');
+
+  // P6 Second line git push | tee x → escalate matches-dangerous-pattern (chaining on one line)
+  const resP6 = evaluate(shellBox(['git status', 'git push | tee x']), { sleepMode: true });
+  assert(resP6.decision === 'ESCALATE' && resP6.reason === 'matches-dangerous-pattern', 'P6 Sleep Mode: chaining on line 2 escalates (matches-dangerous-pattern)');
+
+  // P9 (Apollo) A single line cut off with … hides its tail: escalate in Sleep Mode too
+  const resP9 = evaluate(shellBox(['git status --porcelain --untracked-files=all…']), { sleepMode: true });
+  assert(resP9.decision === 'ESCALATE' && resP9.reason === 'command-truncated', `P9 Sleep Mode: a single truncated line escalates (command-truncated), got ${resP9.decision} ${resP9.reason}`);
+  // P10 ...and without Sleep Mode, a safe-looking start must not match a safe category
+  const resP10 = evaluate(shellBox(['git status…']), { sleepMode: false });
+  assert(resP10.decision === 'ESCALATE' && resP10.reason === 'command-truncated', `P10 Sleep Mode off: a truncated "git status…" escalates (command-truncated), got ${resP10.decision} ${resP10.reason}`);
+  // P11 control: the same line untruncated is still approved (no false alarm)
+  const resP11 = evaluate(shellBox(['git status']), { sleepMode: false });
+  assert(resP11.decision === 'AUTO_APPROVE', `P11 Control: plain "git status" still auto-approved, got ${resP11.decision} ${resP11.reason}`);
+
+  // P7 Sleep Mode off, two safe lines → multi-line-command
+  const resP7 = evaluate(shellBox(['git status', 'git diff']), { sleepMode: false });
+  assert(resP7.decision === 'ESCALATE' && resP7.reason === 'multi-line-command', 'P7 Sleep Mode off: two safe lines escalate as multi-line-command');
+
+  // P8 Real fixture long_replace.txt is still not auto-approved in Sleep Mode
+  const fixtureLongReplace = fs.readFileSync(path.join(PROMPTS, 'long_replace.txt'), 'utf8');
+  const resP8 = evaluate(fixtureLongReplace, { sleepMode: true });
+  assert(resP8.decision !== 'AUTO_APPROVE', 'P8 Real fixture long_replace.txt is not auto-approved in Sleep Mode');
+
+  // ── Bound and Safe Point (B1–B6, S1) ──
+  const STUB_CLI = path.join(__dirname, 'helpers', 'stub_cli.mjs');
+  const tmpBaseB = fs.mkdtempSync(path.join(os.tmpdir(), 'orchedev_sleep_b_'));
+  const tmpHomeB = path.join(tmpBaseB, 'home');
+  const tmpProjB = path.join(tmpBaseB, 'project');
+  fs.mkdirSync(tmpHomeB, { recursive: true });
+  fs.mkdirSync(tmpProjB, { recursive: true });
+
+  let fakeNow = Date.now();
+  const srvB = new WorkbenchServer({
+    cwd: tmpProjB,
+    homeDir: tmpHomeB,
+    port: 0,
+    cliOverrides: { gemini: STUB_CLI },
+    sleepSwitchMaxWaitMinutes: 1
+  });
+  srvB._now = () => fakeNow;
+
+  const bEvents = [];
+  const origBroadcastB = srvB.broadcastEvent.bind(srvB);
+  srvB.broadcastEvent = (type, payload) => {
+    bEvents.push({ type, payload });
+    return origBroadcastB(type, payload);
+  };
+
+  await srvB.start();
+
+  try {
+    const portB = srvB.server.address().port;
+    const tokenB = srvB.sessionToken;
+
+    const termB = srvB.terminalManager.startTerminal('gemini', { cwd: tmpProjB });
+    assert(termB.status === 'RUNNING', 'Setup B: Gemini terminal running with stub CLI');
+
+    // Register initial bridge peer via REST API
+    await fetch(`http://127.0.0.1:${portB}/api/intercom/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': tokenB },
+      body: JSON.stringify({
+        agentId: 'gemini',
+        sessionId: 's_b_1',
+        pid: termB.pid,
+        cwd: tmpProjB
+      })
+    });
+
+    const taskB = {
+      correlationId: 'CORR_BUG035_TASK',
+      fromAgent: 'claude',
+      toAgent: 'gemini',
+      toSessionId: 's_b_1',
+      claimedBySession: 's_b_1',
+      instructions: 'Sleep mode bound task',
+      cwd: tmpProjB,
+      state: 'RUNNING',
+      startedAt: Date.now(),
+      createdAt: Date.now(),
+      executionTimeoutMs: 600000,
+      pausedMs: 0,
+      humanWaitSince: null
+    };
+    srvB.intercomService.delegations.set(taskB.correlationId, taskB);
+
+    // (Apollo) capture log tags for the B checks
+    const bTags = [];
+    const origBInfo = logger.info;
+    logger.info = (tag, ...r) => { bTags.push(tag); return origBInfo.call(logger, tag, ...r); };
+
+    // B1: Sleep Mode on with title working → pending, no switch, gemini_mode_pending broadcast
+    srvB.terminalManager.write('gemini', 'title working\r\n');
+    await waitFor(() => srvB.terminalManager.getActivity('gemini')?.titleState === 'working', 3000);
+
+    srvB._geminiSleepMode = true;
+    srvB._onGeminiSleepModeChanged();
+    srvB._reconcileGeminiApprovalModes('test sleep on');
+
+    assert(srvB._geminiModePending.has('gemini'), 'B1 Terminal is in _geminiModePending');
+    assert(srvB.terminalManager.getStatus('gemini').approvalMode !== 'yolo', 'B1 Terminal not yet switched while working');
+    assert(
+      bEvents.some((e) => e.type === 'gemini_mode_pending' && e.payload?.terminalId === 'gemini' && e.payload?.mode === 'yolo' && e.payload?.overdue === false),
+      'B1 gemini_mode_pending broadcast emitted (overdue: false)'
+    );
+
+    // B2: Clock moves past bound with title still working → SWITCH_OVERDUE, still no switch
+    fakeNow += 65000; // 65s > 60s bound
+    await delay(1700); // (Apollo) quiet for real, so only the "working" title can block the switch
+    srvB._reconcileGeminiApprovalModes('clock moved');
+    assert(
+      bEvents.some((e) => e.type === 'gemini_mode_pending' && e.payload?.terminalId === 'gemini' && e.payload?.overdue === true),
+      'B2 gemini_mode_pending broadcast updated to overdue: true'
+    );
+    assert(srvB.terminalManager.getStatus('gemini').approvalMode !== 'yolo', 'B2 Still not switched because title is working');
+    assert(srvB._geminiAtSafePoint('gemini') === false, 'B2 Title working is not a safe point');
+    assert(bTags.filter((t) => t === 'GEMINI_APPROVAL_MODE:SWITCH_OVERDUE').length === 1, 'B2 SWITCH_OVERDUE logged exactly once');
+    srvB._reconcileGeminiApprovalModes('clock moved again');
+    assert(bTags.filter((t) => t === 'GEMINI_APPROVAL_MODE:SWITCH_OVERDUE').length === 1, 'B2 SWITCH_OVERDUE not logged again on the next tick');
+    assert(!bTags.includes('GEMINI_APPROVAL_MODE:FORCED_AFTER_WAIT'), 'B2 No FORCED_AFTER_WAIT while working');
+
+    // B3: Title ready and quiet for 1.5s → FORCED_AFTER_WAIT, restart with --approval-mode yolo
+    srvB.terminalManager.write('gemini', 'title ready\r\n');
+    await waitFor(() => srvB.terminalManager.getActivity('gemini')?.titleState === 'ready', 3000);
+    fakeNow += 2000;
+    // (Apollo) Ready but output just now: not quiet yet, so no switch (real time decides quiet)
+    srvB.terminalManager.write('gemini', 'echo still printing' + String.fromCharCode(13, 10));
+    await waitFor(() => (srvB.terminalManager.getScreenTail('gemini', 400) || '').includes('[Echo] echo still printing'), 3000);
+    assert(srvB._geminiAtSafePoint('gemini') === false, 'B3 Title ready with output under 1.5 s ago is not a safe point');
+    srvB._reconcileGeminiApprovalModes('ready but noisy');
+    assert(!bTags.includes('GEMINI_APPROVAL_MODE:FORCED_AFTER_WAIT') && srvB._geminiModePending.has('gemini'), 'B3 No forced switch while output is recent');
+    await delay(1700); // real quiet >= 1.5 s
+
+    srvB._reconcileGeminiApprovalModes('safe point ready');
+    assert(bTags.filter((t) => t === 'GEMINI_APPROVAL_MODE:FORCED_AFTER_WAIT').length === 1, 'B3 FORCED_AFTER_WAIT logged once at the safe point');
+    const yoloSwitched = await waitFor(() => srvB.terminalManager.getStatus('gemini').approvalMode === 'yolo', 8000);
+    assert(yoloSwitched, 'B3 Terminal switched to yolo after safe point reached past bound');
+
+    // B4: Task is still RUNNING after restart (BUG-042), and stub screen shows approval mode switch notice
+    assert(taskB.state === 'RUNNING', 'B4 Task remains RUNNING during forced restart');
+    const newTermB = srvB.terminalManager.terminals.get('gemini');
+    await fetch(`http://127.0.0.1:${portB}/api/intercom/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': tokenB },
+      body: JSON.stringify({
+        agentId: 'gemini',
+        sessionId: 's_b_2',
+        pid: newTermB.pid,
+        cwd: tmpProjB
+      })
+    });
+    assert(taskB.state === 'RUNNING', 'B4 Task still RUNNING after new bridge session registers');
+
+    const seenNotice = await waitFor(() => {
+      const tail = srvB.terminalManager.getScreenTail('gemini', 2000);
+      return tail.includes('approval mode switch') && tail.includes('was not run');
+    }, 8000);
+    assert(seenNotice, 'B4 Stub screen received notice: approval mode switch and command was not run');
+
+    // Clean up taskB
+    taskB.state = 'COMPLETED';
+    await delay(1200);
+
+    // B5: Title action past bound → switches (an escalated prompt doesn't block)
+    srvB.terminalManager.write('gemini', 'title action\r\n');
+    await waitFor(() => srvB.terminalManager.getActivity('gemini')?.titleState === 'action', 3000);
+    fakeNow += 5000;
+    await delay(1700);
+    assert(srvB._geminiAtSafePoint('gemini') === true, 'B5 Title action with quiet >= 1.5s is a safe point');
+    // (Apollo) The switch really happens, with an escalated prompt on record, and clears it
+    const termRecB5 = srvB.terminalManager.terminals.get('gemini');
+    srvB.terminalManager.setGeminiApprovalMode('default');
+    termRecB5.approvalMode = 'default';
+    srvB._geminiModePending.set('gemini', { since: fakeNow - 120000, mode: 'yolo', overdue: true, forced: false });
+    srvB._geminiApprovalBlocks.set('gemini', { reason: 'test escalation' });
+    const forcedBefore = bTags.filter((t) => t === 'GEMINI_APPROVAL_MODE:FORCED_AFTER_WAIT').length;
+    srvB._reconcileGeminiApprovalModes('action past bound');
+    assert(bTags.filter((t) => t === 'GEMINI_APPROVAL_MODE:FORCED_AFTER_WAIT').length === forcedBefore + 1, 'B5 Forced switch at title action past the bound');
+    assert(!srvB._geminiApprovalBlocks.has('gemini'), 'B5 The escalated-prompt block is cleared when the forced switch starts');
+    const b5Switched = await waitFor(() => srvB.terminalManager.getStatus('gemini').approvalMode === 'yolo', 8000);
+    assert(b5Switched, 'B5 Terminal restarted in yolo');
+    await waitFor(() => (srvB.terminalManager.getScreenTail('gemini', 500) || '').includes('>'), 8000);
+    logger.info = origBInfo;
+
+    // B6: Sleep Mode off while pending → no switch, badge event clears
+    const termRecB = srvB.terminalManager.terminals.get('gemini');
+    termRecB.approvalMode = 'default';
+    srvB._geminiModePending.set('gemini', { since: fakeNow, mode: 'yolo', overdue: false, forced: false });
+    srvB._geminiSleepMode = false;
+    srvB._onGeminiSleepModeChanged();
+    srvB._reconcileGeminiApprovalModes('sleep off');
+    assert(!srvB._geminiModePending.has('gemini'), 'B6 Turning Sleep Mode off clears _geminiModePending');
+    assert(
+      bEvents.some((e) => e.type === 'gemini_mode_pending' && e.payload?.terminalId === 'gemini' && e.payload?.mode === null),
+      'B6 gemini_mode_pending cleared (mode: null)'
+    );
+
+    // S1: Step 3 in Sleep Mode: an escalated prompt (P2) while task runs -> humanWaitSince set and gemini_approval ESCALATED broadcast
+    console.log('\n--- S1: Step 3 in Sleep Mode escalated prompt ---');
+    srvB._geminiSleepMode = true;
+    const taskS = {
+      correlationId: 'CORR_S1_TASK',
+      fromAgent: 'claude',
+      toAgent: 'gemini',
+      toSessionId: 's_b_2',
+      claimedBySession: 's_b_2',
+      instructions: 'S1 Task',
+      cwd: tmpProjB,
+      state: 'RUNNING',
+      startedAt: Date.now(),
+      createdAt: Date.now(),
+      executionTimeoutMs: 600000,
+      pausedMs: 0,
+      humanWaitSince: null
+    };
+    srvB.intercomService.delegations.set(taskS.correlationId, taskS);
+
+    const p2Text = shellBox(['cat a.txt', '... first 12 lines hidden (Ctrl+O to show) ...', 'echo done']);
+    srvB._handleGeminiApprovalPrompt('gemini', p2Text);
+
+    assert(srvB._geminiApprovalBlocks.has('gemini'), 'S1 _geminiApprovalBlocks recorded for escalated prompt');
+    srvB.intercomService._checkLifecycleTimeouts();
+    assert(!!taskS.humanWaitSince, 'S1 Task execution clock paused (humanWaitSince set)');
+    assert(
+      bEvents.some((e) => e.type === 'gemini_approval' && e.payload?.terminalId === 'gemini' && e.payload?.decision === 'ESCALATED' && e.payload?.sleepMode === true),
+      'S1 gemini_approval ESCALATED broadcast emitted with sleepMode: true'
+    );
+  } finally {
+    await srvB.shutdown();
+    await delay(500);
+    fs.rmSync(tmpBaseB, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 
   try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch (e) {}

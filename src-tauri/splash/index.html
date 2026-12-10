@@ -47,6 +47,13 @@
     <h1>OrcheDev</h1>
     <p>Starting the workbench…</p>
     <div class="bar" role="progressbar" aria-label="Starting"></div>
+    <p class="mac-note" id="mac-note" style="display:none; margin-top:14px; font-size:12px; color:var(--muted);">The first start can take a minute on macOS.</p>
   </div>
+  <script>
+    if (/Mac|iPhone|iPad|iPod/i.test(navigator.platform || '') || /Macintosh/i.test(navigator.userAgent || '')) {
+      var n = document.getElementById('mac-note');
+      if (n) n.style.display = 'block';
+    }
+  </script>
 </body>
 </html>

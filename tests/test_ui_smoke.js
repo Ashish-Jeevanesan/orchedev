@@ -75,6 +75,11 @@ class Cdp {
     const r = await this.send('Runtime.evaluate', { expression: expr, returnByValue: true });
     return r.result && r.result.result ? r.result.result.value : undefined;
   }
+  // For an expression that returns a promise which settles (eval() does not wait for it).
+  async evalAsync(expr) {
+    const r = await this.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+    return r.result && r.result.result ? r.result.result.value : undefined;
+  }
   close() { try { this.ws.close(); } catch (e) {} }
 }
 
@@ -98,6 +103,11 @@ async function main() {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'ui_smoke_work_'));
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ui_smoke_profile_'));
   const server = new WorkbenchServer({ cwd: work, port: 0, homeDir, blankStart: true, dbPath: path.join(work, 'smoke.db') });
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  server.store.setSetting('notice.privacyAcknowledged', true);
+  server.store.setSetting('onboarding.completed', true);
+  server.store.setSetting('onboarding.lastSeenVersion', pkgVersion);
+
   let proc = null;
   let cdp = null;
   try {
@@ -152,38 +162,11 @@ async function main() {
     assert(state && !/Loading workspace/i.test(state.path), 'header got past "Loading workspace…"', `header: "${state && state.path}"`);
     assert(state && state.welcome, 'the workspace start panel is shown (blank start)');
 
-    // BUG-028: the browser (npm start) build shows no first-run notice.
-    const noticeOpen = `[...document.querySelectorAll('.modal-dialog')].some((t) => t.offsetParent !== null && /Privacy/.test(t.textContent) && !!t.querySelector('[data-name=autoCheckUpdates]'))`;
-    assert(!(await cdp.eval(noticeOpen)), 'browser mode: no first-run notice');
-
-    // BUG-028: desktop mode. The server reads ORCHEDEV_DESKTOP per request; reload the page.
-    process.env.ORCHEDEV_DESKTOP = '1';
     const waitFor = async (expr, ms = 10000) => {
       const until = Date.now() + ms;
       while (Date.now() < until) { if (await cdp.eval(expr)) return true; await sleep(200); }
       return false;
     };
-    await cdp.send('Page.reload', { ignoreCache: true });
-    assert(await waitFor(noticeOpen), 'desktop, fresh data folder: the first-run notice appears with the update toggle');
-    const noticeText = await cdp.eval(`[...document.querySelectorAll('.modal-dialog')].find((t) => t.offsetParent !== null && /Privacy/.test(t.textContent)).textContent`);
-    assert(/github\.com/.test(noticeText) && /orchedev-workbench/.test(noticeText) && /\.workbench_cli_sessions/.test(noticeText) && /privacy\.html/.test(noticeText),
-      'the notice discloses the update check, the Gemini extension, session copies and the privacy policy');
-
-    // Turn auto-check off in the notice and acknowledge.
-    await cdp.eval(`(() => { const sel = [...document.querySelectorAll('.modal-dialog [data-name=autoCheckUpdates]')].find((x) => x.offsetParent !== null); sel.value = 'off'; sel.dispatchEvent(new Event('change', { bubbles: true })); document.getElementById('btn-dialog-confirm').click(); })()`);
-    await sleep(800);
-    const after = await (await fetch(`http://127.0.0.1:${port}/api/settings`, { headers: { 'X-Session-Token': sessionToken } })).json();
-    assert(after.privacyNoticeAcknowledged === true && after.autoCheckUpdates === false,
-      'acknowledging stores the flag and the toggle on the server', JSON.stringify({ a: after.privacyNoticeAcknowledged, u: after.autoCheckUpdates }));
-
-    // Reload with storage cleared (a new desktop launch is a new origin): no notice again.
-    await cdp.eval(`(() => { localStorage.clear(); return true; })()`);
-    await cdp.send('Page.navigate', { url: 'about:blank' });
-    await sleep(500);
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/#token=${sessionToken}` });
-    await waitFor(`!!document.getElementById('btn-settings') || document.readyState === 'complete'`);
-    await sleep(2500);
-    assert(!(await cdp.eval(noticeOpen)), 'after a reload with empty storage the notice does not come back');
 
     // Settings: the toggle keeps its state, and the integrations and privacy fields exist.
     await cdp.eval(`(() => { window.workbenchApp.openSettings(); return true; })()`);
@@ -193,7 +176,6 @@ async function main() {
       return { auto: q('autoCheckUpdates') && q('autoCheckUpdates').value, ext: !!q('externalIntegrations'),
         privacy: q('privacy') ? [...q('privacy').options].map((o) => o.value) : [] };
     })())`));
-    assert(fields.auto === 'off', 'Settings shows "Check for updates automatically" as Off after the reload', JSON.stringify(fields));
     assert(fields.ext, 'Settings has the "Remove external integrations" option');
     assert(['showNotice', 'privacy', 'codeSigning', 'license', 'notice'].every((v) => fields.privacy.includes(v)),
       'Settings -> Privacy offers the notice again and the four policy links', JSON.stringify(fields.privacy));
@@ -232,6 +214,204 @@ async function main() {
     const restoredLayout = await cdp.eval(`window.workbenchApp.layout.saved`);
     assert(restoredLayout && restoredLayout.sidebar && restoredLayout.sidebar.width === 333,
       `Custom sidebar width 333px restored across port change without localStorage`, JSON.stringify(restoredLayout));
+
+    // ── BUG-043: Sharp Text & Sub-Pixel Scan (S1-S7) ─────────────────────────
+    console.log('\n[BUG-043] Sub-pixel transform & blur scan across display scales (S1-S7)');
+
+    const scanFunctionExpr = `(() => {
+      const dpr = window.devicePixelRatio || 1;
+      const issues = [];
+      const all = document.querySelectorAll('*');
+      for (const el of all) {
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+
+        // Check transform
+        const t = style.transform;
+        if (t && t !== 'none') {
+          let ok = false;
+          if (t === 'matrix(-1, 0, 0, -1, 0, 0)') {
+            ok = true;
+          } else {
+            const m = t.match(/^matrix\\(1,\\s*0,\\s*0,\\s*1,\\s*(-?[\\d.]+),\\s*(-?[\\d.]+)\\)$/);
+            if (m) {
+              const tx = parseFloat(m[1]);
+              const ty = parseFloat(m[2]);
+              const devX = tx * dpr;
+              const devY = ty * dpr;
+              const snapX = Math.abs(Math.round(devX) - devX) < 0.01;
+              const snapY = Math.abs(Math.round(devY) - devY) < 0.01;
+              if (snapX && snapY) ok = true;
+            }
+          }
+          if (!ok) {
+            issues.push({ id: el.id, class: el.className, prop: 'transform', val: t });
+          }
+        }
+
+        // Check will-change containing transform
+        const wc = style.willChange || '';
+        if (wc.includes('transform')) {
+          issues.push({ id: el.id, class: el.className, prop: 'will-change', val: wc });
+        }
+
+        // Check filter containing blur
+        const f = style.filter || '';
+        if (f.includes('blur')) {
+          issues.push({ id: el.id, class: el.className, prop: 'filter', val: f });
+        }
+      }
+      return issues;
+    })()`;
+
+    const scales = [
+      { name: '1.25 (1638x963)', width: 1638, height: 963, dpr: 1.25 },
+      { name: '1.5 (1280x800)', width: 1280, height: 800, dpr: 1.5 }
+    ];
+
+    for (const sc of scales) {
+      console.log(`\n  --- Scale ${sc.name} ---`);
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: sc.width,
+        height: sc.height,
+        deviceScaleFactor: sc.dpr,
+        mobile: false
+      });
+      await cdp.send('Page.reload');
+      await waitFor("document.readyState === 'complete' && !!document.getElementById('activity-drawer')");
+      await sleep(600);
+
+      // S1: At load: scan clean, is-docked, header bottom == innerHeight (+-1.5), feed hidden
+      const s1Issues = await cdp.eval(scanFunctionExpr);
+      assert(Array.isArray(s1Issues) && s1Issues.length === 0, `S1 (${sc.dpr}): Initial scan clean at rest`, JSON.stringify(s1Issues));
+
+      const s1Info = JSON.parse(await cdp.eval(`JSON.stringify((() => {
+        const d = document.getElementById('activity-drawer');
+        const r = d.getBoundingClientRect();
+        const body = d.querySelector('.drawer-body');
+        return {
+          isDocked: d.classList.contains('is-docked'),
+          bottomDiff: Math.abs(r.bottom - window.innerHeight),
+          bodyHidden: getComputedStyle(body).visibility === 'hidden'
+        };
+      })())`));
+      assert(s1Info.isDocked, `S1 (${sc.dpr}): Drawer starts with is-docked class`);
+      assert(s1Info.bottomDiff <= 1.5, `S1 (${sc.dpr}): Drawer header bar bottom sits at bottom of viewport (diff: ${s1Info.bottomDiff}px)`);
+      assert(s1Info.bodyHidden, `S1 (${sc.dpr}): Drawer body is visibility: hidden while docked`);
+
+      // S2: toggleDrawer(true), wait until is-moving gone: scan clean, expanded, not is-docked, height > bar height
+      // S2a (Apollo): opening from docked slides up: one frame in, the drawer is still part-way down.
+      // (Without the reflow after removing is-docked, the browser sees no start position and the sheet jumps open.)
+      const s2Slide = await cdp.evalAsync(`new Promise((resolve) => {
+        const d = document.getElementById('activity-drawer');
+        window.workbenchApp.activityView.toggleDrawer(true);
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(new DOMMatrixReadOnly(getComputedStyle(d).transform === 'none' ? undefined : getComputedStyle(d).transform).m42)));
+      })`);
+      assert(s2Slide > 1, `S2a (${sc.dpr}): opening slides up from the docked position (translateY one frame in: ${s2Slide}px)`);
+      await waitFor(`!document.getElementById('activity-drawer').classList.contains('is-moving')`, 2000);
+      await sleep(100);
+
+      const s2Issues = await cdp.eval(scanFunctionExpr);
+      assert(Array.isArray(s2Issues) && s2Issues.length === 0, `S2 (${sc.dpr}): Scan clean when expanded at rest`, JSON.stringify(s2Issues));
+
+      const s2Info = JSON.parse(await cdp.eval(`JSON.stringify((() => {
+        const d = document.getElementById('activity-drawer');
+        const r = d.getBoundingClientRect();
+        return {
+          expanded: d.classList.contains('expanded'),
+          isDocked: d.classList.contains('is-docked'),
+          height: r.height
+        };
+      })())`));
+      assert(s2Info.expanded && !s2Info.isDocked, `S2 (${sc.dpr}): Drawer is expanded and not is-docked`);
+      assert(s2Info.height > 30, `S2 (${sc.dpr}): Drawer height (${s2Info.height}px) is greater than bar height`);
+
+      // S3: toggleDrawer(false), settle: scan clean, is-docked
+      await cdp.eval(`window.workbenchApp.activityView.toggleDrawer(false)`);
+      await waitFor(`!document.getElementById('activity-drawer').classList.contains('is-moving')`, 2000);
+      await sleep(100);
+
+      const s3Issues = await cdp.eval(scanFunctionExpr);
+      assert(Array.isArray(s3Issues) && s3Issues.length === 0, `S3 (${sc.dpr}): Scan clean after closing at rest`, JSON.stringify(s3Issues));
+
+      const s3Docked = await cdp.eval(`document.getElementById('activity-drawer').classList.contains('is-docked')`);
+      assert(s3Docked, `S3 (${sc.dpr}): Drawer returns to is-docked state when closed`);
+
+      // S4: Fast toggles true -> false -> true within 50ms, then wait 1s: expanded, not is-docked, height > bar height, scan clean
+      await cdp.eval(`(() => {
+        const v = window.workbenchApp.activityView;
+        v.toggleDrawer(true);
+        setTimeout(() => v.toggleDrawer(false), 20);
+        setTimeout(() => v.toggleDrawer(true), 40);
+      })()`);
+      await sleep(1000);
+
+      const s4Issues = await cdp.eval(scanFunctionExpr);
+      assert(Array.isArray(s4Issues) && s4Issues.length === 0, `S4 (${sc.dpr}): Scan clean after fast toggles`, JSON.stringify(s4Issues));
+
+      const s4Info = JSON.parse(await cdp.eval(`JSON.stringify((() => {
+        const d = document.getElementById('activity-drawer');
+        const r = d.getBoundingClientRect();
+        return {
+          expanded: d.classList.contains('expanded'),
+          isDocked: d.classList.contains('is-docked'),
+          height: r.height
+        };
+      })())`));
+      assert(s4Info.expanded && !s4Info.isDocked, `S4 (${sc.dpr}): Final state after fast toggles is expanded and not is-docked`);
+      assert(s4Info.height > 30, `S4 (${sc.dpr}): Drawer height (${s4Info.height}px) is expanded`);
+
+      // Close drawer back
+      await cdp.eval(`window.workbenchApp.activityView.toggleDrawer(false)`);
+      await waitFor(`!document.getElementById('activity-drawer').classList.contains('is-moving')`, 2000);
+
+      // S5: openSettings(), wait for modal and 600ms: scan clean; close it
+      await cdp.eval(`window.workbenchApp.openSettings()`);
+      await waitFor(`document.querySelector('.modal-backdrop.is-open') !== null`);
+      await sleep(600);
+
+      const s5Issues = await cdp.eval(scanFunctionExpr);
+      assert(Array.isArray(s5Issues) && s5Issues.length === 0, `S5 (${sc.dpr}): Scan clean with Settings modal open at rest`, JSON.stringify(s5Issues));
+
+      await cdp.eval(`document.getElementById('btn-dialog-cancel')?.click()`);
+      await sleep(300);
+    }
+
+    // S6: Reduced motion
+    console.log('\n  --- S6: prefers-reduced-motion ---');
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }]
+    });
+
+    await cdp.eval(`window.workbenchApp.activityView.toggleDrawer(true)`);
+    await waitFor(`!document.getElementById('activity-drawer').classList.contains('is-moving')`, 1000);
+    await waitFor(`(() => { const t = getComputedStyle(document.getElementById('icon-drawer-arrow')).transform; return t === 'matrix(-1, 0, 0, -1, 0, 0)' || t === 'none'; })()`, 1000);
+
+    await cdp.eval(`window.workbenchApp.activityView.toggleDrawer(false)`);
+    await waitFor(`!document.getElementById('activity-drawer').classList.contains('is-moving')`, 1000);
+    await waitFor(`(() => { const t = getComputedStyle(document.getElementById('icon-drawer-arrow')).transform; return t === 'none'; })()`, 1000);
+
+    const s6Docked = await cdp.eval(`document.getElementById('activity-drawer').classList.contains('is-docked')`);
+    assert(s6Docked, 'S6: Drawer settles to is-docked under prefers-reduced-motion within 1s');
+
+    const s6Issues = await cdp.eval(scanFunctionExpr);
+    assert(Array.isArray(s6Issues) && s6Issues.length === 0, 'S6: Scan clean under prefers-reduced-motion', JSON.stringify(s6Issues));
+
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+
+    // S7: Font smoothing check on non-mac server
+    console.log('\n  --- S7: Font smoothing scoped to macOS ---');
+    const hasOsMac = await cdp.eval(`document.documentElement.classList.contains('os-mac')`);
+    const bodyFontSmooth = await cdp.eval(`getComputedStyle(document.body).webkitFontSmoothing`);
+    if (process.platform !== 'darwin') {
+      assert(!hasOsMac, "S7: Non-mac server does not add 'os-mac' class to <html>");
+      assert(bodyFontSmooth !== 'antialiased', `S7: body font smoothing is not forced to 'antialiased' on non-mac (got: "${bodyFontSmooth}")`);
+    } else {
+      assert(hasOsMac, "S7: macOS server adds 'os-mac' class to <html>");
+      assert(bodyFontSmooth === 'antialiased', `S7: body font smoothing is 'antialiased' on macOS (got: "${bodyFontSmooth}")`);
+    }
 
     await server2.shutdown();
   } catch (e) {
