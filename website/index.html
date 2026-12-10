@@ -185,7 +185,7 @@
         </div>
         <div class="promise reveal">
           <h3>Nothing is lost</h3>
-          <p>Tasks, reports and answers are stored on disk. They pick up again after a restart, and a late result is still passed on.</p>
+          <p>Tasks, reports and answers are stored on disk. They pick up again after a restart, and a late result is still passed on. When an agent's context fills up, it writes a handoff and carries on in a fresh session.</p>
         </div>
       </div>
     </section>
@@ -349,7 +349,7 @@
           <p class="dl-meta" data-asset-meta="windows">Windows 10 and 11 · 64-bit</p>
           <a class="btn btn-primary" href="https://github.com/Ashish-Jeevanesan/orchedev/releases/latest" data-asset-link="windows">Download for Windows</a>
           <p class="dl-note">If Windows SmartScreen appears on first launch, choose <strong>More info → Run anyway</strong>.</p>
-          <p class="dl-note">Windows code signing will be provided by the <a href="https://signpath.org" rel="noopener">SignPath Foundation</a> (application in review). See the <a href="/code-signing-policy.html">code signing policy</a>.</p>
+          <p class="dl-note">Windows installers aren't code-signed yet. Every release is built from this public repository by GitHub Actions, and updates are verified with OrcheDev's own signing key. See the <a href="/code-signing-policy.html">code signing policy</a>.</p>
         </article>
         <article class="dl-card reveal" data-os="mac">
           <div class="dl-os" aria-hidden="true">
@@ -358,7 +358,7 @@
           <h3>macOS</h3>
           <p class="dl-meta" data-asset-meta="mac">Apple Silicon · macOS 11 or later</p>
           <a class="btn btn-primary" href="https://github.com/Ashish-Jeevanesan/orchedev/releases/latest" data-asset-link="mac">Download for Mac</a>
-          <p class="dl-note">The app isn't notarised yet. After copying it to Applications, run <code>xattr -cr /Applications/OrcheDev.app</code> once.</p>
+          <p class="dl-note">The app isn't notarised yet. After copying it to Applications, run <code>xattr -cr /Applications/OrcheDev.app</code> once. Open Anyway alone may not cover the bundled Node.</p>
         </article>
       </div>
 

@@ -17,6 +17,7 @@ AI coding agents are powerful, but coordinating several of them safely is hard. 
 - **Durable work queue:** tasks one agent sends to another are stored on disk and survive restarts.
 - **Saved workspaces:** save a project folder with its open terminals, then reopen it later to get the same terminals and its task history back.
 - **Human control:** approve delegations, pause auto-run per terminal, hand a queued task to an idle terminal with **Pick up next**, answer native CLI permission prompts yourself. Approvals also show up as Windows or macOS notifications.
+- **Long tasks don't outgrow the context:** each agent tab shows how full its context is. When it gets large, the agent writes a handoff and OrcheDev continues the task in a fresh session. Workers can also start every task in a fresh session.
 - **Stays within limits:** OrcheDev keeps itself and its terminals under a memory limit (70% of RAM by default) and pauses new work instead of slowing your computer down.
 - **Light or dark:** follow the system, or pick Light or Dark from the header.
 - **Independent review:** the delegating agent gets a report and can inspect the worker's changes.
@@ -73,7 +74,7 @@ OrcheDev also ships as a standalone desktop app. It is a small Rust shell built 
 
 The builds are not code-signed yet, so the first launch shows a warning:
 - **Windows:** in the SmartScreen prompt, choose **More info → Run anyway**.
-- **macOS:** run `xattr -cr /Applications/OrcheDev.app` once after copying the app from the DMG, then open it.
+- **macOS:** run `xattr -cr /Applications/OrcheDev.app` once after copying the app from the DMG, then open it. Open Anyway alone may not cover the bundled Node.
 
 ### Publishing an update
 
@@ -294,7 +295,7 @@ Yes. One Claude Code terminal still gets you named tasks, the queue, approvals, 
 The terminals stop. Queued tasks, the task history and undelivered reports are kept and pick up again at the next start.
 
 **Why does Windows or macOS warn me when I first open it?**
-The installers aren't code-signed yet. Windows code signing is being set up with the SignPath Foundation; see the [code signing policy](CODE_SIGNING_POLICY.md). On Windows choose **More info → Run anyway**. On macOS run `xattr -cr /Applications/OrcheDev.app` once. Updates are signed with OrcheDev's own key, and the app refuses any update that doesn't match.
+The installers aren't code-signed yet; see the [code signing policy](CODE_SIGNING_POLICY.md). On Windows choose **More info → Run anyway**. On macOS run `xattr -cr /Applications/OrcheDev.app` once. Open Anyway alone may not cover the bundled Node. Updates are signed with OrcheDev's own key, and the app refuses any update that doesn't match.
 
 **Is it free?**
 Yes. The app is free to download, and its source is on GitHub under the Apache License 2.0 (see [License](#license)).
@@ -302,7 +303,7 @@ Yes. The app is free to download, and its source is on GitHub under the Apache L
 ## Privacy and code signing
 
 - [Privacy policy](PRIVACY.md): OrcheDev has no telemetry. The only request it makes on its own is the update check to GitHub.
-- [Code signing policy](CODE_SIGNING_POLICY.md): how Windows releases are built and signed. OrcheDev is applying to the SignPath Foundation program (free code signing provided by SignPath.io, certificate by SignPath Foundation).
+- [Code signing policy](CODE_SIGNING_POLICY.md): how Windows releases are built and verified. Windows installers are currently unsigned; updates are verified with OrcheDev's own minisign key.
 
 ## Contributing
 

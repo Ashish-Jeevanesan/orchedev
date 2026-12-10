@@ -2,6 +2,28 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **A welcome for new installs.** Four short steps introduce agents and terminals, tasks and delegation, approvals and Sleep Mode, and privacy. The privacy step replaces the old one-time notice: it still lists everything OrcheDev sends and changes on your computer, and (in the desktop app) lets you turn automatic update checks off. Skip takes you straight to the privacy step, so it's never missed.
+- **A guided tour.** After the welcome, highlights walk you through the workspace bar, terminal tabs, task list, inspector, Sleep Mode, Settings and the theme button. Use Next/Back or the arrow keys; Esc ends it. Parts of the window you've hidden are skipped, and your panel layout is left as it was.
+- **"What's new" after an update.** The first launch after an update shows the release notes for every version since the one you last used. Normal launches show nothing.
+- **Settings → "Welcome tour & release notes"** lets anyone, including existing users, start the guided demo on its own, replay the welcome steps followed by the demo, or read the latest release notes. The demo only shows you around and changes nothing.
+- **Long Gemini tasks hand off to a fresh session.** Each agent tab shows how full its context is (`ctx 45%`). When it gets large, OrcheDev asks the agent to write a short handoff, restarts it in a fresh session at the next quiet moment, and the task carries on there. If the agent never writes one, OrcheDev writes it from the task and the files changed. The task inspector shows the sessions and handoffs, with a View button.
+- **A fresh session for each task.** Settings → Agents sets, per CLI, whether a worker starts each task in a fresh session, every N tasks, or keeps going, plus the handoff threshold. Old Gemini chat history from finished sessions is cleaned up after the number of days you choose (7 by default).
+
+### Changed
+- **Code signing policy reflects current unsigned status.** Windows releases are documented as unsigned after the initial SignPath Foundation application was declined due to early project visibility. OrcheDev plans to reapply once qualifying community adoption is established. Auto-updates continue to be verified via OrcheDev's cryptographic signing key.
+
+### Fixed
+- **Sleep Mode switches Gemini to YOLO within a few minutes**, instead of waiting for the current task to finish (once, an hour). Until then, Gemini's prompts are answered the way Sleep Mode would. A command shown cut off with `…` is never approved automatically.
+- **A timed-out task stops cleanly.** The worker is told to stop and report what it changed, a late report still reaches you, and the task isn't worked on twice. Time spent waiting for you, for an answer or for a restart no longer counts toward the limit.
+- **Gemini no longer stops in the middle of a task** because OrcheDev's chat backup locked its session file. If a Gemini turn ends without reporting, OrcheDev notices and nudges it.
+- **Gemini relaunching itself or restarting for Sleep Mode no longer fails the task** it was working on; it continues in the same session, including a session you switched to with `/resume`.
+- **macOS: fixes for "the workbench server did not report ready in time".** The app now carries the permissions its bundled Node needs, and if the server stops while starting, the message says why and points to `desktop.log`.
+- **Sharp text in the Activity drawer**, on displays scaled to 125% or 150%.
+- **A leftover Gemini extension entry** from an earlier run is no longer mistaken for another running OrcheDev.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added
