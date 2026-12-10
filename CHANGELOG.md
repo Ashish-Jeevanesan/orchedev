@@ -2,6 +2,11 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **0.9.0 is now available.** Version 0.9.0 was never published, because a new macOS check in the release build failed. That check is fixed, and this release includes everything listed under 0.9.0 below: the welcome and guided tour, a fresh Gemini session per task with handoffs, the Sleep Mode, timeout and Gemini fixes, and the macOS start-up fix.
+
 ## [0.9.0] - 2026-12-10
 
 ### Added
