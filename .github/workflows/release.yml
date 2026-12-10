@@ -133,6 +133,7 @@ jobs:
             echo "::error::macOS app bundle not found in src-tauri/target/${{ matrix.target }}/release/bundle/macos/"
             exit 1
           fi
+          APP=$(cd "$APP" && pwd)  # absolute: require() treats a bare relative path as a package name
           echo "Found app bundle: $APP"
 
           # 2. Check JIT entitlement on bundled Node sidecar
