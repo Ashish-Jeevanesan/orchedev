@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-10
 
 ### Added
 - **A welcome for new installs.** Four short steps introduce agents and terminals, tasks and delegation, approvals and Sleep Mode, and privacy. The privacy step replaces the old one-time notice: it still lists everything OrcheDev sends and changes on your computer, and (in the desktop app) lets you turn automatic update checks off. Skip takes you straight to the privacy step, so it's never missed.
