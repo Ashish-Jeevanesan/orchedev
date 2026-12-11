@@ -323,18 +323,23 @@ function evaluateEditPrompt(region, context) {
   return { isPrompt: true, decision: 'ESCALATE', reason: 'no-matching-delegated-task', command: fileName };
 }
 
-function evaluateSkillActivationPrompt(promptText) {
+function evaluateSkillActivationPrompt(promptText, context) {
   if (containsUntrustedMarker(promptText)) {
     return { isPrompt: true, decision: 'ESCALATE', reason: 'untrusted-input-marker' };
   }
 
-  // Activating a skill means reading a file the user already installed on disk
-  // themselves (e.g. C:\Users\<user>\.agents\skills\<name>\SKILL.md) -- a local read,
-  // not a shell execution or a write -- so it's auto-approved categorically, the same
-  // way Claude Code itself doesn't ask per-use before loading a locally installed
-  // skill. Always answers "1. Allow once" (least standing privilege) rather than
-  // "Allow for this session", so each activation is re-evaluated fresh.
-  const skillName = extractSkillName(promptText);
+  // A workspace skill can shadow an approved user skill. Require an explicit
+  // source plus a fresh check of the entire installed tree and launch identity.
+  const skillName = extractSkillName(promptText) || /^Activate Skill: ([a-z0-9-]+)\b/.exec(promptText)?.[1];
+  // Gemini 0.72 prints the absolute directory after the resource summary.
+  // Never accept a path embedded in free-form description text.
+  const header = /^Activate Skill(?: "[a-z0-9-]+"|: [a-z0-9-]+)\r?\n(?:Location|Source):[ \t]*([^\r\n]+SKILL\.md)\r?$/m.exec(promptText);
+  const resources = [...promptText.matchAll(/Resources to be shared with the model:/gi)];
+  const folder = resources.length === 1 && /Showing up to \d+ items \(files \+ folders\)\.[^\r\n]*\r?\n[\s│]*?((?:\/|[A-Za-z]:\\)[^\r\n│]+[\\/])[ \t│]*\r?$/m.exec(promptText.slice(resources[0].index));
+  const source = resources.length ? (folder && folder[1] + 'SKILL.md') : header?.[1];
+  if (!skillName || !source || !context.trustedSkill?.(skillName, source)) {
+    return { isPrompt: true, decision: 'ESCALATE', reason: 'unverified-skill', command: skillName };
+  }
   return { isPrompt: true, decision: 'AUTO_APPROVE', reason: 'skill-activation', command: skillName };
 }
 
@@ -390,7 +395,7 @@ export function evaluate(promptText, context = {}) {
   }
   if (latest.type === 'skill') {
     if (!/Do you want to proceed\?/i.test(post) && !/Allow once/i.test(post)) return { isPrompt: false };
-    return evaluateSkillActivationPrompt(post);
+    return evaluateSkillActivationPrompt(post, context);
   }
   return { isPrompt: false };
 }

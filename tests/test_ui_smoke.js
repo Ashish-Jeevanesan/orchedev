@@ -148,18 +148,18 @@ async function main() {
     while (Date.now() < end) {
       state = await cdp.eval(`JSON.stringify({
         ready: document.readyState,
-        path: (document.getElementById('ws-path-display') || {}).textContent || '',
+        path: window.workbenchApp?.projectCwd || '',
         welcome: (() => { const el = document.getElementById('workspace-welcome-panel'); return !!el && getComputedStyle(el).display !== 'none'; })()
       })`);
       try { state = JSON.parse(state); } catch (e) { state = null; }
-      if (state && state.ready === 'complete' && state.welcome && !/Loading workspace/i.test(state.path)) break;
+      if (state && state.ready === 'complete' && state.welcome && Boolean(state.path)) break;
       await sleep(300);
     }
     await sleep(1000); // let late errors surface
 
     assert(state && state.ready === 'complete', 'page finished loading');
     assert(errors.length === 0, 'no uncaught exceptions or console errors while the app starts', errors.slice(0, 5).join('\n         '));
-    assert(state && !/Loading workspace/i.test(state.path), 'header got past "Loading workspace…"', `header: "${state && state.path}"`);
+    assert(state && Boolean(state.path), 'working folder initialized', `header: "${state && state.path}"`);
     assert(state && state.welcome, 'the workspace start panel is shown (blank start)');
 
     const waitFor = async (expr, ms = 10000) => {
@@ -167,6 +167,27 @@ async function main() {
       while (Date.now() < until) { if (await cdp.eval(expr)) return true; await sleep(200); }
       return false;
     };
+
+    assert(await cdp.eval(`!!document.querySelector('#btn-open-skills svg') && !!document.querySelector('#btn-browse-folder svg')`),
+      'Skills and Browse have icons');
+    assert(await cdp.eval(`(() => {
+      const app = window.workbenchApp;
+      const roots = app.allowedRoots;
+      const cwd = app.projectCwd;
+      try {
+        app.setWorkingFolderDisplay(cwd, [cwd, '/example/A & B']);
+        const select = document.getElementById('ws-quick-switch');
+        return select.value === cwd && select.options[1].text === 'A & B'
+          && document.getElementById('workspace-path').textContent === cwd;
+      } finally { app.setWorkingFolderDisplay(cwd, roots || []); }
+    })()`), 'Workspace picker keeps folder names separate from the current path');
+    await cdp.eval(`document.getElementById('btn-open-sessions').click()`);
+    assert(await waitFor(`document.getElementById('btn-sessions-filter-codex').offsetWidth > 0`),
+      'Codex filter is available even with no session history');
+    await cdp.eval(`document.getElementById('btn-sessions-filter-codex').click()`);
+    assert(await waitFor(`document.getElementById('sessions-list-container').textContent.includes('No Codex sessions')`, 15000),
+      'Codex history finishes loading with an empty folder');
+    await cdp.eval(`document.getElementById('btn-sessions-filter-all').click(); document.getElementById('btn-close-sessions').click()`);
 
     // Settings: the toggle keeps its state, and the integrations and privacy fields exist.
     await cdp.eval(`(() => { window.workbenchApp.openSettings(); return true; })()`);

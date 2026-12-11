@@ -1,6 +1,7 @@
 // D:\Ashish_P\AI-Tools\custom-OCT\server\server.js
 // Secure Local HTTP & WebSocket Server for Agent Workbench
 
+import { GlobalSkills } from './global_skills.js';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -179,6 +180,8 @@ export class WorkbenchServer {
       serverInstanceId: this.serverInstanceId,
       cliOverrides: this.cliOverrides
     });
+    this.globalSkills = new GlobalSkills(this);
+    this.terminalManager.globalSkills = this.globalSkills;
     this.cliSessionRegistry = new CliSessionRegistry({ cwd, homeDir: this.homeDir });
     this.sessionPairings = new SessionPairings({ cwd });
     this.transcriptMirror = new TranscriptMirror({ cwd, homeDir: this.homeDir });
@@ -736,6 +739,7 @@ export class WorkbenchServer {
         : [];
 
       const result = evaluateGeminiApprovalPrompt(snapshot, {
+        trustedSkill: (name, source) => this.globalSkills.trusted(terminalId, name, source),
         claimedDelegatedTasks,
         claimedClaudeDelegatedTasks: claimedDelegatedTasks,
         recentlyTimedOutTasks,
@@ -1802,6 +1806,10 @@ export class WorkbenchServer {
       return res.end(JSON.stringify({ error: 'Unauthorized: Invalid or missing X-Session-Token' }));
     }
 
+    if (pathname === '/api/skills' || pathname.startsWith('/api/skills/')) {
+      return this.globalSkills.handle(req, res, pathname.slice('/api/skills'.length));
+    }
+
     // 1. Session verification
     if (pathname === '/api/session/verify' && req.method === 'GET') {
       const activeWorkspace = this.activeWorkspaceId ? this.store.getWorkspace(this.activeWorkspaceId) : null;
@@ -1902,6 +1910,7 @@ export class WorkbenchServer {
           this.intercomService.addAllowedRoot(realResolved);
         }
         this.currentProjectCwd = realResolved;
+        this.cliSessionRegistry = new CliSessionRegistry({ cwd: realResolved, homeDir: this.homeDir });
         this.terminalManager.setProjectCwd(realResolved);
         this.coordinatorService.setProjectCwd(realResolved);
         this._scheduleWorkspaceAutoSave();
@@ -1937,6 +1946,7 @@ export class WorkbenchServer {
           this.intercomService.addAllowedRoot(realResolved);
         }
         this.currentProjectCwd = realResolved;
+        this.cliSessionRegistry = new CliSessionRegistry({ cwd: realResolved, homeDir: this.homeDir });
         this.terminalManager.setProjectCwd(realResolved);
         this.coordinatorService.setProjectCwd(realResolved);
         this._scheduleWorkspaceAutoSave();
@@ -2530,7 +2540,7 @@ export class WorkbenchServer {
             }
           }
 
-          await this.terminalManager.restartTerminal(targetId, { resumeSessionId: sessionId });
+          await this.terminalManager.restartTerminal(targetId, { resumeSessionId: sessionId, cwd: this.currentProjectCwd });
           this._recordSessionPairing();
 
           this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
@@ -3042,6 +3052,8 @@ export class WorkbenchServer {
         if (geminiRunning) {
           return this._json(res, 409, { ok: false, error: 'Stop every Gemini terminal first: they use the OrcheDev Gemini extension.' });
         }
+        this.globalSkills.reconcile(true);
+        this.broadcastEvent('skills_changed', {});
         const { removeIntegrations } = await import('./integrations_cleanup.js');
         const result = await removeIntegrations({
           homeDir: this.homeDir,
@@ -3973,6 +3985,7 @@ export class WorkbenchServer {
 
     // Set CWD across services
     this.currentProjectCwd = realRootDir;
+    this.cliSessionRegistry = new CliSessionRegistry({ cwd: realRootDir, homeDir: this.homeDir });
     this.terminalManager.setProjectCwd(realRootDir);
     if (this.coordinatorService) {
       this.coordinatorService.setProjectCwd(realRootDir);

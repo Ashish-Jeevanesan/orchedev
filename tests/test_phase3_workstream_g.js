@@ -53,7 +53,7 @@ async function runWorkstreamGTests() {
     const htmlContent = fs.readFileSync(path.join(PROJECT_ROOT, 'public', 'index.html'), 'utf8');
 
     // 1. Header controls
-    assert(htmlContent.includes('id="btn-copy-ws-path"'), 'One-click copy workspace button present in DOM');
+    assert(!/id="(btn-copy-ws-path|ws-path-display)"/.test(htmlContent), 'Workspace path and copy button removed');
     assert(htmlContent.includes('id="ws-quick-switch"'), 'Workspace quick-switch dropdown present in DOM');
     assert(htmlContent.includes('id="pill-approvals"'), 'Approvals alert badge present in DOM');
 

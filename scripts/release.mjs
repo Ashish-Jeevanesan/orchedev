@@ -36,6 +36,8 @@ const TEST_GATE = [
   // BUG-023: a syntax error in any browser module leaves the UI stuck on "Loading workspace…"
   'node tests/test_frontend_syntax.js',
   'node tests/test_ui_smoke.js',
+  'node --test tests/test_global_skills_backend.js',
+  'node tests/test_global_skills_ui.js',
   'node tests/test_installer_assets.js',
   'node tests/test_duration_format.js',
   'node tests/test_plug_and_play_terminals.js',
@@ -159,7 +161,7 @@ if (!skipTests) {
   console.log('\nRunning offline tests…');
   const beforeSnapshot = takeRealProfileSnapshot();
   for (const cmd of TEST_GATE) {
-    try { execSync(cmd, { stdio: 'pipe', timeout: 300000, env: { ...process.env, REQUIRE_BROWSER: '1' } }); console.log('  ✓ ' + cmd); }
+    try { execSync(cmd, { stdio: 'pipe', timeout: 300000, env: { ...process.env, REQUIRE_BROWSER: '1', REQUIRE_SKILLS_BACKEND: '1' } }); console.log('  ✓ ' + cmd); }
     catch (e) {
       console.error('  ✗ ' + cmd + '\n' + String(e.stdout || '').slice(-2000) + String(e.stderr || '').slice(-2000));
       console.error('Tests failed; nothing was changed. Fix them, or rerun with --skip-tests if the failure is environmental.');

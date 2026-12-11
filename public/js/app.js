@@ -9,6 +9,7 @@ import { dialogService } from './dialog_service.js';
 import { getIcon, initIcons } from './icons.js';
 import { LayoutController, openLayer, closeLayer } from './ui_motion.js';
 import { SessionsViewController } from './sessions_view.js';
+import { SkillsViewController } from './skills_view.js';
 import { UsageView } from './usage_view.js';
 import { WorkspacesViewController } from './workspaces_view.js';
 import { NotificationService } from './notification_service.js';
@@ -113,6 +114,16 @@ class WorkbenchApp {
     });
     this.sessionsView.init();
 
+    this.skillsView = new SkillsViewController({
+      token: this.token,
+      onToast: (msg, type) => this.activityView.toast(msg, type),
+      getTerminalName: (id) => {
+        const st = this.terminalView?.statuses?.[id];
+        return (st && (st.name || st.label)) || this.terminalView?.sessions?.[id]?.label || id;
+      }
+    });
+    this.skillsView.init();
+
     this.usageView = new UsageView();
     this.usageView.init();
 
@@ -187,6 +198,8 @@ class WorkbenchApp {
       }
       if (this._wsEverConnected) {
         this.refreshUsage();
+        // skills_changed events sent while disconnected were missed.
+        this.skillsView?.onReconnect();
       }
       this._wsEverConnected = true;
     };
@@ -247,6 +260,8 @@ class WorkbenchApp {
           }
         } else if (msg.type === 'dispatch_status') {
           this._applyQueueStatus(msg.payload);
+        } else if (msg.type === 'skills_changed') {
+          this.skillsView?.onSkillsChanged();
         } else if (msg.type === 'settings_changed') {
           this.settings = msg.payload;
           if (msg.payload?.keepAwake) this._updateKeepAwakeIndicator(msg.payload.keepAwake);
@@ -587,6 +602,17 @@ class WorkbenchApp {
           help: 'Pages open in your browser after you save.'
         },
         {
+          name: 'globalSkills',
+          label: 'Global skills',
+          type: 'select',
+          value: 'none',
+          options: [
+            { value: 'none', label: 'Skills for Claude, Gemini and Codex in every workspace' },
+            { value: 'open', label: 'Manage global skills' }
+          ],
+          help: 'Opens after you save. Also in the header: Skills.'
+        },
+        {
           name: 'onboardingHelp',
           label: 'Welcome Tour & Release Notes',
           type: 'select',
@@ -607,6 +633,7 @@ class WorkbenchApp {
       if (values.onboardingHelp === 'demo') this.startGuidedTour();
       else if (values.onboardingHelp === 'welcomeTour') this.startWelcomeFlow({ force: true, startTour: true });
       else if (values.onboardingHelp === 'whatsNew') this.showWhatsNew({ force: true });
+      else if (values.globalSkills === 'open') this.skillsView?.open();
     });
     if (values.desktopUpdates === 'check') {
       try {
@@ -930,28 +957,23 @@ class WorkbenchApp {
       this.allowedRoots = allowedRoots;
     }
 
-    const pathEl = document.getElementById('ws-path-display');
-    if (pathEl) {
-      pathEl.textContent = cwd;
-      pathEl.title = `Current Project Working Directory: ${cwd}`;
-    }
-
     if (this.taskView) {
       this.taskView.setProjectCwd(cwd);
     }
 
-    // Populate quick-switch dropdown if multiple authorized roots are available
+    const pathLabel = document.getElementById('workspace-path');
+    if (pathLabel) pathLabel.textContent = cwd || '';
     const switchEl = document.getElementById('ws-quick-switch');
-    if (switchEl && this.allowedRoots && this.allowedRoots.length > 1) {
-      switchEl.innerHTML = this.allowedRoots.map(root => {
-        const isSelected = root.toLowerCase() === cwd.toLowerCase() ? 'selected' : '';
-        const shortName = root.split(/[\\/]/).filter(Boolean).pop() || root;
-        return `<option value="${root}" ${isSelected}>${shortName} (${root})</option>`;
-      }).join('');
-      switchEl.style.display = 'inline-block';
-    } else if (switchEl) {
-      switchEl.style.display = 'none';
-    }
+    if (!switchEl) return;
+    const roots = [...new Set([...(this.allowedRoots || []), cwd].filter(Boolean))];
+    this.allowedRoots = roots;
+    const names = roots.map(root => root.split(/[\\/]/).filter(Boolean).pop() || root);
+    switchEl.replaceChildren(...roots.map((root, i) => {
+      const name = names[i];
+      const label = names.indexOf(name) === names.lastIndexOf(name) ? name : root;
+      return new Option(label, root, false, root === cwd);
+    }));
+    switchEl.style.display = roots.length > 1 ? 'block' : 'none';
   }
 
   async _verifySession() {
@@ -1014,26 +1036,6 @@ class WorkbenchApp {
   }
 
   _bindGlobalActions() {
-    // 1. One-Click Copy Working Folder Path
-    const copyPathBtn = document.getElementById('btn-copy-ws-path');
-    if (copyPathBtn) {
-      copyPathBtn.addEventListener('click', () => {
-        if (!this.projectCwd) return;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(this.projectCwd).then(() => {
-            copyPathBtn.classList.add('btn-copied');
-            copyPathBtn.innerHTML = getIcon('check', 13);
-            setTimeout(() => {
-              copyPathBtn.classList.remove('btn-copied');
-              copyPathBtn.innerHTML = getIcon('copy', 13);
-            }, 1500);
-          }).catch(err => {
-            this.activityView.toast(`Copy failed: ${err.message}`, 'error');
-          });
-        }
-      });
-    }
-
     // 2. Quick Switch Dropdown for Authorized Roots
     const switchEl = document.getElementById('ws-quick-switch');
     if (switchEl) {
@@ -1068,7 +1070,7 @@ class WorkbenchApp {
     if (browseBtn) {
       browseBtn.addEventListener('click', async () => {
         browseBtn.disabled = true;
-        browseBtn.textContent = 'Selecting...';
+        document.getElementById('browse-label').textContent = 'Selecting…';
         try {
           const res = await fetch('/api/workspace/browse', {
             method: 'POST',
@@ -1083,40 +1085,7 @@ class WorkbenchApp {
           this.activityView.toast(`Folder browse error: ${err.message}`, 'error');
         } finally {
           browseBtn.disabled = false;
-          browseBtn.textContent = 'Browse...';
-        }
-      });
-    }
-
-    // 4. Clickable path display for manual prompt entry
-    const pathEl = document.getElementById('ws-path-display');
-    if (pathEl) {
-      pathEl.style.cursor = 'pointer';
-      pathEl.addEventListener('click', async () => {
-        const manual = await dialogService.prompt({
-          title: 'Set Working Project Directory',
-          message: 'Enter absolute path to an accessible project workspace:',
-          placeholder: 'D:\\Projects\\MyApp',
-          defaultValue: this.projectCwd || '',
-          icon: 'folder'
-        });
-        if (manual && manual.trim()) {
-          try {
-            const res = await fetch('/api/workspace/select', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Session-Token': this.token
-              },
-              body: JSON.stringify({ path: manual.trim() })
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Failed to set directory');
-            this.setWorkingFolderDisplay(data.projectCwd);
-            this.activityView.toast(`Working folder set to: ${data.projectCwd}`, 'info');
-          } catch (e) {
-            this.activityView.toast(e.message, 'error');
-          }
+          document.getElementById('browse-label').textContent = 'Browse…';
         }
       });
     }

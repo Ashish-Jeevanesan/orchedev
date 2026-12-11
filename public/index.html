@@ -29,25 +29,23 @@
       <div class="app-logo">
         <img class="logo-icon" src="/img/orchedev-icon.svg" alt="" width="24" height="24">
         <span class="logo-title">OrcheDev</span>
-        <span class="logo-badge">Local</span>
       </div>
 
-      <div class="workspace-bar" role="group" aria-label="Working folder">
-        <span class="ws-label" id="ws-label-folder" title="Active project workspace">Working Folder:</span>
-        <span class="ws-path" id="ws-path-display" title="Click to enter a path">Loading workspace...</span>
-        <select id="ws-quick-switch" class="select-input select-xs" title="Switch between authorized workspace roots" aria-label="Switch workspace" style="display:none;"></select>
-        <button class="btn btn-xs btn-ghost" id="btn-copy-ws-path" title="Copy current workspace path to clipboard">Copy</button>
-        <button class="btn btn-xs btn-ghost" id="btn-browse-folder" title="Browse for a project folder">Browse...</button>
-      </div>
-
-      <div class="workspace-switcher-bar" id="workspace-switcher-bar" role="group" aria-label="Saved workspace">
-        <span class="ws-label" id="ws-label-name" title="Active saved workspace">Workspace:</span>
-        <span class="ws-active-name" id="ws-active-name-display" title="Active workspace name">None</span>
+      <button class="workspace-switcher-bar" id="workspace-switcher-bar" popovertarget="workspace-menu" title="Workspace and working folder">
+        <span class="ws-label" id="ws-label-folder" aria-hidden="true"></span>
+        <span class="ws-active-name" id="ws-active-name-display">None</span>
+      </button>
+      <div id="workspace-menu" popover>
+        <div class="workspace-bar" role="group" aria-label="Working folder">
+          <select id="ws-quick-switch" class="select-input select-xs" title="Switch between authorized workspace roots" aria-label="Switch workspace" style="display:none;"></select>
+          <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost" id="btn-browse-folder" title="Browse for a project folder"><span id="browse-icon" aria-hidden="true"></span><span id="browse-label">Browse…</span></button>
+          <span id="workspace-path" dir="auto"></span>
+        </div>
         <div class="ws-actions" id="ws-actions-group">
-          <button class="btn btn-xs btn-ghost" id="btn-ws-save" title="Save changes to active workspace" disabled>Save</button>
-          <button class="btn btn-xs btn-ghost" id="btn-ws-save-as" title="Save current state as a new workspace">Save As...</button>
-          <button class="btn btn-xs btn-ghost" id="btn-ws-switch" title="Switch to another saved workspace">Switch</button>
-          <button class="btn btn-xs btn-ghost btn-ws-close" id="btn-ws-close" title="Close current workspace and return to blank state" disabled>Close</button>
+          <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost" id="btn-ws-save" title="Save changes to active workspace" disabled>Save</button>
+          <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost" id="btn-ws-save-as" title="Save current state as a new workspace">Save As...</button>
+          <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost" id="btn-ws-switch" title="Switch to another saved workspace">Switch</button>
+          <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost btn-ws-close" id="btn-ws-close" title="Close current workspace and return to blank state" disabled>Close</button>
         </div>
       </div>
     </div>
@@ -72,7 +70,8 @@
         <span class="status-text">Connected</span>
       </div>
       <button class="icon-btn" id="btn-gemini-sleep-mode" aria-pressed="false" title="Sleep Mode is OFF. Turn it on for unattended work: Gemini approves everything (YOLO) while Sleep Mode is on."><span class="btn-icon" id="icon-sleep-mode"></span> <span id="sleep-mode-label">Sleep Mode: OFF</span></button>
-      <button class="icon-btn" id="btn-open-sessions" title="Browse and resume past Claude / Gemini CLI sessions" aria-label="Session history">Sessions</button>
+      <button class="icon-btn" id="btn-open-sessions" title="Browse and resume past Claude, Gemini and Codex CLI sessions" aria-label="Session history">Sessions</button>
+      <button class="icon-btn" id="btn-open-skills" title="Global skills for Claude, Gemini and Codex in every workspace" aria-label="Global skills">Skills</button>
       <button class="icon-btn" id="btn-theme-toggle" title="Theme: System (click to cycle)" aria-label="Appearance: System"></button>
       <button class="icon-btn btn-keep-awake" id="btn-keep-awake" title="Keeping your computer awake" aria-label="Keep awake indicator" style="display: none;"><span class="btn-icon" id="icon-keep-awake">&#9749;</span> <span class="keep-awake-label" id="label-keep-awake">Awake</span></button>
       <button class="icon-btn" id="btn-settings" title="Workbench settings" aria-label="Settings"></button>
@@ -339,7 +338,7 @@
           <button class="filter-btn active" data-agent="all" id="btn-sessions-filter-all">All</button>
           <button class="filter-btn" data-agent="claude" id="btn-sessions-filter-claude" title="Claude Code CLI sessions">Claude</button>
           <button class="filter-btn" data-agent="gemini" id="btn-sessions-filter-gemini" title="Gemini CLI sessions">Gemini</button>
-          <button class="filter-btn" data-agent="codex" id="btn-sessions-filter-codex" title="Codex sessions" style="display:none;">Codex</button>
+          <button class="filter-btn" data-agent="codex" id="btn-sessions-filter-codex" title="Codex CLI sessions">Codex</button>
         </div>
         <div class="sessions-list" id="sessions-list-container">
           <div class="empty-state">No past sessions recorded yet.</div>
@@ -347,6 +346,42 @@
       </div>
       <div class="modal-footer">
         <span class="modal-hint">Resuming restarts that terminal with the CLI's own <code>--resume</code>, bringing its full conversation history back.</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Global Skills (contract: docs/global-skills-api.md) -->
+  <div class="modal-backdrop" id="modal-skills" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="modal-skills-title">
+    <div class="modal-dialog modal-dialog-skills">
+      <div class="modal-header">
+        <div class="modal-title" id="modal-skills-title">
+          <span>Global Skills</span>
+        </div>
+        <button class="btn-close" id="btn-close-skills" title="Close (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="skills-scope" id="skills-scope-disclosure">
+          <strong>Global scope.</strong> Skills here apply to <strong>every workspace</strong> in this OrcheDev data folder, for Claude Code, Gemini CLI and Codex.
+          OrcheDev copies approved skills into each CLI's own skills folder, so those CLIs can also use them outside OrcheDev.
+          A skill's scripts can run with your user privileges: import only skills you trust, and review every version before you approve it.
+        </div>
+        <div class="skills-toolbar">
+          <button class="btn btn-xs btn-primary" id="btn-skills-import-folder" title="Import a folder that contains SKILL.md">Import folder…</button>
+          <button class="btn btn-xs btn-secondary" id="btn-skills-import-md" title="Import a single SKILL.md file">Import SKILL.md…</button>
+          <button class="btn btn-xs btn-secondary" id="btn-skills-import-archive" title="Import a .zip or .skill archive">Import ZIP / .skill…</button>
+          <span class="skills-toolbar-spacer"></span>
+          <button class="btn btn-xs btn-ghost" id="btn-skills-reconcile" title="Copy skills to the CLI folders again and recheck conflicts">Retry sync</button>
+          <button class="btn btn-xs btn-ghost" id="btn-skills-refresh" title="Reload the skills list">Refresh</button>
+          <input type="file" id="skills-input-folder" webkitdirectory directory multiple hidden>
+          <input type="file" id="skills-input-md" accept=".md,text/markdown" hidden>
+          <input type="file" id="skills-input-archive" accept=".zip,.skill,application/zip" hidden>
+        </div>
+        <div class="skills-body" id="skills-body">
+          <div class="empty-state">Loading skills…</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="modal-hint">Uploading never changes what agents use: a new version waits until you approve its exact hash. Terminals pick up changes after a restart you choose.</span>
       </div>
     </div>
   </div>

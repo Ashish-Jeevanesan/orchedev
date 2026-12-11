@@ -3977,3 +3977,25 @@ Not yet checked live:
 ### Tests run
 - With `ORCHEDEV_INSTANCE_ID` set (inherited from the app): **76 passed, 0 failed**, and `.workbench_tasks.json` byte-identical before and after.
 - Control: the unfixed `HEAD` in the same environment fails and hangs (above).
+
+## BUG-046: Gemini skill activation accepted an unverified skill
+
+The prompt evaluator approved every skill activation and Gemini's YOLO mode could skip the prompt entirely. A matching name alone gave no evidence that the files were the version the user reviewed.
+
+The generated policy now requests confirmation for activate_skill. The evaluator requires an explicit managed location, the approved tree hash, a matching ownership receipt and the current launch snapshot. Missing sources and edited files require human review. Sleep Mode launch fails if its policy cannot be written.
+
+Checked in temporary homes with real PTYs and fake Claude, Gemini and Codex processes, including full-screen redraw, resize, exit code 7, busy refusal and fresh idle restarts. The backend suite passed 8/8. Gemini prompt checks used representative activation text. Real CLI discovery probes are documented in docs/global-skills-api.md. Live model activation under YOLO remains unverified.
+
+## BUG-047: Sleep Mode resume assertions failed on a macOS temporary path
+
+The unchanged branch passed 177 of 180 Sleep Mode assertions. Cases 4.3 and 4.6 lost the expected session ID. The test passed a /var path while the PTY recorded the physical /private/var project root. The fixture now resolves the temporary directory before creating the project. Both the physical-path control and the updated test passed 180/180 with fake Gemini through real PTYs. The sandbox denied socket binding, so these runs used a temporary in-process HTTP transport. A separate run with normal loopback networking also passed 180/180 on the final code.
+
+## BUG-048: Session history could stay on Loading or show the previous folder
+
+The history view rendered while its loading flag was still set. Folder changes updated the terminal manager but left the session registry on its startup directory. Codex also stored the Current flag on cached rows and counted both the user event and its matching response item.
+
+Clear the loading flag before rendering and rebuild the registry on folder selection, browsing and workspace restore. Copy Codex rows before marking them current, prefer user events with response items as a fallback and sort by file modification time.
+
+Local verification on 2026-12-14 passed 33 assertions in test_sessions_and_timers.js before the sandbox blocked the REST listener, plus three history rendering checks and test_cli_session_registry.js. Codex CLI 0.177.4 accepted the generated resume arguments with --help. Its app server read and resumed an isolated rollout with the expected session ID and prompt (2/2). The UI smoke suite now checks the Codex empty state, workspace path and icons.
+
+Gemini completed all four suites with 203 passes and zero failures. Sessions and timers passed 47 checks, UI smoke passed 52, Global Skills UI passed 75 and Gemini session switching passed 29.

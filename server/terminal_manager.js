@@ -188,7 +188,7 @@ export function buildSpawnEnv({
     for (const k of Object.keys(spawnEnv)) {
       const upper = k.toUpperCase();
       if (upper === 'HOME' || upper === 'USERPROFILE' || upper === 'GEMINI_CLI_HOME' ||
-          upper === 'CLAUDE_CONFIG_DIR' || upper === 'TEMP' || upper === 'TMP') {
+          upper === 'CODEX_HOME' || upper === 'CLAUDE_CONFIG_DIR' || upper === 'TEMP' || upper === 'TMP') {
         delete spawnEnv[k];
       }
     }
@@ -196,6 +196,7 @@ export function buildSpawnEnv({
     spawnEnv.HOME = homeDir;
     spawnEnv.USERPROFILE = homeDir;
     spawnEnv.GEMINI_CLI_HOME = homeDir;
+    spawnEnv.CODEX_HOME = path.join(homeDir, '.codex');
     spawnEnv.CLAUDE_CONFIG_DIR = path.join(homeDir, '.claude');
 
     const isolatedTmp = tempDir || path.join(homeDir, 'tmp');
@@ -1459,6 +1460,7 @@ export class TerminalManager {
       args.push('--approval-mode', approvalMode);
       const policyPath = this._writeGeminiPolicy();
       if (policyPath) args.push('--policy', policyPath);
+      else if (approvalMode === 'yolo') throw new Error('Sleep Mode requires the Gemini guard policy');
       if (connected) {
         const serverName = this._geminiServerName(id);
         this._writeGeminiExtension(id, resolvedCwd);
@@ -1876,6 +1878,7 @@ export class TerminalManager {
       resumed: !!resumeSessionId
     });
 
+    const skillSignature = this.globalSkills?.launch(inst.integration);
     const ptyProcess = pty.spawn(config.file, config.args, {
       name: 'xterm-256color',
       cols: appliedCols,
@@ -1895,6 +1898,7 @@ export class TerminalManager {
       : null;
 
     const terminalRecord = {
+      skillSignature,
       id,
       instanceId,
       profileId: inst.profileId,
