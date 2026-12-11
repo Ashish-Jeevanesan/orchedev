@@ -29,7 +29,7 @@ The document has three parts:
 | Size of the Android app | About 5–8 MB (Kotlin, Jetpack Compose, no web view). |
 | Effort | About **5–7 weeks** of agent work with reviews (Part A6), plus live testing on a real phone. |
 | What we give up | No instant push notifications through Google (FCM needs a sender server, which is a relay; see A4.5). Alerts come from a foreground service that keeps a connection open while watching, or from a periodic check. Setup is also harder: the user needs Tailscale on both devices, with HTTPS turned on in the tailnet. |
-| Prerequisite on the work laptop | Installing Tailscale and joining a personal tailnet, and OrcheDev listening on the Tailscale interface, may be against Globus IT policy. **Get this cleared before building.** Development can use a personal machine. |
+| Assumed machine | A **personal laptop** (decided 2026-12-10), where Ashish can install Tailscale and open the listener. On a managed or work machine, check the IT policy before installing Tailscale. |
 
 ---
 
@@ -176,7 +176,7 @@ Error shape matches the desktop API: `{ error: "<code>", message }`, with no sta
 
 | Phase | Scope | Size |
 |---|---|---|
-| 0 | Confirm IT policy (Tailscale on the work laptop); create the Android signing key; assetlinks on orchedev.com; write the API contract (A3) | a few days |
+| 0 | Install Tailscale on the personal laptop and the phone, and enable MagicDNS and HTTPS; create the Android signing key; assetlinks on orchedev.com; write the API contract (A3) | a few days |
 | 1 | Server: mobile listener, Tailscale helper, pairing, WebAuthn, sessions (24 h), approvals list/approve/reject, events WebSocket, audit, Settings → Mobile UI | 2 weeks |
 | 2 | Android app: pairing, passkey, sign-in, approvals, status, foreground "Watch", WorkManager check, notifications with actions | 2–3 weeks |
 | 3 | Release: APK in GitHub releases, docs, privacy policy, live acceptance on a real phone | 1 week |
