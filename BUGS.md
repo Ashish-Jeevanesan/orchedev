@@ -3780,3 +3780,200 @@ Note: the design says `disconnectAgent` defaults to `'grace'`; Apollo's instruct
 - Real UI in headless Edge at device scale 1.25 (1638×963) and 1.5 (1280×800), scanning every visible element: collapsed, expanded and collapsed again, no element rests at a fractional transform; the drawer ends `is-docked` with height 34 px and no transform. Before the fix: `translateY(286px)` = 357.5 device px at 1.25 and a permanent `will-change`. (The only transform left is the drawer arrow's 180° flip, `matrix(-1,0,0,-1,0,0)`: whole pixels.)
 - Headless screenshots look the same before and after (no GPU compositing). **Still owed after the release:** the desktop app on the 125% panel and a 100% monitor, the drawer collapsed and expanded and after moving between monitors; on a Mac, the `os-mac` class and smoothing.
 
+---
+
+## BUG-044 (feature): Record prompts typed directly into an agent terminal, show them in the Activity feed, and mark them on the running task's timeline
+
+- **Status:** Open (requested by Ashish 2026-12-10). Wanted before the public launch.
+- **Severity:** Medium. Today the task timeline can be misleading.
+- **Component:**
+  - `server/agent_activity.js` and `server/hooks/agent_hook.mjs` (Claude `UserPromptSubmit`);
+  - `server/transcript_mirror.js` (Gemini chat file);
+  - `server/work_dispatcher.js` (what OrcheDev itself typed);
+  - `server/intercom_service.js` (task clock);
+  - `server/work_store.js` (schema);
+  - `public/js/activity_view.js`, `public/js/task_view.js`;
+  - Settings.
+
+### The problem
+- A task from the "New task" box is recorded: "User → Atlas", then "Atlas is working", and so on.
+- If Ashish then types into the Claude or Gemini terminal himself (to steer, correct, or start something else), **nothing is recorded**. It doesn't appear in the Activity feed, the task's timeline, or the navigator.
+- The task keeps showing "Atlas is working" while Atlas is actually doing something else, and the task's time limit keeps running against work the user asked for directly.
+
+### Behaviour
+1. **Detect direct prompts:**
+   - **Claude:** the `UserPromptSubmit` hook already reaches `POST /api/agent-events`. Forward the prompt text from the hook's JSON (`prompt`) as well as the event.
+   - **Gemini (and Codex later):** read new user messages from the chat file the mirror already follows (BUG-040's incremental reader, without locking it).
+   - **Tell them apart from OrcheDev's own input:** the dispatcher records a fingerprint (hash and time) of everything it types (tasks, nudges, stop notices, handoff and resume messages; BUG-035, BUG-036, BUG-040, BUG-041). A user message that matches a recent fingerprint is OrcheDev's, and isn't recorded again. Everything else is **direct**.
+   - Ignore empty submits and slash commands that only change the CLI (`/clear`, `/compress`, `/model`, `/resume`, etc.). Record those only as a short "You ran /compress" entry, with no text.
+2. **Activity feed:** a new entry type **"You → Apollo (direct)"** / **"You → Atlas (direct)"**, showing the first ~200 characters with a "Show all" control. It gets its own filter chip ("Direct") next to the existing ones.
+3. **Task timeline:** if the agent has a task `RUNNING` at that moment, add a **"You stepped in"** event to that task's timeline (`task_events`, type `USER_DIRECT_PROMPT`, actor `user`) with the prompt. The task's status shows **"You're steering"** until the agent's turn ends.
+4. **Clock:** setting "Pause a task's time limit while you're steering it", **on by default**. The clock pauses from the direct prompt until that turn ends (`CLOCK_PAUSED` reason `user_steering`), then resumes.
+5. **"Track as task":** each direct entry has a button that turns it into a normal recorded task for that agent (state `RUNNING`, actor `user`, created from the prompt). Nothing is turned into a task automatically.
+6. **Navigator:** the agent's entry shows "Direct prompt · 2 min ago" when the latest thing it's doing came from the user.
+
+### Work store
+- New table **`direct_prompts`** (migration plus `schema_version` bump):
+  - `id`, `terminal_id`, `agent`, `cli_session_id`, `ts`;
+  - `text` (capped at 16 KB, longer text truncated and marked), `kind` (`prompt` | `command`);
+  - `task_id` (the task running at the time, or null), `tracked_task_id` (set by "Track as task").
+- Every direct prompt during a task is also a `task_events` row (`USER_DIRECT_PROMPT`).
+
+### Privacy
+- Prompts can contain secrets: stored **locally only**, never sent anywhere, never written to `workbench.log` (the log line has the length only).
+- Removed by "Delete app data" and by uninstall (BUG-027).
+- Retention setting: keep direct prompts for N days, **30 by default**; `0` means don't store the text, only that a prompt happened.
+- Update `PRIVACY.md` and `website/privacy.html` (stored locally: "prompts you type directly into agent terminals").
+
+### Acceptance criteria
+**Detection**
+- AC1: a prompt typed into **Claude** by hand appears in Activity as "You → Apollo (direct)" within 2 s of pressing Enter, with the right text.
+- AC2: a prompt typed into **Gemini** by hand appears as "You → Atlas (direct)" within 5 s.
+- AC3: text OrcheDev types (a new task, a Sleep Mode nudge, a timeout stop notice, a handoff resume) **never** appears as a direct prompt. This holds when the user's prompt matches a task's text, as long as the user typed it more than 10 s after OrcheDev did.
+- AC4: `/clear`, `/compress`, `/model`, `/resume` appear only as "You ran /<command>" without text, and empty submits not at all.
+
+**Task timeline and clock**
+- AC5: with a task `RUNNING` on Atlas, a direct prompt adds "You stepped in" with the prompt to that task's timeline, and the task shows "You're steering".
+- AC6: with the setting on, the task clock is paused from the direct prompt until the turn ends, with `CLOCK_PAUSED`/`CLOCK_RESUMED` events. The time limit isn't consumed meanwhile. With the setting off, the clock keeps running.
+- AC7: a direct prompt when no task is running is recorded in Activity only, not attached to any task.
+
+**Track as task**
+- AC8: "Track as task" creates exactly one task for that agent, linked to the direct prompt (`tracked_task_id`). Clicking it again does nothing. The new task completes normally when the agent reports.
+
+**Persistence and privacy**
+- AC9: after restarting OrcheDev, the Activity feed and task timelines still show the direct prompts.
+- AC10: `workbench.log` contains no prompt text. "Delete app data" removes the direct prompts. With retention `0`, no text is stored.
+- AC11: entries older than the retention period are deleted at startup and once a day.
+
+**UI**
+- AC12: the "Direct" filter chip shows only direct entries. Long prompts are cut at ~200 characters with "Show all".
+
+### Tests
+- **`tests/test_direct_prompts.js`** (real `WorkbenchServer`, temp home, `tests/helpers/stub_cli.mjs`; no real AI CLI):
+  - Claude path: POST a `UserPromptSubmit` hook event with a prompt; assert a `direct_prompts` row, an Activity event, and (with a running task) the `USER_DIRECT_PROMPT` task event and paused clock (AC1, AC5, AC6, AC7).
+  - Gemini path: append a user message to a fake Gemini chat file the mirror follows; assert detection (AC2).
+  - Echo filter: have the dispatcher type a task, then the same text shows up as a user message in the chat file; assert it is **not** recorded. The same text typed by the "user" 15 s later **is** recorded (AC3).
+  - Slash commands and empty submits (AC4).
+  - "Track as task" creates one task, a second call is a no-op, and the report completes it (AC8).
+  - Restart the server on the same DB; entries are still there (AC9).
+  - Grep the test's `workbench.log` for the prompt text: no match. Retention `0` stores no text, and old rows are pruned (AC10, AC11).
+- **UI smoke** (`tests/test_ui_smoke.js`): a seeded direct prompt renders with the "Direct" chip, filtering works, and "Show all" expands (AC12).
+- **Migration test:** an existing DB without `direct_prompts` opens, gets the table, and its tasks are intact.
+- Add `test_direct_prompts.js` to `TEST_GATE` in `scripts/release.mjs`.
+
+### Live acceptance test (installed desktop app, record here)
+1. Start a task for Atlas from "New task". While it's running, type a correction straight into Atlas's terminal. Activity shows "You → Atlas (direct)". The task timeline shows "You stepped in", the task shows "You're steering", and the clock pauses, then resumes when Atlas's turn ends.
+2. With nothing running, type a question into Apollo. It appears in Activity only.
+3. Click "Track as task" on it, then let Apollo report. The task completes.
+4. Run `/compress` in Atlas. It appears as "You ran /compress", with no text.
+5. Restart OrcheDev; everything above is still there. `workbench.log` has no prompt text.
+
+### Implementation (Atlas)
+- **Module:** Added `server/direct_prompts.js` (`DirectPromptService`) owning direct prompt detection, echo filtering, user steering clock pauses, "Track as task", and retention pruning.
+- **Hook point:** Added `TerminalManager.onInjected` fired in `injectInput` after `\r` is written. Wired to `directPrompts.noteInjected`. User keystrokes are captured directly from the WebSocket input handler in `server.js` for slash commands.
+- **Claude & Gemini:**
+  - `server/hooks/agent_hook.mjs`: Forwards `prompt` (up to 16,384 chars) and `promptTruncated` on `UserPromptSubmit` events with empty stdout. `server.js` raised `/api/agent-events` body limit to 256 KB.
+  - `DirectPromptService._pollGeminiChats()`: Tails Gemini chat files every 2s using `fs.openSync('r')`, reading incremental chunks with `since = max(serviceStartTime, terminalStartTime)` to avoid replaying history.
+- **Echo filter:** Fingerprints stored per terminal for up to 10s. Direct prompts matching an injected fingerprint within 10s are skipped.
+- **Steering & Clock:** `task.steeringSince` set during active tasks. In `IntercomService._checkLifecycleTimeouts`, pauses execution clock with `pauseReason: 'user_steering'`, emitting `TASK_CLOCK_PAUSED` and `TASK_CLOCK_RESUMED`. Cleared when agent finishes turn or after 60s idle / 30m cap.
+- **Track as task:** `POST /api/direct-prompts/:id/track` creates tracked task directly in `RUNNING` state, atomically sets `tracked_task_id`, and enqueues `tracked_task_notice` in outbox.
+- **WorkStore Schema:** Upgraded to Schema v4 with `direct_prompts` table and prepared statements.
+- **Privacy & Retention:** Default 30-day retention; setting to 0 blanks prompt text. Never logs prompt text. Updated `PRIVACY.md` and `website/privacy.html`.
+- **UI:** Added "Direct" filter chip in activity feed, rendering prompt text with Show all / Show less toggle and "Track as task" button. Added "You're steering" badge and "You stepped in" timeline events in task inspector. Added settings in Settings dialog. Added direct input timestamp to tab tooltip.
+- **Tests run:**
+  - `tests/test_direct_prompts.js`: 66 passed, 0 failed (Checks 1–15).
+  - `tests/test_ui_smoke.js`: 47 passed, 0 failed (S8 AC12 check).
+  - All 7 design mutations verified to fail their target checks and restored.
+
+### Review (Apollo, 2026-12-10/11)
+Atlas's build (`CORR_1796912183295_bf6f71f0`) reported 66/0 and 7/7 mutations. Problems found and fixed by Apollo:
+- **The suite started the real Claude Code.** Check 5 attached to `claude` with no `cliOverrides`, so it typed `/compress now` and `/clear` into a real Claude session. Both terminals now run `tests/helpers/stub_cli.mjs`.
+- **The state machine was loosened for every task.** Atlas added `QUEUED_FOR_CLAIM -> RUNNING` to `ALLOWED_TRANSITIONS` because its tests jumped straight to RUNNING. Reverted. `createTrackedTask` now sets the same fields as `claimTask` and goes CLAIMED, then RUNNING; the tests take that path too.
+- **Command arguments were stored from the Claude hook.** The keystroke path kept only `/name`, but `recordPrompt` stored `'/model secret…'` in full when it came from `UserPromptSubmit`. Now only the name is stored, from every source.
+- **Retention didn't reach every copy of the text.** Retention 0 cleared `direct_prompts.text` but left the prompt in `task_events` and in the task's `stateHistory` (the timeline, kept in the task JSON). Added `IntercomService.redactDirectPromptHistory`; age pruning and retention 0 now redact all three.
+- **Steering didn't end correctly.**
+  - A prompt typed while the agent was already busy never saw an idle → working change, so steering ended after 60 s while the agent was still on it.
+  - During a task, a quiet Gemini is reported as "working (on task, quiet)" and never as idle, so steering would have run to the 30-min cap.
+  - Fix: `server.js` passes `getAgentState` (that fallback counts as idle), the 2 s timer polls the turn state, and the state at the prompt counts as the start.
+  - Steering restored from the store after a restart is now picked up again.
+- **"Track as task"** left `tracked_task_id` pointing at nothing when task creation threw. It is now cleared again (`WorkStore.clearDirectPromptTracked`).
+- **UI:**
+  - The tooltip said "Last input: direct prompt at 14:02"; it now says "Direct prompt · 2 min ago" (`formatAgo` in `task_time.js`), and only while the agent is working or idle.
+  - A change in `direct` alone now re-broadcasts the activity.
+  - `GET /api/direct-prompts` returns the terminal's name, so the feed says "You → Atlas" before the tabs load.
+  - The inline `onclick` in the timeline is now a listener.
+- **Two gaps in Apollo's design, found by the live check:**
+  - Claude's hook hands a long paste over as `<pasted_content id="…">…</pasted_content id="…">`. OrcheDev types everything as a paste, so its long messages (reports, task text) would have been recorded as the user's prompts. `recordPrompt` now unwraps the wrapper (`unwrapPastedContent`) before the echo filter and before storing.
+  - A short steered turn can start and end between two 2.5 s intercom ticks, so the clock was never paused. Now `IntercomService.beginSteeringPause` / `endSteeringPause` pause at the prompt and resume when steering ends.
+  - Both are written into design section 10.
+- **Tests:**
+  - Check 4 called `noteInjected()` by hand. New check 16 goes through `injectInput` and `dispatcher._inject`, and 16b covers the wrapped long paste.
+  - Check 5f wrote `'1\r'`, which could never be recorded anyway. It now writes a slash line through `write()`, with a positive control over the WebSocket.
+  - New checks: 5g (hook command arguments), 17a–c (turn end: busy agent, quiet Gemini, busy turn that ends before a poll), 18 (time limit not consumed, with a control that does time out), 9 (the agent's report completes the tracked task; a failed creation gives the prompt back), 10 (retention reaches events, timeline and the stored task JSON), 19 (migration from a v3 DB), 20 (the rows live in the work-store DB file the uninstaller removes), 21 (restart).
+  - `test_ui_smoke` S8: a non-direct entry so the filter check can fail, plus the "Track as task" button. `test_worker_sessions` A7 checks the exact `SCHEMA_VERSION` instead of `>= 3`.
+- **Atlas's departures, kept:** `test_work_queue.js` no longer passes the live app's `ORCHEDEV_INSTANCE_ID` to its bridges. That is a real isolation fix (see BUG-045).
+- GEMINI.md: 6 new design rules from this review.
+
+### Tests run (Apollo, 2026-12-10/11)
+- `test_direct_prompts`: **105 passed, 0 failed**.
+- Mutations on the real files (back up, mutate, run, restore, byte-compare), **14 of 14 caught**, all restored:
+  - (a) echo filter skipped → 4, 16;
+  - (b) Gemini read time instead of the record time → 3, 4;
+  - (c) hook command keeps arguments → 5g;
+  - (d) tick ignores steering → 7;
+  - (e) `tracked_task_id IS NULL` removed → 9;
+  - (f) text in the log line → 11;
+  - (g) Gemini `since` rule removed → 3;
+  - (h) `onInjected` not called in `injectInput` → 16;
+  - (i) start state ignored → 17c;
+  - (j) turn-state poll removed → 17b;
+  - (k) timeline not redacted → 10;
+  - (l) tracked link not cleared on failure → 9;
+  - (m) paste wrapper not removed → 16b;
+  - (n) no immediate pause → 18.
+- Full gate (`docs/handoff-tools/gate.mjs`, with `ORCHEDEV_INSTANCE_ID` unset; see BUG-045): **35 suites, 0 problems**, every profile snapshot clean. Included: `test_ui_smoke` 48, `test_plug_and_play_terminals` 76, `test_worker_sessions` 119, `test_work_queue` 52, `test_activity_usage` 50, `test_frontend_syntax` 121, `test_website_policy_links` 42, `test_gemini_sleep_mode` 181.
+
+### Live check (Apollo, 2026-12-10, real Claude Code 2.1)
+Server on a temp folder and temp DB (own `logs/workbench.log`); the real Claude Code ran in the repo folder (already trusted), driven over the terminal WebSocket like the UI. **13 of 13 passed:**
+- a typed prompt arrived from the real `UserPromptSubmit` hook **211 ms** after Enter, with no task (AC1, AC7);
+- `/cost` typed by hand → one row, `command`, `/cost` (AC4);
+- a short and a long (~1.4 KB) message typed by the dispatcher → **not** recorded (AC3);
+- a 1.5 KB bracketed paste by the user → recorded with the full text and without the wrapper;
+- during a RUNNING task, a typed correction:
+  - gave "You stepped in" with the text, steering, and `TASK_CLOCK_PAUSED`;
+  - steering ended at the real `Stop` hook, followed by `TASK_CLOCK_RESUMED` (AC5, AC6);
+- `workbench.log` has `DIRECT:PROMPT` lines and none of the prompt texts (AC10).
+
+Not yet checked live:
+- the real Gemini CLI (the chat-file reader was tested on a file with Gemini's real record shapes, through the stub);
+- the desktop-app steps 1–5 above, after the release.
+
+---
+
+## BUG-045: `test_plug_and_play_terminals.js` fails and hangs when run inside OrcheDev, and leaves queued tasks in the repo's `.workbench_tasks.json`
+
+- **Status:** Fixed in the working tree (Apollo, 2026-12-11). Found while verifying BUG-044.
+- **Severity:** Low (tests only), but it blocks the release gate when the gate runs from an OrcheDev terminal.
+- **Component:** `tests/test_plug_and_play_terminals.js` (`McpClient`).
+
+### What happens
+- Run from an agent terminal in OrcheDev, the suite fails `discover_peers exposes terminal labels` and `claude-2 claims the task`, then hangs until killed.
+- Each killed run leaves a `QUEUED_FOR_CLAIM` task for `claude-2` in the repo's `.workbench_tasks.json`. The suite restores that file in `finally`, which a killed run never reaches.
+- Every later run then fails `Unapproved task withheld from claude-2 inbox` (FIFO: "Claim 'CORR_…' first"), even with the cause removed.
+
+### Evidence
+- Gate run 2026-12-10 21:23: `FAIL node tests/test_plug_and_play_terminals.js | [FAIL] claude-2 claims the task`.
+- `HEAD` (`ee5693d`: v0.9.1 plus two docs-only commits) in a clean worktree: **76/0** with `ORCHEDEV_INSTANCE_ID` unset. With it set (inherited from the app), the same two failures and a hang (exit 124). So this predates BUG-044.
+- `.workbench_tasks.json` held 4 queued `claude-2` tasks named "Review utils/date-utils.js", one per killed run.
+
+### Root cause
+`McpClient.start()` spawned the bridge with `{ ...process.env }`. Inside OrcheDev that carries the live app's `ORCHEDEV_INSTANCE_ID`, so the bridge registered with the test server as an agent of a different OrcheDev instance. `TerminalManager` never passes that variable on (`terminal_manager.js:175`), but the test's own client did.
+
+### Fix
+- `McpClient.start()` removes any inherited `ORCHEDEV_INSTANCE_ID` (any case).
+- The clients are given the test server's own `serverInstanceId`. This is the same rule as `terminal_manager.js` and Atlas's change to `test_work_queue.js`.
+- Clean-up: removed the 4 leftover queued tasks from `.workbench_tasks.json`; a backup of the file is in the BUG-044 scratch folder.
+
+### Tests run
+- With `ORCHEDEV_INSTANCE_ID` set (inherited from the app): **76 passed, 0 failed**, and `.workbench_tasks.json` byte-identical before and after.
+- Control: the unfixed `HEAD` in the same environment fails and hangs (above).

@@ -413,6 +413,70 @@ async function main() {
       assert(bodyFontSmooth === 'antialiased', `S7: body font smoothing is 'antialiased' on macOS (got: "${bodyFontSmooth}")`);
     }
 
+    // S8: Direct prompt activity feed & Show all (AC12)
+    console.log('\n  --- S8: Direct prompt activity feed & Show all (AC12) ---');
+    const longPrompt = 'Direct prompt for UI smoke test. ' + 'X'.repeat(250);
+    server2.directPrompts.recordPrompt('claude', {
+      text: longPrompt,
+      at: Date.now(),
+      source: 'claude_hook'
+    });
+
+    await cdp.eval(`window.workbenchApp.activityView.toggleDrawer(true)`);
+    await sleep(400);
+
+    const hasDirectChip = await cdp.eval(`(() => {
+      const chip = document.querySelector('.filter-chip[data-sev="DIRECT"]');
+      return !!chip && chip.textContent.trim() === 'Direct';
+    })()`);
+    assert(hasDirectChip, "S8: 'Direct' filter chip exists in activity drawer");
+
+    // Apollo: a non-direct entry, so the filter check below can fail when the filter does nothing
+    await cdp.eval(`window.workbenchApp.activityView.logWorkbenchEvent({ eventId: 'S8_OTHER', eventType: 'TASK_CREATED', level: 'INFO', timestamp: Date.now(), summary: 'S8 other entry' })`);
+
+    await cdp.eval(`(() => {
+      const chip = document.querySelector('.filter-chip[data-sev="DIRECT"]');
+      if (chip) chip.click();
+    })()`);
+    await sleep(200);
+
+    const filterOk = await cdp.eval(`(() => {
+      const visible = [...document.querySelectorAll('.activity-entry')].filter(e => e.style.display !== 'none');
+      const other = [...document.querySelectorAll('.activity-entry')].find(e => (e.textContent || '').includes('S8 other entry'));
+      return visible.length > 0 && visible.every(e => e.dataset.category === 'DIRECT') && !!other && other.style.display === 'none';
+    })()`);
+    assert(filterOk, "S8: Clicking 'Direct' chip shows only direct entries and hides the other entry");
+
+    const hasTrack = await cdp.eval(`(() => {
+      const btn = document.querySelector('.activity-entry .track-task-btn');
+      return !!btn && btn.textContent.trim() === 'Track as task';
+    })()`);
+    assert(hasTrack, "S8 (Apollo): 'Track as task' is offered on a prompt made outside a task");
+
+    const initialTextLength = await cdp.eval(`(() => {
+      const snippet = document.querySelector('.activity-entry .prompt-text-content');
+      return snippet ? snippet.textContent.length : 0;
+    })()`);
+    assert(initialTextLength === 200, `S8: Direct prompt text snippet initially truncated to 200 chars (got ${initialTextLength})`);
+
+    const hasShowAll = await cdp.eval(`(() => {
+      const btn = document.querySelector('.activity-entry .btn-show-all');
+      return !!btn && btn.textContent.trim() === 'Show all';
+    })()`);
+    assert(hasShowAll, "S8: 'Show all' button is present on prompt entry");
+
+    await cdp.eval(`(() => {
+      const btn = document.querySelector('.activity-entry .btn-show-all');
+      if (btn) btn.click();
+    })()`);
+    await sleep(100);
+
+    const expandedTextLength = await cdp.eval(`(() => {
+      const snippet = document.querySelector('.activity-entry .prompt-text-content');
+      return snippet ? snippet.textContent.length : 0;
+    })()`);
+    assert(expandedTextLength === longPrompt.length, `S8: Clicking 'Show all' expands prompt to full text (length ${expandedTextLength})`);
+
     await server2.shutdown();
   } catch (e) {
     assert(false, `UI smoke run completed`, e.message);

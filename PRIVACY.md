@@ -22,7 +22,7 @@ OrcheDev starts the command-line tools you choose, such as Claude Code, Gemini C
 
 All of this stays on your computer:
 
-- **`~/OrcheDev`** (`%USERPROFILE%\OrcheDev` on Windows), or the folder in `ORCHEDEV_HOME`: the work-queue database (tasks, their history and reports), saved workspaces, terminal profiles, settings and logs.
+- **`~/OrcheDev`** (`%USERPROFILE%\OrcheDev` on Windows), or the folder in `ORCHEDEV_HOME`: the work-queue database (tasks, their history and reports, and prompts you type directly into agent terminals in the `direct_prompts` table, kept for 30 days by default; you can change this retention or turn off keeping their text in **Settings**), saved workspaces, terminal profiles, settings and logs. OrcheDev never sends these prompts anywhere and never writes them to its log files.
 - **In each project folder you open:** a `.workbench_cli_sessions` folder with copies of that project's Claude and Gemini conversations, so you can see and resume them from **Sessions**.
 - **Temporary files** in your system temp folder: per-terminal configuration for Claude Code (including the per-session workbench token) and OrcheDev's safety-rules file for Gemini. They are replaced each run.
 

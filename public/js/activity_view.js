@@ -156,8 +156,11 @@ export class ActivityViewController {
   }
 
   _classifyEventCategory(evt) {
-    const level = (evt.level || 'INFO').toUpperCase();
     const type = (evt.eventType || '').toUpperCase();
+    if (type === 'USER_DIRECT_PROMPT') {
+      return 'DIRECT';
+    }
+    const level = (evt.level || 'INFO').toUpperCase();
 
     if (level === 'ERROR' || type.includes('FAIL') || type.includes('ERROR')) {
       return 'ERRORS';
@@ -237,8 +240,16 @@ export class ActivityViewController {
     entry.dataset.level = level;
 
     let corrHtml = '';
+    const dp = evt.details?.directPrompt || null;
     if (corrId) {
       corrHtml = `<button class="activity-corr-chip" data-corr="${this._escape(corrId)}" title="Click to view task details">[${this._escape(corrId)}]</button>`;
+    } else if (dp) {
+      const activeTaskId = dp.task_id || dp.tracked_task_id;
+      if (activeTaskId) {
+        corrHtml = `<button class="activity-corr-chip" data-corr="${this._escape(activeTaskId)}" title="Click to view task details">[${this._escape(activeTaskId)}]</button>`;
+      } else if (dp.kind === 'prompt') {
+        corrHtml = `<button class="btn btn-xs btn-ghost track-task-btn" data-dp-id="${dp.id}">Track as task</button>`;
+      }
     }
 
     entry.innerHTML = `
@@ -248,6 +259,73 @@ export class ActivityViewController {
       ${corrHtml}
       <span class="activity-summary">${this._escape(summary)}</span>
     `;
+
+    if (dp && dp.kind === 'prompt') {
+      const block = document.createElement('div');
+      block.className = 'activity-prompt-text';
+      if (dp.text === null) {
+        block.textContent = '(text not kept)';
+      } else {
+        const full = String(dp.text || '');
+        if (full.length <= 200) {
+          block.textContent = full;
+        } else {
+          const textSpan = document.createElement('span');
+          textSpan.className = 'prompt-text-content';
+          textSpan.textContent = full.slice(0, 200);
+          const toggleBtn = document.createElement('button');
+          toggleBtn.className = 'btn btn-xs btn-ghost btn-show-all';
+          toggleBtn.textContent = 'Show all';
+          let expanded = false;
+          toggleBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            expanded = !expanded;
+            textSpan.textContent = expanded ? full : full.slice(0, 200);
+            toggleBtn.textContent = expanded ? 'Show less' : 'Show all';
+          });
+          block.appendChild(textSpan);
+          block.appendChild(toggleBtn);
+        }
+      }
+      entry.appendChild(block);
+    }
+
+    const trackBtn = entry.querySelector('.track-task-btn');
+    if (trackBtn && dp) {
+      trackBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        trackBtn.disabled = true;
+        try {
+          const res = await fetch(`/api/direct-prompts/${dp.id}/track`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Session-Token': this.token || (window.workbenchApp?.token || '')
+            }
+          });
+          const data = await res.json();
+          if (res.status === 200 && data.task?.correlationId) {
+            const taskId = data.task.correlationId;
+            dp.tracked_task_id = taskId;
+            const chip = document.createElement('button');
+            chip.className = 'activity-corr-chip';
+            chip.dataset.corr = taskId;
+            chip.title = 'Click to view task details';
+            chip.textContent = `[${taskId}]`;
+            trackBtn.replaceWith(chip);
+          } else if (res.status === 409) {
+            trackBtn.disabled = false;
+            this.toast(data.error || 'ERR_WORKER_BUSY', 'error');
+          } else {
+            trackBtn.disabled = false;
+            this.toast(data.error || 'Failed to track task', 'error');
+          }
+        } catch (err) {
+          trackBtn.disabled = false;
+          this.toast(err.message, 'error');
+        }
+      });
+    }
 
     // Filter visibility check
     if (this.currentCategory !== 'ALL') {
@@ -324,6 +402,35 @@ export class ActivityViewController {
       clearTimeout(timer);
       timer = setTimeout(dismiss, 2000);
     });
+  }
+
+  async loadDirectPrompts(token = null) {
+    if (token) this.token = token;
+    try {
+      const res = await fetch('/api/direct-prompts?limit=200', {
+        headers: { 'X-Session-Token': this.token || (window.workbenchApp?.token || '') }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.items)) {
+        for (const dp of data.items) {
+          const termName = dp.name || dp.terminal_id;
+          const summary = dp.kind === 'command'
+            ? `You ran ${dp.text}`
+            : `You → ${termName} (direct)`;
+          this.logWorkbenchEvent({
+            eventId: 'DP_' + dp.id,
+            eventType: 'USER_DIRECT_PROMPT',
+            agentId: 'user',
+            timestamp: dp.ts,
+            summary,
+            details: { directPrompt: dp }
+          });
+        }
+      }
+    } catch (e) {
+      console.warn('Failed to load direct prompts on startup:', e);
+    }
   }
 
   _escape(str) {

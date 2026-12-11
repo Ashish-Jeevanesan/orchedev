@@ -50,10 +50,17 @@ class McpClient {
   }
 
   async start() {
+    // BUG-045: run inside OrcheDev, this process inherits the live app's ORCHEDEV_INSTANCE_ID.
+    // A bridge carrying it registers as the live app's agent, so the test server's checks fail
+    // and the suite hangs. Never pass it on; the caller gives the test server's own id.
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) {
+      if (k.toUpperCase() === 'ORCHEDEV_INSTANCE_ID') delete env[k];
+    }
     this.child = spawn(process.execPath, [BRIDGE_SCRIPT, ...this.args], {
       cwd: PROJECT_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...this.env }
+      env: { ...env, ...this.env }
     });
     this.child.stderr.on('data', () => {});
     this.child.stdout.on('data', (chunk) => {
@@ -389,9 +396,10 @@ async function run() {
     console.log('\n[Part 5] Generic MCP roles & claude -> claude-2 delegation');
     // ──────────────────────────────────────────────────────────────────────
     const common = ['--port', String(port), '--token', sessionToken, '--cwd', PROJECT_ROOT];
-    const primaryClaude = new McpClient(['--agent', 'claude', ...common]);
-    const secondClaude = new McpClient(['--agent', 'claude-2', ...common]);
-    const primaryGemini = new McpClient(['--agent', 'gemini', ...common]);
+    const ownInstance = server.serverInstanceId ? { ORCHEDEV_INSTANCE_ID: server.serverInstanceId } : {};
+    const primaryClaude = new McpClient(['--agent', 'claude', ...common], ownInstance);
+    const secondClaude = new McpClient(['--agent', 'claude-2', ...common], ownInstance);
+    const primaryGemini = new McpClient(['--agent', 'gemini', ...common], ownInstance);
     clients.push(primaryClaude, secondClaude, primaryGemini);
     await primaryClaude.start();
     await secondClaude.start();
@@ -445,7 +453,7 @@ async function run() {
     await api('POST', '/api/terminals/claude-2/terminate');
     const peersAfter = (await api('GET', '/api/intercom/peers')).data;
     assert(peersAfter.find(p => p.agentId === 'claude-2').status === 'OFFLINE', 'Terminating a terminal marks its MCP peer OFFLINE');
-    const replacement = new McpClient(['--agent', 'claude-2', ...common]);
+    const replacement = new McpClient(['--agent', 'claude-2', ...common], ownInstance);
     clients.push(replacement);
     await replacement.start();
     await sleep(300);

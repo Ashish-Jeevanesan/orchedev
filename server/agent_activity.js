@@ -24,11 +24,13 @@ const HOOK_STALE_MS = 10 * 60 * 1000;
 const HOOK_WORKING_QUIET_MS = 45 * 1000;
 
 export class AgentActivity {
-  constructor({ terminalManager, intercom, broadcast = null, extraWaiting = null, now = () => Date.now() }) {
+  constructor({ terminalManager, intercom, broadcast = null, extraWaiting = null, directPrompts = null, onStateChange = null, now = () => Date.now() }) {
     this.terminals = terminalManager;
     this.intercom = intercom;
     this.broadcast = broadcast;
     this.extraWaiting = extraWaiting; // (id) => reason string | null
+    this.directPrompts = directPrompts;
+    this.onStateChange = onStateChange; // (id, prevState, nextState) => void
     this.now = now;
     this.hooks = new Map(); // id -> { state, reason, at }
     this.last = new Map();  // id -> computed snapshot (for change detection)
@@ -112,26 +114,36 @@ export class AgentActivity {
     const recentOutput = act.lastOutputAt && now - act.lastOutputAt < OUTPUT_WORKING_MS
       && (act.lastOutputAt - (act.lastUserInputAt || 0)) > ECHO_WINDOW_MS;
 
+    let res;
     const hook = this._liveHook(id);
     if (hook) {
       // Hooks are authoritative, except that typing after a question means you answered it
       if (hook.state === 'waiting' && act.lastUserInputAt > hook.at && recentOutput) {
-        return { state: 'working', reason: `Working${onTask}`, task: task?.correlationId || null, source: 'hook' };
+        res = { state: 'working', reason: `Working${onTask}`, task: task?.correlationId || null, source: 'hook' };
+      } else {
+        res = { state: hook.state, reason: hook.state === 'working' ? `${hook.reason}${onTask}` : hook.reason, task: task?.correlationId || null, source: 'hook' };
       }
-      return { state: hook.state, reason: hook.state === 'working' ? `${hook.reason}${onTask}` : hook.reason, task: task?.correlationId || null, source: 'hook' };
+    } else if (recentOutput) {
+      res = { state: 'working', reason: `Working${onTask}`, task: task?.correlationId || null, source: 'screen' };
+    } else {
+      const tail = this.terminals.getScreenTail(id, SCREEN_TAIL_CHARS);
+      if (PROMPT_GUARD.test(tail)) {
+        res = { state: 'waiting', reason: 'Waiting for your answer to a prompt in the terminal', task: task?.correlationId || null, source: 'screen' };
+      } else if (task) {
+        res = { state: 'working', reason: `On task ${task.correlationId} (quiet)`, task: task.correlationId, source: 'task' };
+      } else {
+        res = { state: 'idle', reason: 'Idle', source: 'screen' };
+      }
     }
 
-    if (recentOutput) {
-      return { state: 'working', reason: `Working${onTask}`, task: task?.correlationId || null, source: 'screen' };
+    if (this.directPrompts) {
+      const ld = this.directPrompts.lastDirect(id);
+      const lastInj = this.directPrompts.lastInjectedAt ? this.directPrompts.lastInjectedAt(id) : 0;
+      if (ld && ld.at > lastInj && (now - ld.at) < 30 * 60 * 1000) {
+        res.direct = { at: ld.at, kind: ld.kind };
+      }
     }
-    const tail = this.terminals.getScreenTail(id, SCREEN_TAIL_CHARS);
-    if (PROMPT_GUARD.test(tail)) {
-      return { state: 'waiting', reason: 'Waiting for your answer to a prompt in the terminal', task: task?.correlationId || null, source: 'screen' };
-    }
-    if (task) {
-      return { state: 'working', reason: `On task ${task.correlationId} (quiet)`, task: task.correlationId, source: 'task' };
-    }
-    return { state: 'idle', reason: 'Idle', source: 'screen' };
+    return res;
   }
 
   snapshot() {
@@ -147,9 +159,13 @@ export class AgentActivity {
     let changed = false;
     for (const [id, s] of Object.entries(snap)) {
       const prev = this.last.get(id);
-      if (!prev || prev.state !== s.state || prev.reason !== s.reason) {
+      if (!prev || prev.state !== s.state || prev.reason !== s.reason || (prev.direct?.at || 0) !== (s.direct?.at || 0)) {
         changed = true;
+        const prevState = prev ? prev.state : null;
         this.last.set(id, { ...s, since: prev && prev.state === s.state ? prev.since : this.now() });
+        if (prevState !== s.state && this.onStateChange) {
+          try { this.onStateChange(id, prevState, s.state); } catch (e) {}
+        }
       }
       snap[id] = this.last.get(id);
     }

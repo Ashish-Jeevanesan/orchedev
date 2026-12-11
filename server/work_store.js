@@ -23,7 +23,7 @@ process.emitWarning = function (warning, ...args) {
 const { DatabaseSync } = await import('node:sqlite');
 process.emitWarning = originalEmitWarning;
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (
@@ -117,6 +117,21 @@ const SCHEMA = `
     context_tokens     INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_handoff_task ON task_handoffs (task_id, id);
+  CREATE TABLE IF NOT EXISTS direct_prompts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    terminal_id     TEXT NOT NULL,
+    agent           TEXT NOT NULL,
+    cli_session_id  TEXT,
+    ts              INTEGER NOT NULL,
+    kind            TEXT NOT NULL,
+    text            TEXT,
+    chars           INTEGER NOT NULL,
+    truncated       INTEGER NOT NULL DEFAULT 0,
+    source          TEXT NOT NULL,
+    task_id         TEXT,
+    tracked_task_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_direct_ts ON direct_prompts (ts);
 `;
 
 export class WorkStore {
@@ -169,6 +184,24 @@ export class WorkStore {
             last_opened_at INTEGER
           );
           CREATE INDEX IF NOT EXISTS idx_workspaces_name ON workspaces (name);
+        `);
+        // BUG-044: direct prompts table for recording user steering & prompts
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS direct_prompts (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            terminal_id     TEXT NOT NULL,
+            agent           TEXT NOT NULL,
+            cli_session_id  TEXT,
+            ts              INTEGER NOT NULL,
+            kind            TEXT NOT NULL,
+            text            TEXT,
+            chars           INTEGER NOT NULL,
+            truncated       INTEGER NOT NULL DEFAULT 0,
+            source          TEXT NOT NULL,
+            task_id         TEXT,
+            tracked_task_id TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_direct_ts ON direct_prompts (ts);
         `);
 
         // Integrity probe so a damaged file is detected at boot, not mid-task
@@ -280,7 +313,36 @@ export class WorkStore {
       listTerminals: db.prepare('SELECT id, profile_id AS profileId, label, created_at AS createdAt, auto_pickup AS autoPickup FROM terminals ORDER BY created_at'),
       getSetting: db.prepare('SELECT value FROM settings WHERE key = ?'),
       setSetting: db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
-      deleteSetting: db.prepare('DELETE FROM settings WHERE key = ?')
+      deleteSetting: db.prepare('DELETE FROM settings WHERE key = ?'),
+      addDirectPrompt: db.prepare(`
+        INSERT INTO direct_prompts (terminal_id, agent, cli_session_id, ts, kind, text, chars, truncated, source, task_id, tracked_task_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      getDirectPrompt: db.prepare(`
+        SELECT id, terminal_id, agent, cli_session_id, ts, kind, text, chars, truncated, source, task_id, tracked_task_id
+        FROM direct_prompts WHERE id = ?
+      `),
+      listDirectPrompts: db.prepare(`
+        SELECT * FROM (
+          SELECT id, terminal_id, agent, cli_session_id, ts, kind, text, chars, truncated, source, task_id, tracked_task_id
+          FROM direct_prompts WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT ?
+        ) ORDER BY ts ASC, id ASC
+      `),
+      clearDirectPromptTracked: db.prepare(`
+        UPDATE direct_prompts SET tracked_task_id = NULL WHERE id = ? AND tracked_task_id = ?
+      `),
+      setDirectPromptTracked: db.prepare(`
+        UPDATE direct_prompts SET tracked_task_id = ? WHERE id = ? AND tracked_task_id IS NULL
+      `),
+      pruneDirectPrompts: db.prepare(`
+        DELETE FROM direct_prompts WHERE ts < ?
+      `),
+      clearDirectPromptText: db.prepare(`
+        UPDATE direct_prompts SET text = NULL WHERE text IS NOT NULL
+      `),
+      redactDirectPromptEvents: db.prepare(`
+        UPDATE task_events SET summary = ? WHERE type = 'USER_DIRECT_PROMPT' AND ts < ?
+      `)
     };
   }
 
@@ -656,6 +718,77 @@ export class WorkStore {
       FROM task_handoffs WHERE task_id = ? ORDER BY id ASC
     `).all(taskId);
     return rows;
+  }
+
+  // ── Direct Prompts (BUG-044) ───────────────────────────────────────────────
+
+  addDirectPrompt({
+    terminal_id,
+    agent,
+    cli_session_id = null,
+    ts,
+    kind,
+    text = null,
+    chars = 0,
+    truncated = 0,
+    source,
+    task_id = null,
+    tracked_task_id = null
+  }) {
+    const res = this.stmts.addDirectPrompt.run(
+      terminal_id,
+      agent,
+      cli_session_id,
+      ts,
+      kind,
+      text,
+      chars,
+      truncated ? 1 : 0,
+      source,
+      task_id,
+      tracked_task_id
+    );
+    return Number(res.lastInsertRowid);
+  }
+
+  getDirectPrompt(id) {
+    if (!id) return null;
+    const r = this.stmts.getDirectPrompt.get(Number(id));
+    if (!r) return null;
+    return { ...r };
+  }
+
+  listDirectPrompts({ limit = 200, sinceTs = 0 } = {}) {
+    const lim = Math.max(1, Number(limit) || 200);
+    const since = Number(sinceTs) || 0;
+    return this.stmts.listDirectPrompts.all(since, lim).map(r => ({ ...r }));
+  }
+
+  setDirectPromptTracked(id, taskId) {
+    if (!id || !taskId) return false;
+    const res = this.stmts.setDirectPromptTracked.run(taskId, Number(id));
+    return res.changes > 0;
+  }
+
+  /** Undo setDirectPromptTracked when the task could not be created (only if it still points at that task). */
+  clearDirectPromptTracked(id, taskId) {
+    if (!id || !taskId) return false;
+    return this.stmts.clearDirectPromptTracked.run(Number(id), taskId).changes > 0;
+  }
+
+  pruneDirectPrompts(beforeTs) {
+    const res = this.stmts.pruneDirectPrompts.run(Number(beforeTs));
+    return res.changes;
+  }
+
+  clearDirectPromptText() {
+    const res = this.stmts.clearDirectPromptText.run();
+    return res.changes;
+  }
+
+  redactDirectPromptEvents(beforeTs, summary) {
+    const res = this.stmts.redactDirectPromptEvents.run(summary, Number(beforeTs));
+    return res.changes;
   }
 
   close() {

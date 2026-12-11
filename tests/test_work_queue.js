@@ -60,14 +60,19 @@ setInterval(() => {}, 1 << 30);
 `;
 
 class McpClient {
-  constructor(args) {
+  constructor(args, env = {}) {
     this.args = args;
+    this.env = env;
     this.msgId = 1;
     this.pending = new Map();
     this.buffer = '';
   }
   async start() {
-    this.child = spawn(process.execPath, [BRIDGE_SCRIPT, ...this.args], { cwd: PROJECT_ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+    const env = { ...process.env, ...this.env };
+    delete env.ORCHEDEV_INSTANCE_ID;
+    delete env.orchedev_instance_id;
+    if (this.env.ORCHEDEV_INSTANCE_ID) env.ORCHEDEV_INSTANCE_ID = this.env.ORCHEDEV_INSTANCE_ID;
+    this.child = spawn(process.execPath, [BRIDGE_SCRIPT, ...this.args], { cwd: PROJECT_ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child.stderr.on('data', () => {});
     this.child.stdout.on('data', (chunk) => {
       this.buffer += chunk.toString();
@@ -242,8 +247,8 @@ async function partTwoDispatcher(tmpRoot) {
     await waitFor(() => parentTerm.output.includes('READY') && workerTerm.output.includes('READY'), 10000);
 
     const common = ['--port', String(port), '--token', sessionToken, '--cwd', PROJECT_ROOT];
-    const parentMcp = new McpClient(['--agent', parent.id, ...common]);
-    const workerMcp = new McpClient(['--agent', worker.id, ...common]);
+    const parentMcp = new McpClient(['--agent', parent.id, ...common], { ORCHEDEV_INSTANCE_ID: server.serverInstanceId });
+    const workerMcp = new McpClient(['--agent', worker.id, ...common], { ORCHEDEV_INSTANCE_ID: server.serverInstanceId });
     clients.push(parentMcp, workerMcp);
     await parentMcp.start();
     await workerMcp.start();

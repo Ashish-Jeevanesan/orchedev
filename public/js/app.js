@@ -76,6 +76,7 @@ class WorkbenchApp {
     initIcons();
 
     this.activityView = new ActivityViewController();
+    this.activityView.loadDirectPrompts(this.token);
 
     this.taskView = new TaskViewController({
       token: this.token,
@@ -359,6 +360,17 @@ class WorkbenchApp {
             : 'Tasks you create in the New Task box always show the approval sheet.'
         },
         {
+          name: 'pauseClockWhileSteering',
+          label: "Pause a task's time limit while you're steering it",
+          type: 'select',
+          value: s.pauseClockWhileSteering !== false ? 'on' : 'off',
+          options: [
+            { value: 'on', label: 'On (recommended)' },
+            { value: 'off', label: 'Off' }
+          ],
+          help: "Pauses the execution timeout while you are typing or giving direct commands to the agent."
+        },
+        {
           name: 'keepAwake',
           label: 'Keep the computer awake while agents are working',
           type: 'select',
@@ -551,6 +563,15 @@ class WorkbenchApp {
           help: 'Cleans the Gemini extension (~/.gemini/extensions/orchedev-workbench) and temporary session files. Re-created automatically when terminals start.'
         },
         {
+          name: 'directPromptRetentionDays',
+          label: 'Direct prompt retention',
+          type: 'number',
+          value: String(s.directPromptRetentionDays ?? 30),
+          min: 0,
+          max: 365,
+          help: "days (0 = don't store prompt text)"
+        },
+        {
           name: 'privacy',
           label: 'Privacy',
           type: 'select',
@@ -658,7 +679,9 @@ class WorkbenchApp {
           ...(values.sessionEveryN !== undefined ? { sessionEveryN: Number(values.sessionEveryN) } : {}),
           ...(values.keepRetiredSessionDays !== undefined ? { keepRetiredSessionDays: Number(values.keepRetiredSessionDays) } : {}),
           ...(values.handoffThresholdPct !== undefined ? { handoffThresholdPct: Number(values.handoffThresholdPct) } : {}),
-          ...(values.handoffMaxTokens !== undefined ? { handoffMaxTokens: Number(values.handoffMaxTokens) } : {})
+          ...(values.handoffMaxTokens !== undefined ? { handoffMaxTokens: Number(values.handoffMaxTokens) } : {}),
+          ...(values.pauseClockWhileSteering !== undefined ? { pauseClockWhileSteering: values.pauseClockWhileSteering === 'on' } : {}),
+          ...(values.directPromptRetentionDays !== undefined ? { directPromptRetentionDays: Number(values.directPromptRetentionDays) } : {})
         })
       });
       const data = await res.json();

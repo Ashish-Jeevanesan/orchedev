@@ -113,3 +113,15 @@ export function getTaskTimelineDurations(task, now = Date.now()) {
     };
   });
 }
+
+/**
+ * How long ago something happened, for tooltips (BUG-044): "just now" under a minute,
+ * then "2 min ago", "3 h ago", "2 d ago".
+ */
+export function formatAgo(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 60_000) return 'just now';
+  if (n < 3_600_000) return `${Math.floor(n / 60_000)} min ago`;
+  if (n < 86_400_000) return `${Math.floor(n / 3_600_000)} h ago`;
+  return `${Math.floor(n / 86_400_000)} d ago`;
+}

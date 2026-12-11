@@ -143,6 +143,12 @@ async function main() {
     message: typeof input.message === 'string' ? input.message.slice(0, 300) : '',
     notificationType: input.notification_type || input.type || ''
   };
+  if (body.event === 'UserPromptSubmit') {
+    if (typeof input.prompt === 'string') {
+      body.prompt = input.prompt.slice(0, 16384);
+      body.promptTruncated = input.prompt.length > 16384;
+    }
+  }
   if (body.event === 'Stop') {
     const text = typeof input.last_assistant_message === 'string'
       ? input.last_assistant_message

@@ -341,6 +341,7 @@ export class IntercomService {
     approvalPolicy = null,
     activeWorkspaceId = null,
     taskTimeoutExtension = true,
+    pauseClockWhileSteering = true,
     workerReconnectGraceMs = 90000,
     timeouts = null
   } = {}) {
@@ -388,6 +389,7 @@ export class IntercomService {
     this.store = store;                           // WorkStore (SQLite) — authoritative when present
     this.queueMode = !!queueMode;                 // FIFO, one task per worker, queued tasks never expire
     this.taskTimeoutExtension = taskTimeoutExtension !== false; // BUG-036: Activity-based clock extension
+    this.pauseClockWhileSteering = pauseClockWhileSteering !== false; // BUG-044: Pause clock while user steers
     this.recentlyTimedOutTasks = new Map();       // BUG-036: Recently timed-out tasks for policy recognition (TTL 15m)
     this.resumeInterrupted = !!resumeInterrupted; // re-queue in-flight tasks after a restart instead of failing them
     this.approvalPolicy = typeof approvalPolicy === 'function' ? approvalPolicy : null;
@@ -828,14 +830,14 @@ export class IntercomService {
   // Workstream D: Canonical WorkbenchEvent Emission
   // ──────────────────────────────────────────────────────────────────────────
 
-  _emitEvent({ eventType, level = 'INFO', correlationId = null, agentId = 'system', summary, details = {} }) {
+  _emitEvent({ eventType, level = 'INFO', correlationId = null, agentId = 'system', summary, details = {}, eventId = null }) {
     if (this.store && correlationId) {
       try {
         this.store.addEvent({ correlationId, type: eventType, actor: agentId, summary });
       } catch (e) {}
     }
     const event = {
-      eventId: `EVT_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      eventId: eventId || `EVT_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       eventType,
       level,
       timestamp: Date.now(),
@@ -1513,6 +1515,83 @@ export class IntercomService {
     return task;
   }
 
+  createTrackedTask({ agentId, text, directPromptId, correlationId = null, cwd = null }) {
+    const instructions = text || '(direct prompt; text not kept)';
+    const task = this.createDelegation({
+      fromAgent: 'user',
+      toAgent: agentId,
+      instructions,
+      cwd,
+      correlationId,
+      requiresApproval: false
+    });
+    // Same fields and transitions as claimTask: the agent is already doing this work.
+    const now = Date.now();
+    task.claimTime = now;
+    task.startedAt = now;
+    task.executionDeadline = now + (task.executionTimeoutMs || this.timeouts.executionTimeoutMs);
+    task.trackedFromDirectPrompt = directPromptId;
+    const peer = this.activePeers.get(agentId);
+    if (peer) {
+      task.claimedBySession = peer.sessionId;
+      task.toSessionId = peer.sessionId;
+    }
+    this._transitionTask(task, DelegationState.CLAIMED, 'Tracked from direct prompt', 'user');
+    this._transitionTask(task, DelegationState.RUNNING, 'Execution started (tracked from direct prompt)', 'user');
+    this._emitEvent({
+      eventType: 'TASK_TRACKED_FROM_DIRECT',
+      correlationId: task.correlationId,
+      agentId: 'user',
+      summary: `Direct prompt tracked as task ${task.correlationId}`,
+      details: { task }
+    });
+    return task;
+  }
+
+  /**
+   * BUG-044: pause the task's clock the moment the user steers, not at the next 2.5 s tick
+   * (a short steered turn can start and end between two ticks and would never be paused).
+   */
+  beginSteeringPause(task, at = Date.now()) {
+    if (!task || this.pauseClockWhileSteering === false || task.humanWaitSince) return false;
+    task.humanWaitSince = at;
+    task.pauseReason = 'user_steering';
+    logger.info('INTERCOM:CLOCK_PAUSED', `Time limit for ${task.correlationId} paused: you are steering`, { correlationId: task.correlationId, reason: 'user_steering' });
+    this._emitEvent({ eventType: 'TASK_CLOCK_PAUSED', correlationId: task.correlationId, agentId: 'user', summary: 'Time limit paused: you are steering' });
+    return true;
+  }
+
+  /** BUG-044: resume at once when steering ends (only a pause that steering started). */
+  endSteeringPause(task, at = Date.now()) {
+    if (!task || task.pauseReason !== 'user_steering' || !task.humanWaitSince) return false;
+    const pausedSec = Math.round((at - task.humanWaitSince) / 1000);
+    task.pausedMs = (task.pausedMs || 0) + Math.max(0, at - task.humanWaitSince);
+    task.humanWaitSince = null;
+    task.pauseReason = null;
+    logger.info('INTERCOM:CLOCK_RESUMED', `Time limit for ${task.correlationId} resumed after ${pausedSec}s paused (user_steering)`, { correlationId: task.correlationId });
+    this._emitEvent({ eventType: 'TASK_CLOCK_RESUMED', correlationId: task.correlationId, agentId: 'user', summary: `Time limit resumed after ${pausedSec}s (you were steering)` });
+    return true;
+  }
+
+  /**
+   * BUG-044: direct prompts are also kept in a task's stateHistory (the task view's timeline),
+   * which lives in the task's JSON, not in direct_prompts. Retention must reach it too.
+   * Returns how many entries were changed.
+   */
+  redactDirectPromptHistory(beforeTs, summary) {
+    let changed = 0;
+    for (const task of this.delegations.values()) {
+      for (const h of task.stateHistory || []) {
+        if (h && h.state === 'USER_DIRECT_PROMPT' && (h.timestamp || 0) < beforeTs && h.reason !== summary) {
+          h.reason = summary;
+          changed++;
+        }
+      }
+    }
+    if (changed > 0) this._persist();
+    return changed;
+  }
+
   approveDelegation({ correlationId, editedInstructions = null, approver = 'human-ui' }) {
     const task = this.delegations.get(correlationId);
     if (!task) {
@@ -2121,25 +2200,34 @@ export class IntercomService {
         if (task.adviceStatus === 'PENDING') continue;
         // Nor does time between handoff_written and resume
         if (task.phase === 'handoff_written' || task.phase === 'restarting' || task.pauseReason === 'handoff') continue;
+        // Steering by user (BUG-044)
+        const steering = !!(task.steeringSince && this.pauseClockWhileSteering !== false);
         // Nor does time the worker spends waiting for the human (a permission prompt or a
         // question on its screen): a locked PC must not time the task out.
-        const waitingOnHuman = this.waitingOnHuman ? !!this.waitingOnHuman(task) : false;
+        const waitingOnHuman = !steering && (this.waitingOnHuman ? !!this.waitingOnHuman(task) : false);
         // Nor does time it spends waiting for work it handed off: a task that delegated to
         // another agent is paused while that sub-task is open and this agent is not busy with
         // something else in parallel (or is blocked in a waiting delegate call).
-        const waitingOnSubtasks = !waitingOnHuman && this._isWaitingOnSubtasks(task);
-        if (waitingOnHuman || waitingOnSubtasks) {
-          const reason = waitingOnHuman ? 'human' : 'subtasks';
+        const waitingOnSubtasks = !steering && !waitingOnHuman && this._isWaitingOnSubtasks(task);
+        if (steering || waitingOnHuman || waitingOnSubtasks) {
+          const reason = steering ? 'user_steering' : (waitingOnHuman ? 'human' : 'subtasks');
           if (!task.humanWaitSince) {
             task.humanWaitSince = now;
-            logger.info('INTERCOM:CLOCK_PAUSED', `Time limit for ${task.correlationId} paused: ${reason === 'human' ? 'waiting for you' : 'waiting for delegated work'}`, { correlationId: task.correlationId, reason });
+            logger.info('INTERCOM:CLOCK_PAUSED', `Time limit for ${task.correlationId} paused: ${reason === 'user_steering' ? 'you are steering' : (reason === 'human' ? 'waiting for you' : 'waiting for delegated work')}`, { correlationId: task.correlationId, reason });
+            if (reason === 'user_steering') {
+              this._emitEvent({ eventType: 'TASK_CLOCK_PAUSED', correlationId: task.correlationId, agentId: 'user', summary: 'Time limit paused: you are steering' });
+            }
           }
           task.pauseReason = reason;
           continue;
         }
         if (task.humanWaitSince) {
+          const pausedSec = Math.round((now - task.humanWaitSince) / 1000);
           task.pausedMs = (task.pausedMs || 0) + (now - task.humanWaitSince);
-          logger.info('INTERCOM:CLOCK_RESUMED', `Time limit for ${task.correlationId} resumed after ${Math.round((now - task.humanWaitSince) / 1000)}s paused (${task.pauseReason || 'human'})`, { correlationId: task.correlationId });
+          logger.info('INTERCOM:CLOCK_RESUMED', `Time limit for ${task.correlationId} resumed after ${pausedSec}s paused (${task.pauseReason || 'human'})`, { correlationId: task.correlationId });
+          if (task.pauseReason === 'user_steering') {
+            this._emitEvent({ eventType: 'TASK_CLOCK_RESUMED', correlationId: task.correlationId, agentId: 'user', summary: `Time limit resumed after ${pausedSec}s (you were steering)` });
+          }
           task.humanWaitSince = null;
           task.pauseReason = null;
         }

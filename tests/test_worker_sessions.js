@@ -162,7 +162,7 @@ async function main() {
     // Open WorkStore: should perform migration to v3
     const store = new WorkStore({ dbPath: dbFileA7 });
     const versionRow = store.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
-    assert(versionRow?.value === '3', `A7: Store schema version upgraded to 3 (got ${versionRow?.value})`);
+    assert(versionRow?.value === String(SCHEMA_VERSION), `A7: Store schema version upgraded to the current ${SCHEMA_VERSION} (got ${versionRow?.value})`);
 
     // Verify worker_sessions and task_handoffs tables exist
     const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);

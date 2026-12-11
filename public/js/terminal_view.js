@@ -5,6 +5,7 @@
 import { dialogService } from './dialog_service.js';
 import { getIcon } from './icons.js';
 import { uiPrefs } from './ui_prefs.js';
+import { formatAgo } from './task_time.js';
 
 const PRIMARY_IDS = ['claude', 'gemini'];
 
@@ -1228,6 +1229,9 @@ export class TerminalViewController {
     if (a.reason && a.reason !== headline && a.reason !== 'Idle') lines.push(a.reason);
     if (a.since && state !== 'stopped') lines.push(`Since ${new Date(a.since).toLocaleTimeString()}`);
     if (ctx && ctx.pct !== null && ctx.pct !== undefined) lines.push(`Context window: ${Math.round(ctx.pct)}% used`);
+    if (a.direct && a.direct.at && (state === 'working' || state === 'idle')) {
+      lines.push(`${a.direct.kind === 'command' ? 'Direct command' : 'Direct prompt'} · ${formatAgo(Date.now() - a.direct.at)}`);
+    }
     if (sess?.memory && sess.memory.memoryMb !== undefined) {
       const procCount = sess.memory.processCount || 1;
       lines.push(`Memory: ${sess.memory.memoryMb} MB (${procCount} process${procCount === 1 ? '' : 'es'})`);

@@ -33,6 +33,7 @@ import { fileURLToPath as __toPath } from 'url';
 import { formatHandoffPrompt } from './handoff_text.js';
 import { isValidSemver, compareSemver } from './semver.js';
 import { parseChangelogRange } from './changelog_parser.js';
+import { DirectPromptService } from './direct_prompts.js';
 
 // The desktop shell passes its own version; npm start falls back to package.json.
 const APP_VERSION = process.env.ORCHEDEV_VERSION || (() => {
@@ -390,10 +391,32 @@ export class WorkbenchServer {
       this.dispatcher.start();
     }
 
+    this.directPrompts = new DirectPromptService({
+      store: this.store,
+      intercom: this.intercomService,
+      terminals: this.terminalManager,
+      transcriptMirror: this.transcriptMirror,
+      broadcast: (type, payload) => this.broadcastEvent(type, payload),
+      getProjectCwd: () => this.currentProjectCwd || this.cwd,
+      // The agent's turn state. "On a task (quiet)" is AgentActivity's fallback for a running
+      // task with no output and no hook: the turn is over, so it counts as idle here.
+      getAgentState: (id) => {
+        const snap = this.activity?.last.get(id);
+        if (!snap) return null;
+        return snap.source === 'task' ? 'idle' : snap.state;
+      }
+    });
+    this.intercomService.pauseClockWhileSteering = this.store
+      ? (this.store.getSetting('tasks.pauseClockWhileSteering', true) !== false)
+      : true;
+    this.terminalManager.onInjected((id, text, at) => this.directPrompts?.noteInjected(id, text, at));
+
     this.activity = new AgentActivity({
       terminalManager: this.terminalManager,
       intercom: this.intercomService,
       broadcast: (type, payload) => this.broadcastEvent(type, payload),
+      directPrompts: this.directPrompts,
+      onStateChange: (id) => this.directPrompts?.onAgentState(id, this.directPrompts.getAgentState(id)),
       extraWaiting: (id) => {
         const blk = this._geminiApprovalBlocks.get(id);
         if (blk) return `Waiting for you to answer a permission prompt${blk.command ? `: ${blk.command}` : ''}`;
@@ -516,6 +539,8 @@ export class WorkbenchServer {
 
         // Per-terminal memory (BUG-021): the ResourceGuard's process listing feeds
         // terminalManager.sampleMemory every 30 s, so there is one process scan, not two.
+
+        this.directPrompts?.start();
 
         resolve({
           port: this.allocatedPort,
@@ -1485,7 +1510,9 @@ export class WorkbenchServer {
       sessionEveryN: this.store ? Number(this.store.getSetting('agents.sessionEveryN', 5)) : 5,
       keepRetiredSessionDays: this.store ? Number(this.store.getSetting('agents.keepRetiredSessionDays', 7)) : 7,
       handoffThresholdPct: this.store ? Number(this.store.getSetting('agents.handoffThresholdPct', 60)) : 60,
-      handoffMaxTokens: this.store ? Number(this.store.getSetting('agents.handoffMaxTokens', 400000)) : 400000
+      handoffMaxTokens: this.store ? Number(this.store.getSetting('agents.handoffMaxTokens', 400000)) : 400000,
+      pauseClockWhileSteering: this.store ? (this.store.getSetting('tasks.pauseClockWhileSteering', true) !== false) : true,
+      directPromptRetentionDays: this.store ? (Number.isFinite(Number(this.store.getSetting('privacy.directPromptRetentionDays', 30))) ? Number(this.store.getSetting('privacy.directPromptRetentionDays', 30)) : 30) : 30
     };
   }
 
@@ -1719,6 +1746,7 @@ export class WorkbenchServer {
 
           if (msg.type === 'input' && typeof msg.data === 'string') {
             if (!isAttached) return;
+            this.directPrompts?.noteUserKeystrokes(terminalId, msg.data);
             this.terminalManager.write(terminalId, msg.data);
           } else if (msg.type === 'resize' && msg.cols && msg.rows) {
             this.terminalManager.resize(terminalId, msg.cols, msg.rows);
@@ -2692,6 +2720,30 @@ export class WorkbenchServer {
     }
 
     // 4b. Work queue, advice and settings
+    if (pathname === '/api/direct-prompts' && req.method === 'GET') {
+      const limitParam = parsedUrl.searchParams ? parsedUrl.searchParams.get('limit') : parsedUrl.query?.limit;
+      const limit = Math.min(500, Math.max(1, parseInt(limitParam, 10) || 200));
+      // name: the terminal's display name, so the feed says "You → Atlas" before the tabs load
+      const items = (this.directPrompts ? this.directPrompts.list({ limit }) : []).map((r) => {
+        const inst = this.terminalManager.getInstance(r.terminal_id);
+        return { ...r, name: inst ? (inst.name || inst.label || r.terminal_id) : r.terminal_id };
+      });
+      return this._json(res, 200, { items });
+    }
+
+    const trackPromptMatch = pathname.match(/^\/api\/direct-prompts\/([0-9]+)\/track$/);
+    if (trackPromptMatch && req.method === 'POST') {
+      const id = parseInt(trackPromptMatch[1], 10);
+      if (!this.directPrompts) {
+        return this._json(res, 500, { error: 'DirectPromptService not available' });
+      }
+      const result = await this.directPrompts.track(id);
+      if (result.status >= 400) {
+        return this._json(res, result.status, { error: result.error });
+      }
+      return this._json(res, 200, result.data);
+    }
+
     if (pathname === '/api/queue' && req.method === 'GET') {
       const status = this.dispatcher ? this.dispatcher.getStatus() : { workers: {}, pendingDeliveries: [] };
       return this._json(res, 200, { ...status, settings: this.getSettings() });
@@ -2700,7 +2752,7 @@ export class WorkbenchServer {
     // Agent hook relay (server/hooks/agent_hook.mjs): activity events and Claude status line
     if (pathname === '/api/agent-events' && req.method === 'POST') {
       try {
-        const data = JSON.parse(await this._readBody(req, res, 65536) || '{}');
+        const data = JSON.parse(await this._readBody(req, res, 262144) || '{}');
         const agentId = typeof data.agentId === 'string' ? data.agentId.trim().toLowerCase() : '';
         if (!this.terminalManager.hasInstance(agentId)) {
           return this._json(res, 404, { error: `Unknown terminal '${agentId}'` });
@@ -2719,6 +2771,14 @@ export class WorkbenchServer {
           notificationType: typeof data.notificationType === 'string' ? data.notificationType : '',
           endsWithQuestion: data.endsWithQuestion === true
         });
+        if (data.event === 'UserPromptSubmit' && typeof data.prompt === 'string') {
+          this.directPrompts?.recordPrompt(agentId, {
+            text: data.prompt,
+            truncated: data.promptTruncated === true,
+            at: Date.now(),
+            source: 'claude_hook'
+          });
+        }
         return this._json(res, 200, { ok: true, recognised: !!known });
       } catch (e) {
         if (e.message === 'Payload Too Large') return;
@@ -2907,6 +2967,27 @@ export class WorkbenchServer {
             return this._json(res, 400, { error: 'agents.handoffMaxTokens must be an integer between 50000 and 2000000' });
           }
           this.store.setSetting('agents.handoffMaxTokens', n);
+        }
+        if (data.pauseClockWhileSteering !== undefined || data['tasks.pauseClockWhileSteering'] !== undefined) {
+          const val = data.pauseClockWhileSteering ?? data['tasks.pauseClockWhileSteering'];
+          if (typeof val !== 'boolean') {
+            return this._json(res, 400, { error: 'pauseClockWhileSteering must be a boolean' });
+          }
+          this.store.setSetting('tasks.pauseClockWhileSteering', val);
+          if (this.intercomService) {
+            this.intercomService.pauseClockWhileSteering = val;
+          }
+        }
+        if (data.directPromptRetentionDays !== undefined || data['privacy.directPromptRetentionDays'] !== undefined) {
+          const raw = data.directPromptRetentionDays ?? data['privacy.directPromptRetentionDays'];
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n < 0 || n > 365 || !Number.isInteger(n)) {
+            return this._json(res, 400, { error: 'directPromptRetentionDays must be an integer between 0 and 365' });
+          }
+          this.store.setSetting('privacy.directPromptRetentionDays', n);
+          if (this.directPrompts) {
+            this.directPrompts.prune();
+          }
         }
         const settings = this.getSettings();
         this.broadcastEvent('settings_changed', settings);
@@ -4107,6 +4188,7 @@ export class WorkbenchServer {
     this.resourceGuard?.stop();
     this.keepAwakeService?.dispose();
     this.keepAwakeService = null;
+    this.directPrompts?.stop();
     this.activity?.stop();
     if (this._geminiModeTimer) { clearInterval(this._geminiModeTimer); this._geminiModeTimer = null; }
     if (this._geminiTurnCheckTimer) { clearInterval(this._geminiTurnCheckTimer); this._geminiTurnCheckTimer = null; }

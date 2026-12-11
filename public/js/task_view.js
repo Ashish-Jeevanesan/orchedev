@@ -924,6 +924,10 @@ export class TaskViewController {
     const latestProgress = task.lastProgress || (task.progressHistory ? task.progressHistory[task.progressHistory.length - 1] : null);
     const hasPercent = latestProgress && typeof latestProgress.percent === 'number' && !isNaN(latestProgress.percent);
 
+    const steeringNote = (task.state === 'RUNNING' || task.state === 'CLAIMED') && task.steeringSince && (window.workbenchApp?.settings?.pauseClockWhileSteering !== false)
+      ? ' &middot; <span class="text-warning">Time limit paused while you steer</span>'
+      : '';
+
     const stateHistoryHtml = this._renderStateHistoryTimeline(task);
 
     this.detailContainer.innerHTML = `
@@ -944,7 +948,7 @@ export class TaskViewController {
           </div>
         ` : ''}
         <dl class="kv-grid">
-          <dt>Duration</dt><dd>${elapsed}</dd>
+          <dt>Duration</dt><dd>${elapsed}${steeringNote}</dd>
           <dt>Folder</dt><dd class="mono">${this._escape(task.cwd || '-')}</dd>
           <dt>Sessions</dt><dd>${task.sessionCount !== undefined ? task.sessionCount : (['RUNNING', 'CLAIMED', 'COMPLETED', 'FAILED', 'TIMED_OUT'].includes(task.state) ? 1 : 0)} &middot; Handoffs: ${task.handoffCount || 0}${task.handoffCount > 0 ? ` <button class="btn btn-xs btn-ghost btn-view-handoffs" data-task-id="${this._escape(task.correlationId)}" title="View handoffs">View</button>` : ''}</dd>
           <dt>Storage</dt><dd>Durable (work queue database)</dd>
@@ -1138,6 +1142,18 @@ export class TaskViewController {
       });
     }
 
+    // BUG-044: "Show all" on a long direct prompt in the timeline
+    this.detailContainer.querySelectorAll('.btn-timeline-show-all').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        const p = btn.previousElementSibling;
+        const exp = btn.dataset.exp === '1';
+        if (p) p.textContent = exp ? btn.dataset.full.slice(0, 200) : btn.dataset.full;
+        btn.textContent = exp ? 'Show all' : 'Show less';
+        btn.dataset.exp = exp ? '0' : '1';
+      });
+    });
+
     const btnViewHandoffs = this.detailContainer.querySelector('.btn-view-handoffs');
     if (btnViewHandoffs) {
       btnViewHandoffs.addEventListener('click', (e) => {
@@ -1211,6 +1227,11 @@ export class TaskViewController {
     const size = compact ? 'badge-xs' : '';
     if ((task.state === 'RUNNING' || task.state === 'CLAIMED') && task.adviceStatus === 'PENDING') {
       return `<span class="badge ${size} badge-warning" title="The worker is waiting for an answer">Needs advice</span>`;
+    }
+    if ((task.state === 'RUNNING' || task.state === 'CLAIMED') && task.steeringSince) {
+      const pauseOn = window.workbenchApp?.settings?.pauseClockWhileSteering !== false;
+      const title = pauseOn ? 'Time limit paused while you steer' : "You're steering";
+      return `<span class="badge ${size} badge-warning" title="${title}">You're steering</span>`;
     }
     if (task.state === 'QUEUED_FOR_CLAIM') {
       const pos = this.queuePositions ? this.queuePositions[task.correlationId] : null;
@@ -1337,6 +1358,8 @@ export class TaskViewController {
     const toneFor = (state) => {
       if (state === 'COMPLETED') return 'is-success';
       if (['FAILED', 'TIMED_OUT', 'REJECTED', 'EXPIRED'].includes(state)) return 'is-danger';
+      if (state === 'USER_DIRECT_PROMPT' || state === 'TASK_CLOCK_PAUSED') return 'is-warning';
+      if (state === 'TASK_CLOCK_RESUMED') return 'is-info';
       return '';
     };
 
@@ -1356,8 +1379,25 @@ export class TaskViewController {
 
       const timeStr = new Date(entryTime).toLocaleTimeString();
       const rawState = h.to || h.state || 'UNKNOWN';
-      const stateName = this._escape(rawState);
-      const reasonStr = h.reason ? ` &middot; ${this._escape(h.reason)}` : '';
+      let stateName = this._escape(rawState);
+      let reasonStr = h.reason ? ` &middot; ${this._escape(h.reason)}` : '';
+
+      if (rawState === 'USER_DIRECT_PROMPT') {
+        stateName = "You stepped in";
+        const full = String(h.reason || '(text not kept)');
+        if (full.length > 200) {
+          reasonStr = ` &middot; <span class="timeline-prompt-snippet">${this._escape(full.slice(0, 200))}</span><button class="btn btn-xs btn-ghost btn-timeline-show-all" data-full="${this._escapeHtml(full)}" data-exp="0">Show all</button>`;
+        } else {
+          reasonStr = ` &middot; <span>${this._escape(full)}</span>`;
+        }
+      } else if (rawState === 'TASK_CLOCK_PAUSED') {
+        stateName = "Clock paused";
+      } else if (rawState === 'TASK_CLOCK_RESUMED') {
+        stateName = "Clock resumed";
+      } else if (rawState === 'TASK_TRACKED_FROM_DIRECT') {
+        stateName = "Tracked from direct prompt";
+      }
+
       const actorStr = this._escape(h.actor || 'system');
       const cls = isLive ? 'is-live' : toneFor(rawState);
 

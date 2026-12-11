@@ -262,6 +262,7 @@ export class TerminalManager {
     this._terminalStartedListeners = new Set();
     this._instanceCreatedListeners = new Set();
     this._anyOutputListeners = new Set();
+    this._injectedListeners = new Set();
     this._resumeFailureListeners = new Set();
     this._policyRejectedListeners = new Set();
     this._cachedGeminiVersions = new Map();
@@ -543,6 +544,12 @@ export class TerminalManager {
   onAnyOutput(listener) {
     if (typeof listener === 'function') {
       this._anyOutputListeners.add(listener);
+    }
+  }
+
+  onInjected(listener) {
+    if (typeof listener === 'function') {
+      this._injectedListeners.add(listener);
     }
   }
 
@@ -2301,6 +2308,9 @@ export class TerminalManager {
           if (term.status === 'RUNNING') term.ptyProcess.write('\r');
           term.lastInjectAt = Date.now();
         } catch (e) {}
+        for (const fn of this._injectedListeners) {
+          try { fn(id, clean, term.lastInjectAt); } catch (e) {}
+        }
         resolve(true);
       }, submitDelayMs);
     });
