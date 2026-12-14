@@ -52,7 +52,9 @@ async function run() {
   console.log('  BUG-019: Gemini Sleep Mode (YOLO) Test Suite');
   console.log('===============================================================\n');
 
-  const tmpBase = path.join(os.tmpdir(), `test_bug019_${Date.now()}`);
+  // A PTY resolves /var to /private/var on macOS. Use the same physical
+  // project path for the session registry and the fixture's .project_root.
+  const tmpBase = path.join(fs.realpathSync(os.tmpdir()), `test_bug019_${Date.now()}`);
   const tmpProject = path.join(tmpBase, 'project');
   const tmpHome = path.join(tmpBase, 'home');
   fs.mkdirSync(tmpProject, { recursive: true });
@@ -156,7 +158,7 @@ async function run() {
     for (const f of deniedFiles) assert(fileDenied(f), `2.x denies edit: ${f}`);
     for (const f of allowedFiles) assert(!fileDenied(f), `2.x allows edit: ${f}`);
     const toml = buildGeminiGuardPolicy();
-    assert((toml.match(/\[\[rule\]\]/g) || []).length === DENIED_COMMAND_RULES.length + DENIED_FILE_RULES.length, '2.y one [[rule]] per deny entry');
+    assert((toml.match(/\[\[rule\]\]/g) || []).length === DENIED_COMMAND_RULES.length + DENIED_FILE_RULES.length + 1 && toml.includes('toolName = "activate_skill"\ndecision = "ask_user"'), '2.y deny rules plus mandatory skill prompt');
     assert(!/\(\?[a-z]*[:)]/.test(toml) && !/\(\?[=!<]/.test(toml), '2.y no lookaround or inline flags (RE2 limits)');
   }
 

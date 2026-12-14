@@ -89,20 +89,15 @@ export class SessionsViewController {
       this.sessions = Array.isArray(data.sessions) ? data.sessions : [];
       this.terminals = Array.isArray(data.terminals) ? data.terminals : [];
 
-      // Check if Codex has any sessions; show/hide Codex filter tab
-      const hasCodex = this.sessions.some((s) => s.agent === 'codex');
-      const codexBtn = document.getElementById('btn-sessions-filter-codex');
-      if (codexBtn) codexBtn.style.display = hasCodex ? '' : 'none';
-
+      this.isLoading = false;
       this._render();
       // Run pre-flight hydration checks in background
       this._runBackgroundPreflights();
     } catch (err) {
+      this.isLoading = false;
       this.sessions = [];
       this.terminals = [];
       this.listEl.innerHTML = `<div class="empty-state">Failed to load sessions: ${this._escape(err.message)}</div>`;
-    } finally {
-      this.isLoading = false;
     }
   }
 
@@ -158,7 +153,9 @@ export class SessionsViewController {
     const filtered = this.sessions.filter((s) => this._matchesFilter(s));
 
     if (filtered.length === 0) {
-      this.listEl.innerHTML = '<div class="empty-state">No past sessions recorded yet.</div>';
+      this.listEl.innerHTML = this.currentFilter === 'codex'
+        ? '<div class="empty-state">No Codex sessions in this folder yet. Start a conversation in a Codex terminal to see it here.</div>'
+        : '<div class="empty-state">No past sessions recorded yet.</div>';
       return;
     }
 
@@ -173,7 +170,7 @@ export class SessionsViewController {
       const btnClass = isDehydrated ? 'btn btn-xs btn-warning btn-session-resume' : 'btn btn-xs btn-primary btn-session-resume';
       const btnLabel = isDehydrated ? '☁️ Download & Resume' : 'Resume';
       const turnsHtml = typeof s.messageCount === 'number' && s.messageCount > 0
-        ? `<span class="badge badge-xs badge-outline">${s.messageCount} turns</span>`
+        ? `<span class="badge badge-xs badge-outline">${s.messageCount} ${s.messageCount === 1 ? 'turn' : 'turns'}</span>`
         : '';
 
       const actionHtml = s.current

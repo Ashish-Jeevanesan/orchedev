@@ -2,6 +2,11 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Global skills.** A new **Skills** window (in the header, and in Settings) installs skills for Claude Code, Gemini CLI and Codex in every workspace. Import a skill folder, a `SKILL.md`, or a `.zip` / `.skill` archive, review its files and `SKILL.md`, and approve the exact version by its hash. You can turn a skill on or off for each CLI, review and approve updates, roll back to the previous version, or delete it. The window also shows sync conflicts (personal and hand-edited copies are never overwritten) and lists terminals that need a restart; only the idle ones you choose are restarted.
+
 ## [0.9.1] - 2026-12-10
 
 ### Fixed

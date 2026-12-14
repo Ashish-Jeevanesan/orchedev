@@ -404,32 +404,34 @@ export class CliSessionRegistry {
             continue;
           }
 
-          let title = null;
-          let messageCount = 0;
-          for (let i = 1; i < lines.length; i++) {
+          // Modern rollouts record each prompt as both a response item and a user event.
+          const events = [];
+          const items = [];
+          for (const line of lines.slice(1)) {
             let obj;
-            try { obj = JSON.parse(lines[i]); } catch (e) { continue; }
-            const p = obj.payload;
+            try { obj = JSON.parse(line); } catch { continue; }
+            const p = obj?.payload ?? obj;
             if (p?.type === 'user_message' && typeof p.message === 'string') {
-              messageCount++;
-              if (!title && !p.message.trim().startsWith('<')) {
-                title = p.message.trim().slice(0, 120);
-              }
-            } else if (p?.role === 'user' || obj.role === 'user') {
-              messageCount++;
-              const text = typeof p?.content === 'string' ? p.content : Array.isArray(p?.content) ? p.content.find(c => c?.type === 'text')?.text : null;
-              if (!title && text && !text.trim().startsWith('<')) {
-                title = text.trim().slice(0, 120);
+              events.push(p.message.trim());
+            } else if (p?.role === 'user') {
+              const text = Array.isArray(p.content)
+                ? p.content.find(c => ['text', 'input_text'].includes(c?.type))?.text
+                : p.content;
+              if (typeof text === 'string' && !/^<(environment_context|instructions|permissions instructions)\b/i.test(text.trim())) {
+                items.push(text.trim());
               }
             }
           }
+          const prompts = events.length ? events : items;
+          const messageCount = prompts.length;
+          const title = prompts.find(text => text && !text.startsWith('<'))?.slice(0, 120);
 
           if (messageCount < 1) {
             this._codexCache.set(f.path, { mtimeMs: f.mtimeMs, session: null });
             continue;
           }
 
-          const lastActiveAt = payload.timestamp || f.mtime.toISOString();
+          const lastActiveAt = f.mtime.toISOString();
           const session = {
             id: payload.id,
             agent: 'codex',
@@ -452,7 +454,7 @@ export class CliSessionRegistry {
   }
 
   _listCodex() {
-    return this._listCodexFromDisk();
+    return this._listCodexFromDisk().map(session => ({ ...session }));
   }
 
   /**

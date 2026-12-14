@@ -68,7 +68,6 @@ export function initIcons() {
     'icon-impact-shield': getIcon('shield-check', 15),
     'icon-appr-check': getIcon('check', 13),
     'ws-label-folder': `${getIcon('folder', 14)} Working Folder:`,
-    'btn-copy-ws-path': getIcon('copy', 13),
     'btn-term-new': `${getIcon('plus', 14)} New`,
     'btn-term-start': getIcon('play', 14),
     'btn-term-restart': getIcon('rotate-cw', 14),
@@ -76,6 +75,8 @@ export function initIcons() {
     'btn-term-clear': getIcon('eraser', 14),
     'tag-isolated': `${getIcon('shield-check', 12)} Isolated`,
     'icon-sleep-mode': getIcon('moon', 13),
+    'browse-icon': getIcon('folder', 16),
+    'btn-open-skills': `${getIcon('sparkles', 15)}<span class="btn-text">Skills</span>`,
     'btn-open-sessions': `${getIcon('history', 14)}<span class="btn-text">Sessions</span>`
   };
 

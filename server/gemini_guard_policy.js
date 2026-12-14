@@ -162,6 +162,8 @@ export function buildGeminiGuardPolicy({ onInvalid } = {}) {
     out.push(`denyMessage = "Blocked by OrcheDev: ${r.label} is not allowed"`);
     out.push('');
   }
+  // YOLO would otherwise bypass the PTY approval checks for skills.
+  out.push('[[rule]]', 'toolName = "activate_skill"', 'decision = "ask_user"', 'priority = 950', '');
   return out.join('\n');
 }
 

@@ -198,7 +198,10 @@ async function runTests() {
     const f1User = JSON.stringify({
       payload: { type: 'user_message', message: 'Implement auth workflow and token rotation' }
     });
-    fs.writeFileSync(f1Path, `${f1Meta}\n${f1User}\n`, 'utf8');
+    const item = JSON.stringify({ type: 'response_item', payload: {
+      role: 'user', content: [{ type: 'input_text', text: 'Implement auth workflow and token rotation' }]
+    } });
+    fs.writeFileSync(f1Path, `${f1Meta}\n${item}\n${f1User}\n`, 'utf8');
 
     // Fixture 2: Different project cwd
     const f2Path = path.join(codexSessionsDir, 'rollout-y.jsonl');
@@ -229,7 +232,9 @@ async function runTests() {
     assert(sessions[0].id === 'codex-sess-match', 'Listed session has id "codex-sess-match"');
     assert(sessions[0].agent === 'codex', 'Listed session has agent "codex"');
     assert(sessions[0].title === 'Implement auth workflow and token rotation', 'Listed session title extracted from user message');
-    assert(sessions[0].messageCount === 1, 'Listed session reports messageCount 1');
+    assert(sessions[0].messageCount === 1, 'Duplicate rollout representations count as one turn');
+    await registry.list('codex', { currentSessions: new Set([sessions[0].id]) });
+    assert(!(await registry.list('codex'))[0].current, 'Inactive Codex sessions become resumable again');
 
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

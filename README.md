@@ -195,6 +195,23 @@ Each terminal has an **Auto-run** switch to pause automatic pickup. A delegating
   - **The risk:** apart from those rules, nobody checks what Gemini does while Sleep Mode is on. It can change or delete any other file in the workspace and run any other command, including ones driven by content it read (a web page, a ticket, a file). Use it on work you can review afterwards, ideally in a git repository.
   - Sleep Mode is off at every start.
 
+## Global skills
+
+**Skills** in the header (or Settings → **Global skills**) manages skills that OrcheDev installs for Claude Code, Gemini CLI and Codex.
+
+- **Scope:** a global skill applies to **every workspace** that uses this OrcheDev data folder. OrcheDev copies each approved skill into the CLIs' own skills folders, so those CLIs can also use it when you run them outside OrcheDev.
+- **Trust:** a skill's instructions guide your agents, and any scripts it includes can run with your user privileges. Import only skills you trust.
+- **Import:** pick a skill folder (the one containing `SKILL.md`), a single `SKILL.md`, or a `.zip` / `.skill` archive. The limits are 200 files and 5 MiB per skill. A folder import leaves out `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.git/` and `__MACOSX/`.
+- **Review and approve:** an import only stages the skill; nothing changes for your agents yet. The review shows the description, the full `SKILL.md`, every file with its size, any warnings, and the version's hash. Tick **I have read this skill and its files** and press **Approve**. You approve that exact hash. If someone stages a different version while you're reviewing, OrcheDev refuses the old approval and shows you the new version to review. Approving a new skill turns it on for all three CLIs.
+- **Updates:** importing a skill that's already installed stages an update (**Review update**). The approved version keeps running until you approve the update, and your on/off choices are kept. **Discard** throws away a staged version.
+- **Switches:** each skill has a main on/off switch and one per CLI (Claude, Gemini, Codex).
+- **Roll back** swaps back to the previous approved version. OrcheDev keeps one previous version, so a second Roll back returns you to where you started. **Delete** removes every version and OrcheDev's copies in the CLI folders.
+- **Sync:** each skill shows, per CLI, whether its copy is *synced*, *disabled*, *pending*, in *conflict* or in *error*. OrcheDev never overwrites a personal skill with the same name or a copy you edited. These show as conflicts: sort out the file yourself, then press **Retry sync**.
+- **Terminals:** after a change, terminals that started earlier are listed as needing a restart. OrcheDev never restarts them for you. Choose the idle ones and press **Restart selected idle terminals** to give them a fresh session; busy terminals can't be chosen and wait until they're idle. A restart starts a fresh conversation in that terminal.
+- The **Skills** button shows a count when a skill is waiting for review, there's a conflict, or terminals need a restart.
+
+Developers: the HTTP contract is in [`docs/global-skills-api.md`](docs/global-skills-api.md).
+
 ## Appearance
 
 The button in the header cycles between **System**, **Light** and **Dark**. OrcheDev remembers your choice. The task and inspector panes can be resized and collapsed (Ctrl+B / Ctrl+I), and the layout is remembered.
@@ -214,6 +231,7 @@ Open **Settings** (the gear in the header) to choose:
 - **Notifications** (browser only): system notifications for approvals. The desktop app always shows them.
 - **Check for updates automatically** (desktop app): On (default) or Off. When off, the app makes no network request on its own; **Check for updates now** still works.
 - **Updates** (desktop app): the installed version, and **Check for updates now**.
+- **Global skills:** opens the Global skills window (see [Global skills](#global-skills)).
 - **External system integrations:** **Remove external integrations now** removes OrcheDev's Gemini extension and temp files (stop Gemini terminals first). Use it on macOS before you delete the app.
 
 ## Architecture
