@@ -212,18 +212,21 @@ async function main() {
       'Guided tour starts after finishing welcome flow');
 
     // Next through to the end of the tour
-    let tourFinished = false;
+    const tourTitles = [];
     for (let stepIdx = 0; stepIdx < 10; stepIdx++) {
       const active = await cdp.eval('!!document.getElementById("orchedev-tour-root") && getComputedStyle(document.getElementById("orchedev-tour-root")).display !== "none"');
-      if (!active) {
-        tourFinished = true;
-        break;
-      }
+      if (!active) break;
+      const title = await cdp.eval('document.getElementById("tour-card-title")?.textContent');
+      const action = await cdp.eval('document.getElementById("tour-btn-next")?.textContent');
+      tourTitles.push(title);
+      assert(action === (title === 'Settings' ? 'Finish' : 'Next'), `Tour button for ${title}: ${action}`);
       const spotWidth = await cdp.eval('parseFloat(document.getElementById("tour-spotlight")?.style?.width || "0")');
       assert(spotWidth > 0, `Tour step ${stepIdx + 1}: spotlight geometry measured > 0px`);
       await cdp.eval('document.getElementById("tour-btn-next")?.click()');
       await sleep(350);
     }
+    assert(tourTitles.slice(-4).join(', ') === 'Sessions, Skills, Appearance, Settings',
+      'Tour ends with Sessions, Skills, Appearance, Settings', tourTitles.join(', '));
     assert(await waitFor('!document.getElementById("orchedev-tour-root") || getComputedStyle(document.getElementById("orchedev-tour-root")).display === "none"'),
       'Tour completed and dismissed');
 

@@ -780,6 +780,10 @@ kbd {
   letter-spacing: -0.02em;
 }
 
+#btn-ws-home[hidden] {
+  display: none;
+}
+
 #workspace-menu {
   position: fixed;
   inset: calc(var(--header-h) + 4px) auto auto 12px;
@@ -904,6 +908,10 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ws-actions .btn[hidden] {
+  display: none;
 }
 
 .ws-actions .btn {
@@ -1595,6 +1603,17 @@ body.is-resizing .term-instance-container {
   flex-shrink: 0;
   color: var(--success) !important;
   font-size: 11px;
+}
+
+.terminal-tabs .tab-btn[hidden],
+.terminal-pane.no-terminals .terminal-controls:not(.tour-preview),
+.terminal-pane.no-terminals .toolbar-divider {
+  display: none;
+}
+
+/* Workspace navigation sets the metadata bar display inline. */
+.terminal-pane.no-terminals .terminal-meta-bar {
+  display: none !important;
 }
 
 .terminal-body {

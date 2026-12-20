@@ -5,6 +5,8 @@
 import { WorkbenchServer } from '../server/server.js';
 import { WorkStore, SCHEMA_VERSION } from '../server/work_store.js';
 import { IntercomService } from '../server/intercom_service.js';
+import { WorkspacesViewController } from '../public/js/workspaces_view.js';
+import { dialogService } from '../public/js/dialog_service.js';
 import { WebSocket } from 'ws';
 import fs from 'fs';
 import os from 'os';
@@ -55,7 +57,41 @@ async function request(port, token, pathName, method = 'GET', body = null) {
   return { status: res.status, ok: res.ok, data };
 }
 
+async function checkWorkspaceConfirmation() {
+  const controller = Object.assign(Object.create(WorkspacesViewController.prototype), {
+    activeWorkspaceId: 'current',
+    workspaces: [{ id: 'next', name: 'Next Project' }],
+    refresh: async () => {}, onToast() {}, onWorkspaceOpened() {}
+  });
+  const originalConfirm = dialogService.confirm;
+  const originalFetch = globalThis.fetch;
+  const prompts = [];
+  const requests = [];
+  let agreed = false;
+  try {
+    dialogService.confirm = async options => { prompts.push(options); return agreed; };
+    globalThis.fetch = async (url, options) => {
+      requests.push([url, options.method]);
+      return { ok: true, json: async () => ({ workspace: controller.workspaces[0] }) };
+    };
+    await controller.openWorkspace('current');
+    assert(!prompts.length && !requests.length, 'Active workspace selection does nothing');
+    await controller.openWorkspace('next');
+    assert(prompts.length === 1 && prompts[0].confirmText === 'Yes' && prompts[0].cancelText === 'No' &&
+      prompts[0].message.includes('Next Project') && !requests.length, 'No cancels before any workspace request');
+    agreed = true;
+    await Promise.all([controller.openWorkspace('next'), controller.openWorkspace('next')]);
+    assert(prompts.length === 2, 'Repeated clicks during confirmation share a single prompt');
+    assert(requests.length === 1 && requests[0][0] === '/api/workspaces/next/open' &&
+      requests[0][1] === 'POST', 'Yes opens the requested workspace once');
+  } finally {
+    globalThis.fetch = originalFetch;
+    dialogService.confirm = originalConfirm;
+  }
+}
+
 async function run() {
+  await checkWorkspaceConfirmation();
   console.log('===============================================================');
   console.log('  Saved Workspaces & Blank Start Suite');
   console.log('===============================================================\n');
@@ -232,6 +268,9 @@ async function run() {
     fs.mkdirSync(tmpHome, { recursive: true });
 
     const stubPath = path.join(ROOT, 'tests', 'helpers', 'stub_cli.mjs');
+    // Profile validation runs before the test CLI overrides take effect.
+    process.env.WORKBENCH_CLAUDE_BIN = process.execPath;
+    process.env.WORKBENCH_GEMINI_BIN = process.execPath;
     const serverBlank = new WorkbenchServer({
       cwd: tmpRoot,
       dbPath: serverDbPath,
@@ -311,13 +350,14 @@ async function run() {
     // 3. Create valid workspace
     const createRes = await request(portBlank, tokenBlank, '/api/workspaces', 'POST', {
       name: 'Project One',
+      empty: true,
       rootDir: wsFolder
     });
     assert(createRes.status === 201, 'POST /api/workspaces creates workspace (201)');
     const wsObj = createRes.data.workspace;
     assert(wsObj && wsObj.name === 'Project One', 'Workspace created with requested name');
     assert(wsObj.rootDir === fs.realpathSync(wsFolder), 'Workspace root directory resolved to canonical realpath');
-    assert(Array.isArray(wsObj.terminals), 'Workspace snapshots terminals array');
+    assert(Array.isArray(wsObj.terminals) && wsObj.terminals.length === 0, 'New workspace starts without terminals');
 
     // 4. Duplicate name rejection
     const dupRes = await request(portBlank, tokenBlank, '/api/workspaces', 'POST', {
@@ -333,6 +373,7 @@ async function run() {
       overwrite: true
     });
     assert(overwriteRes.status === 200, 'Overwriting duplicate workspace returns 200');
+    assert(overwriteRes.data.workspace.terminals.length === 0, 'Create stays empty after overwrite confirmation');
 
     // 6. GET /api/workspaces
     const listRes = await request(portBlank, tokenBlank, '/api/workspaces');
@@ -407,10 +448,106 @@ async function run() {
     const savedGemini = reloadedWs.terminals.find(t => t.id === 'gemini');
     assert(savedGemini && savedGemini.name === 'Polaris', 'Active workspace terminal snapshot auto-saved on terminal rename');
 
+    // The confirmed folder switch must replace each running CLI exactly once.
+    const extra = serverBlank.terminalManager.createInstance({ profileId: 'gemini', name: 'Folder Worker' });
+    serverBlank.terminalManager.startTerminal(extra.id, { cwd: subDir });
+    const runningIds = ['claude', 'gemini', extra.id];
+    const terminal = id => serverBlank.terminalManager.terminals.get(id);
+    const pids = () => runningIds.map(id => terminal(id)?.pid);
+    const oldPids = pids();
+    const fresh = await request(portBlank, tokenBlank, '/api/workspaces', 'POST',
+      { name: 'New Project', rootDir: otherRoot });
+    assert(fresh.ok && fresh.data.workspace.terminals.length === 0,
+      'Creating a workspace while CLIs are running defaults to an empty layout');
+    const newProject = await request(portBlank, tokenBlank, '/api/workspaces', 'POST',
+      { name: 'New Project', rootDir: otherRoot, empty: false, overwrite: true });
+    assert(newProject.ok && runningIds.every(id => newProject.data.workspace.terminals.some(
+      term => term.id === id && term.cwd === fs.realpathSync(otherRoot))),
+      'Save As places copied terminals in the selected project');
+    const overwritten = await request(portBlank, tokenBlank, '/api/workspaces', 'POST',
+      { name: 'New Project', rootDir: subDir, empty: false, overwrite: true });
+    assert(overwritten.ok && overwritten.data.workspace.id === newProject.data.workspace.id &&
+      runningIds.every(id => overwritten.data.workspace.terminals.some(
+        term => term.id === id && term.cwd === fs.realpathSync(subDir))),
+      'Overwriting a workspace updates terminal directories to the replacement root');
+    const selectFolder = folder => request(portBlank, tokenBlank, '/api/workspace/select', 'POST',
+      { path: folder, restartTerminals: true });
+    const invalid = await selectFolder(path.join(tmpRoot, 'missing-folder'));
+    assert(!invalid.ok && pids().every((pid, i) => pid && pid === oldPids[i]),
+      'An invalid folder leaves every running process intact');
+    const defaultsOnly = await request(portBlank, tokenBlank, '/api/workspace/select', 'POST', { path: subDir });
+    assert(defaultsOnly.ok && serverBlank.currentProjectCwd === fs.realpathSync(subDir) &&
+      pids().every((pid, i) => pid && pid === oldPids[i]),
+      'Changing the default folder without requesting a restart preserves all PIDs');
+    const switched = await selectFolder(otherRoot);
+    assert(switched.ok && !switched.data.warnings?.length, 'Folder switch succeeds without restart warnings');
+    const newPids = pids();
+    runningIds.forEach((id, i) => {
+      assert(oldPids[i] && newPids[i] && newPids[i] !== oldPids[i] &&
+        terminal(id).status === 'RUNNING' && terminal(id).cwd === fs.realpathSync(otherRoot),
+        id + ' restarts in the selected folder');
+    });
+    const unchanged = await selectFolder(otherRoot);
+    assert(unchanged.ok && pids().every((pid, i) => pid && pid === newPids[i]),
+      'Selecting the same folder leaves all processes intact');
+
+    // Simulate a CLI disappearing between workspace switches.
+    const originalClaudeBin = process.env.WORKBENCH_CLAUDE_BIN;
+    try {
+      process.env.WORKBENCH_CLAUDE_BIN = path.join(tmpRoot, 'missing-claude.exe');
+      const partial = await selectFolder(wsFolder);
+      assert(partial.ok && partial.data.warnings?.length === 1 && partial.data.warnings[0].includes('claude'),
+        'A failed restart identifies the affected terminal in the switch response');
+      assert(runningIds.slice(1).every((id, i) => terminal(id)?.status === 'RUNNING' &&
+        terminal(id).pid !== newPids[i + 1] && terminal(id).cwd === fs.realpathSync(wsFolder)),
+        'Other terminals restart even when the first CLI is unavailable');
+    } finally {
+      if (originalClaudeBin === undefined) delete process.env.WORKBENCH_CLAUDE_BIN;
+      else process.env.WORKBENCH_CLAUDE_BIN = originalClaudeBin;
+    }
+    const beforeRetry = pids();
+    const retry = await request(portBlank, tokenBlank, '/api/workspace/select', 'POST',
+      { path: wsFolder, restartTerminals: true, retryFailed: true });
+    assert(retry.ok && !retry.data.warnings?.length && terminal('claude')?.status === 'RUNNING' &&
+      terminal('claude').cwd === fs.realpathSync(wsFolder), 'Retry restores the failed CLI in the active folder');
+    assert(pids().slice(1).every((pid, i) => pid === beforeRetry[i + 1]),
+      'Retry preserves successful primary and extra terminal processes');
+
     // Close workspace
     const closeRes = await request(portBlank, tokenBlank, '/api/workspaces/close', 'POST');
     assert(closeRes.status === 200, 'POST /api/workspaces/close returns 200');
     assert(serverBlank.activeWorkspaceId === null, 'Active workspace cleared after close');
+
+    // The fixture below replaces the CLI, but profile validation still needs an executable.
+    process.env.WORKBENCH_CODEX_BIN = process.execPath;
+    const empty = await request(portBlank, tokenBlank, '/api/workspaces', 'POST',
+      { name: 'Codex project', rootDir: wsFolder });
+    const openCodex = () => request(portBlank, tokenBlank, `/api/workspaces/${empty.data.workspace.id}/open`, 'POST');
+    const tm = serverBlank.terminalManager;
+    assert((await openCodex()).ok && tm.instances.size === 0, 'Opening an empty workspace adds no default terminals');
+    const added = await request(portBlank, tokenBlank, '/api/terminals', 'POST', { profileId: 'codex', name: 'First Codex' });
+    const codexId = added.data.id;
+    assert(added.status === 201 && added.data.integration === 'codex' && tm.instances.size === 1,
+      'Codex can be the first and only terminal');
+    const originalConfig = tm.getTerminalConfig;
+    try {
+      tm.getTerminalConfig = () => ({
+        file: process.execPath, args: [path.join(ROOT, 'tests', 'fixtures', 'fake_fullscreen_cli.js')], env: {}
+      });
+      let output = '', exitCode;
+      tm.startTerminal(codexId, { cols: 120, rows: 40 }, chunk => { output += chunk; }, code => { exitCode = code; });
+      assert(await waitFor(() => output.includes('SIZE ')), 'First Codex terminal starts a full-screen CLI');
+      tm.resize(codexId, 169, 59);
+      assert(await waitFor(() => output.includes('SIZE 169x59')), 'Codex terminal redraws after resize');
+      tm.write(codexId, 'exit\r');
+      assert(await waitFor(() => exitCode === 0), 'Codex terminal reports the real CLI exit code');
+      await request(portBlank, tokenBlank, '/api/workspaces/close', 'POST');
+      assert((await openCodex()).ok && tm.instances.size === 1 && tm.instances.has(codexId),
+        'Reopening preserves only the manually added Codex terminal');
+      await request(portBlank, tokenBlank, '/api/workspaces/close', 'POST');
+    } finally {
+      tm.getTerminalConfig = originalConfig;
+    }
 
     // Non-existent rootDir test on open
     const invalidWs = serverBlank.store.saveWorkspace({

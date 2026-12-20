@@ -30,7 +30,7 @@ export class TerminalViewController {
     this.onStatusChange = onStatusChange;
     this.onToast = onToast;
     this.onAgentsChanged = onAgentsChanged;
-    this.activeTab = 'claude';
+    this.activeTab = null;
     this.peerStatuses = {};
     this.statuses = {};
     this.profiles = [];
@@ -38,9 +38,6 @@ export class TerminalViewController {
     this.contextByTerminal = new Map();
 
     this.sessions = {};
-    for (const id of PRIMARY_IDS) {
-      this.sessions[id] = this._newSession(id, `term-container-${id}`, { primary: true });
-    }
 
     this.pidEl = document.getElementById('term-pid');
     this.sizeEl = document.getElementById('term-size');
@@ -122,11 +119,13 @@ export class TerminalViewController {
 
   init() {
     for (const id of PRIMARY_IDS) {
-      this._initTerminal(id);
+      // Keep the legacy tab buttons, but allocate panes and sockets only for
+      // terminals reported by the current workspace.
       const btn = document.getElementById(`tab-${id}`);
       if (btn) this._bindTabRename(btn, id);
+      if (btn) btn.hidden = true;
     }
-    this.switchTab('claude');
+    this.switchTab(null);
     this.loadProfiles();
   }
 
@@ -392,7 +391,7 @@ export class TerminalViewController {
       label: status.label,
       profileId: status.profileId,
       integration: status.integration,
-      primary: false
+      primary: PRIMARY_IDS.includes(id)
     });
     this.sessions[id] = sess;
 
@@ -445,9 +444,9 @@ export class TerminalViewController {
     return sess;
   }
 
-  _destroySession(id) {
+  _destroySession(id, selectNext = true) {
     const sess = this.sessions[id];
-    if (!sess || sess.primary) return;
+    if (!sess) return;
     sess.closing = true;
     if (sess.reconnectTimer) clearTimeout(sess.reconnectTimer);
     if (sess.ws) {
@@ -458,12 +457,14 @@ export class TerminalViewController {
       try { sess.term.dispose(); } catch (e) {}
     }
     document.getElementById(sess.containerId)?.remove();
-    document.getElementById(`tab-${id}`)?.remove();
+    const tab = document.getElementById(`tab-${id}`);
+    if (sess.primary && tab) tab.hidden = true;
+    else tab?.remove();
     delete this.sessions[id];
     delete this.statuses[id];
 
-    if (this.activeTab === id) {
-      this.switchTab('claude');
+    if (selectNext && this.activeTab === id) {
+      this.switchTab(null);
     }
   }
 
@@ -654,6 +655,8 @@ export class TerminalViewController {
       .filter(s => s && s.integration && s.integration !== 'none')
       .map(s => ({
         id: s.id,
+        profileId: s.profileId,
+        integration: s.integration,
         label: s.name || s.label || s.id,
         status: s.status,
         mcpStatus: this.peerStatuses[s.id] ? this.peerStatuses[s.id].status : 'OFFLINE'
@@ -671,8 +674,9 @@ export class TerminalViewController {
   // ──────────────────────────────────────────────────────────────────────────
 
   switchTab(id) {
-    if (!this.sessions[id]) id = 'claude';
+    if (!this.sessions[id]) id = Object.keys(this.sessions)[0] || null;
     this.activeTab = id;
+    this.wrapperEl.closest('.terminal-pane')?.classList.toggle('no-terminals', !id);
 
     // 1. Update UI tab buttons
     document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -708,6 +712,7 @@ export class TerminalViewController {
 
     // 4. Safe resize calculation: call fitAddon ONLY after layout renders with non-zero dimensions
     requestAnimationFrame(() => {
+      if (activeSess.closing || this.activeTab !== id) return;
       const container = document.getElementById(activeSess.containerId);
       if (container && container.clientWidth > 0 && container.clientHeight > 0) {
         try {
@@ -906,6 +911,7 @@ export class TerminalViewController {
     };
 
     ws.onclose = () => {
+      if (sess.ws !== ws || sess.closing) return;
       sess.isRunning = false;
       if (this.activeTab === id && this.pidEl) {
         this.pidEl.textContent = '-';
@@ -918,6 +924,8 @@ export class TerminalViewController {
     for (const id of Object.keys(this.sessions)) {
       const sess = this.sessions[id];
       if (!sess || sess.closing) continue;
+      // The preceding terminal_status already started connections for new tabs.
+      if (sess.ws?.readyState === WebSocket.CONNECTING) continue;
       if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
         try { sess.ws.close(); } catch (e) {}
       }
@@ -932,16 +940,20 @@ export class TerminalViewController {
 
     // Remove tabs for terminals that no longer exist on the server (closed elsewhere)
     for (const id of Object.keys(this.sessions)) {
-      if (!this.sessions[id].primary && !statuses[id]) {
-        this._destroySession(id);
+      if (!statuses[id]) {
+        this._destroySession(id, false);
       }
+    }
+    for (const id of PRIMARY_IDS) {
+      const tab = document.getElementById(`tab-${id}`);
+      if (tab) tab.hidden = !statuses[id];
     }
 
     for (const [id, status] of Object.entries(statuses)) {
       if (!status) continue;
       this.statuses[id] = status;
 
-      const sess = PRIMARY_IDS.includes(id) ? this.sessions[id] : this._ensureDynamicSession(status);
+      const sess = this._ensureDynamicSession(status);
       if (!sess) continue;
       if (status.integration) sess.integration = status.integration;
       const displayName = status.name || status.label;
@@ -1001,6 +1013,9 @@ export class TerminalViewController {
       }
     }
 
+    if (!this.sessions[this.activeTab] && (this.activeTab || Object.keys(this.sessions).length)) {
+      this.switchTab(null);
+    }
     this._renderQueueMeta();
     this._emitAgentsChanged();
   }
@@ -1285,7 +1300,7 @@ export class TerminalViewController {
 
   _activeLabel() {
     const sess = this.sessions[this.activeTab];
-    return sess && !sess.primary ? sess.label : this.activeTab.toUpperCase();
+    return sess && !sess.primary ? sess.label : this.activeTab?.toUpperCase() || '';
   }
 
   clearActiveBuffer() {
@@ -1393,6 +1408,7 @@ export class TerminalViewController {
   }
 
   async _callTermAction(id, action) {
+    if (!this.sessions[id]) return;
     try {
       const sess = this.sessions[id];
 

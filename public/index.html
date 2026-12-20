@@ -36,9 +36,10 @@
         <span class="ws-active-name" id="ws-active-name-display">None</span>
       </button>
       <div id="workspace-menu" popover>
+        <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost" id="btn-ws-home" title="Create or open a workspace" hidden>Home</button>
         <div class="workspace-bar" role="group" aria-label="Working folder">
-          <select id="ws-quick-switch" class="select-input select-xs" title="Switch between authorized workspace roots" aria-label="Switch workspace" style="display:none;"></select>
-          <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost" id="btn-browse-folder" title="Browse for a project folder"><span id="browse-icon" aria-hidden="true"></span><span id="browse-label">Browse…</span></button>
+          <select id="ws-quick-switch" class="select-input select-xs" title="Open a saved workspace" aria-label="Switch workspace" style="display:none;"></select>
+          <button popovertarget="workspace-menu" popovertargetaction="hide" class="btn btn-xs btn-ghost" id="btn-browse-folder" title="Create a workspace from a folder"><span id="browse-icon" aria-hidden="true"></span><span id="browse-label">Browse…</span></button>
           <span id="workspace-path" dir="auto"></span>
         </div>
         <div class="ws-actions" id="ws-actions-group">
@@ -98,15 +99,14 @@
           <div class="control-group">
             <label for="agent-selector">Send to</label>
             <select id="agent-selector" class="select-input">
-              <option value="gemini" selected>Gemini CLI (Interactive Session)</option>
-              <option value="claude">Claude Code CLI (Interactive Session)</option>
+              <option value="">Choose a terminal</option>
             </select>
           </div>
         </div>
         <textarea id="task-prompt-input" class="textarea-input" placeholder="Describe the task for the selected terminal. To split work, start lines with a name: @Orion analyse the logs, @Atlas draft the design. You approve each task before it runs." aria-label="Task instructions"></textarea>
         <div class="composer-footer">
           <span class="composer-hint" title="Ctrl+Enter sends · Up arrow recalls history"><kbd>Ctrl</kbd><kbd>&crarr;</kbd> to send</span>
-          <button class="btn btn-primary" id="btn-dispatch-task" title="Dispatch task (Ctrl+Enter)">
+          <button class="btn btn-primary" id="btn-dispatch-task" title="Dispatch task (Ctrl+Enter)" disabled>
             <span class="btn-icon" id="icon-dispatch-btn"></span> Dispatch Task
           </button>
         </div>
@@ -176,9 +176,9 @@
         <button class="icon-btn icon-btn-accent" id="btn-term-new" title="Open a new terminal: Claude, Gemini, Codex, PowerShell, cmd or a custom profile" aria-label="New terminal">+ New</button>
         <div class="toolbar-divider" aria-hidden="true"></div>
         <div class="terminal-controls" role="toolbar" aria-label="Terminal controls">
-          <button class="icon-btn" id="btn-term-start" title="Start terminal" aria-label="Start terminal">Start</button>
+          <button class="icon-btn" id="btn-term-start" title="Play (start terminal)" aria-label="Play (start terminal)">Play</button>
           <button class="icon-btn" id="btn-term-restart" title="Restart terminal" aria-label="Restart terminal">Restart</button>
-          <button class="icon-btn icon-btn-danger" id="btn-term-stop" title="Terminate terminal process tree" aria-label="Terminate terminal">Terminate</button>
+          <button class="icon-btn icon-btn-danger" id="btn-term-stop" title="Stop terminal and child processes" aria-label="Stop terminal">Stop</button>
           <button class="icon-btn" id="btn-term-clear" title="Clear the visible buffer (nothing is sent to the process)" aria-label="Clear buffer">Clear Buffer</button>
         </div>
       </div>
@@ -203,8 +203,6 @@
         <span class="meta-item isolation-tag" id="tag-isolated" title="Keystrokes go straight to the terminal process; nothing is injected">Isolated</span>
       </div>
       <div class="terminal-body" id="terminal-wrapper">
-        <div id="term-container-claude" class="term-instance-container"></div>
-        <div id="term-container-gemini" class="term-instance-container" style="display: none;"></div>
       </div>
     </section>
 

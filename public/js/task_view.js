@@ -8,7 +8,8 @@ import { openLayer, closeLayer, isLayerOpen } from './ui_motion.js';
 import { computeElapsed, getTaskTimelineDurations, formatDuration } from './task_time.js';
 
 export class TaskViewController {
-  constructor({ token, onToast }) {
+  constructor({ token, onToast, createTerminal }) {
+    this.createTerminal = createTerminal;
     this.token = token;
     this.onToast = onToast;
     this.tasks = new Map(); // correlationId -> task
@@ -98,59 +99,84 @@ export class TaskViewController {
     this.historyIndex = -1;
   }
 
-  async loadInitialTasks() {
-    try {
-      const res = await fetch('/api/tasks', {
-        headers: { 'X-Session-Token': this.token }
-      });
-      const data = await res.json();
-      if (data && Array.isArray(data.tasks)) {
-        for (const task of data.tasks) {
-          this.tasks.set(task.correlationId, task);
-        }
-      }
-
-      this.renderList();
-      this.updateApprovalPill();
-    } catch (e) {
-      console.error('Failed to load initial tasks:', e);
-    }
+  loadInitialTasks() {
+    return this._loadTasks('/api/tasks');
   }
 
   setActiveWorkspaceId(id) {
+    this.pendingTasks = null;
     this.activeWorkspaceId = id || null;
+    this.setAgentTargets(this.agentTargets || []);
     this.renderList();
     this.updateApprovalPill();
   }
 
   async loadTasksForWorkspace(workspaceId) {
-    this.activeWorkspaceId = workspaceId || null;
-    if (!workspaceId) {
-      this.tasks.clear();
-      this.renderList();
-      this.updateApprovalPill();
-      return;
+    if (this.activeWorkspaceId !== workspaceId) {
+      this.requireTarget = false;
     }
+    if (!workspaceId || this.activeWorkspaceId !== workspaceId) this.tasks.clear();
+    this.setActiveWorkspaceId(workspaceId);
+    if (workspaceId) {
+      await this._loadTasks('/api/workspaces/' + encodeURIComponent(workspaceId) + '/tasks');
+    }
+  }
+
+  async _loadTasks(url) {
+    // Only the latest request may commit. Replay live updates over its snapshot.
+    const updates = new Map();
+    this.pendingTasks = updates;
     try {
-      const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/tasks`, {
-        headers: { 'X-Session-Token': this.token }
-      });
+      const res = await fetch(url, { headers: { 'X-Session-Token': this.token } });
       if (!res.ok) return;
       const data = await res.json();
-      this.tasks.clear();
-      if (Array.isArray(data.tasks)) {
-        for (const task of data.tasks) {
-          this.tasks.set(task.correlationId, task);
-        }
+      if (this.pendingTasks !== updates || !Array.isArray(data.tasks)) return;
+      const snapshot = new Map(data.tasks.map(task => [task.correlationId, task]));
+      for (const [id, task] of updates) {
+        snapshot.set(id, { ...snapshot.get(id), ...task });
       }
+      this.tasks = snapshot;
       this.renderList();
       this.updateApprovalPill();
     } catch (e) {
-      console.error('Failed to load tasks for workspace:', e);
+      console.error('Failed to load tasks:', e);
+    } finally {
+      if (this.pendingTasks === updates) this.pendingTasks = null;
+    }
+  }
+
+  _updateDispatchState() {
+    if (this.dispatchBtn) {
+      this.dispatchBtn.disabled = !!this.submitting || !!this.agentSelector?.disabled ||
+        !this.agentTargets?.some(agent => agent.id === this.agentSelector?.value);
     }
   }
 
   _bindEvents() {
+    this.agentSelector?.addEventListener('change', async () => {
+      const select = this.agentSelector;
+      if (select.disabled) return;
+      if (!select.value.startsWith('add:')) {
+        this.requireTarget = false;
+        this._updateDispatchState();
+        return;
+      }
+      const profile = select.value.slice(4);
+      const workspace = this.activeWorkspaceId;
+      select.disabled = true;
+      this._updateDispatchState();
+      let terminal;
+      try {
+        terminal = await this.createTerminal(profile);
+      } finally {
+        if (workspace === this.activeWorkspaceId) {
+          this.requireTarget = !terminal || !this.agentTargets.some(agent => agent.id === terminal.id);
+          select.value = this.requireTarget ? '' : terminal.id;
+        }
+        select.disabled = false;
+        this._updateDispatchState();
+      }
+    });
     // 1. Dispatch Button
     if (this.dispatchBtn) {
       this.dispatchBtn.addEventListener('click', () => this.submitTask());
@@ -578,6 +604,7 @@ export class TaskViewController {
   }
 
   async submitTask() {
+    if (this.agentSelector?.disabled || this.dispatchBtn.disabled) return;
     const rawPrompt = this.promptInput.value || '';
     const cleanPrompt = rawPrompt.trim();
     const mentionTasks = this.splitByMentions(cleanPrompt);
@@ -591,8 +618,15 @@ export class TaskViewController {
       return;
     }
 
+    const targetAgent = this.agentSelector?.value;
+    if (!this.agentTargets?.some(agent => agent.id === targetAgent)) {
+      this._showValidation('Choose an agent terminal before dispatching.');
+      this.agentSelector?.focus();
+      return;
+    }
     this._clearValidation();
-    this.dispatchBtn.disabled = true;
+    this.submitting = true;
+    this._updateDispatchState();
     this.dispatchBtn.textContent = 'Submitting...';
 
     const correlationId = `CORR_${Date.now()}_${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
@@ -606,7 +640,7 @@ export class TaskViewController {
         },
         body: JSON.stringify({
           correlationId,
-          targetAgent: (this.agentSelector && this.agentSelector.value) || 'gemini',
+          targetAgent,
           prompt: cleanPrompt,
           cwd: this.projectCwd,
           requiresApproval: true
@@ -632,14 +666,16 @@ export class TaskViewController {
     } catch (err) {
       this.onToast(`Dispatch failed: ${err.message}`, 'error');
     } finally {
-      this.dispatchBtn.disabled = false;
+      this.submitting = false;
+      this._updateDispatchState();
       this.dispatchBtn.innerHTML = `<span class="btn-icon">${getIcon('send', 12)}</span> Dispatch Task`;
     }
   }
 
   async _submitMentionTasks(rawPrompt, items) {
     this._clearValidation();
-    this.dispatchBtn.disabled = true;
+    this.submitting = true;
+    this._updateDispatchState();
     this.dispatchBtn.textContent = 'Submitting...';
     const created = [];
     try {
@@ -668,7 +704,8 @@ export class TaskViewController {
     } catch (err) {
       this.onToast(`Dispatch failed: ${err.message}${created.length ? ` (${created.length} task(s) were created)` : ''}`, 'error');
     } finally {
-      this.dispatchBtn.disabled = false;
+      this.submitting = false;
+      this._updateDispatchState();
       this.dispatchBtn.innerHTML = `<span class="btn-icon">${getIcon('send', 12)}</span> Dispatch Task`;
     }
   }
@@ -697,8 +734,8 @@ export class TaskViewController {
     this.agentTargets = agents;
     if (!this.agentSelector || typeof document === 'undefined') return;
 
-    const previous = this.agentSelector.value || 'gemini';
-    const signature = agents.map(a => `${a.id}|${a.label}|${a.mcpStatus}`).join(';');
+    const previous = this.agentSelector.value;
+    const signature = JSON.stringify([this.activeWorkspaceId, agents.map(a => [a.id, a.label, a.integration, a.mcpStatus])]);
     if (signature === this._agentSignature) return;
     const namesChanged = this._agentSignature !== undefined;
     this._agentSignature = signature;
@@ -709,6 +746,11 @@ export class TaskViewController {
     }
 
     this.agentSelector.innerHTML = '';
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = this.activeWorkspaceId || agents.length ? 'Choose a terminal' : 'Open a workspace first';
+    placeholder.disabled = true;
+    this.agentSelector.appendChild(placeholder);
     for (const a of agents) {
       const opt = document.createElement('option');
       opt.value = a.id;
@@ -716,14 +758,26 @@ export class TaskViewController {
       opt.textContent = `${a.label} (${a.id})${mcp}`;
       this.agentSelector.appendChild(opt);
     }
+    if (this.activeWorkspaceId && this.createTerminal) {
+      for (const [profile, label] of [['codex', 'Codex'], ['claude', 'Claude Code'], ['gemini', 'Gemini CLI']]) {
+        if (agents.some(a => a.integration === profile)) continue;
+        const opt = document.createElement('option');
+        opt.value = 'add:' + profile;
+        opt.textContent = 'Add ' + label + ' terminal';
+        this.agentSelector.appendChild(opt);
+      }
+    }
     const ids = agents.map(a => a.id);
-    this.agentSelector.value = ids.includes(previous) ? previous : (ids.includes('gemini') ? 'gemini' : (ids[0] || ''));
+    const fallback = ids.includes('gemini') ? 'gemini' : ids[0];
+    this.agentSelector.value = this.requireTarget ? '' : (ids.includes(previous) ? previous : fallback || '');
+    this._updateDispatchState();
   }
 
   upsertTask(task) {
     const existing = this.tasks.get(task.correlationId);
     const merged = existing ? { ...existing, ...task } : task;
     this.tasks.set(task.correlationId, merged);
+    this.pendingTasks?.set(task.correlationId, merged);
     this.renderList();
     this.updateApprovalPill();
 
@@ -738,6 +792,7 @@ export class TaskViewController {
 
     if (!task.liveChunks) task.liveChunks = '';
     task.liveChunks += chunk;
+    this.pendingTasks?.set(correlationId, task);
 
     if (this.selectedTaskId === correlationId) {
       const outputEl = document.getElementById('detail-output-stream');

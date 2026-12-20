@@ -99,10 +99,16 @@ async function main() {
     return;
   }
 
+  // Resolve the Codex profile even on machines without the CLI. The fixture below handles launch.
+  process.env.WORKBENCH_CODEX_BIN = process.execPath;
   const { homeDir, cleanup } = makeTempHome('ui_smoke_');
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'ui_smoke_work_'));
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ui_smoke_profile_'));
   const server = new WorkbenchServer({ cwd: work, port: 0, homeDir, blankStart: true, dbPath: path.join(work, 'smoke.db') });
+  const tm = server.terminalManager;
+  tm.getTerminalConfig = () => ({
+    file: process.execPath, args: [path.join(ROOT, 'tests', 'fixtures', 'fake_fullscreen_cli.js')], env: {}
+  });
   const pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
   server.store.setSetting('notice.privacyAcknowledged', true);
   server.store.setSetting('onboarding.completed', true);
@@ -177,10 +183,107 @@ async function main() {
       try {
         app.setWorkingFolderDisplay(cwd, [cwd, '/example/A & B']);
         const select = document.getElementById('ws-quick-switch');
-        return select.value === cwd && select.options[1].text === 'A & B'
+        return !select.value && ![...select.options].some(o => o.value)
           && document.getElementById('workspace-path').textContent === cwd;
       } finally { app.setWorkingFolderDisplay(cwd, roots || []); }
-    })()`), 'Workspace picker keeps folder names separate from the current path');
+    })()`), 'Authorized folders do not appear as saved workspaces');
+    assert(await waitFor(`document.querySelector('.ws-empty-state p')?.textContent === 'Create your first workspace to get started.'
+      && !document.querySelector('.ws-empty-state button')
+      && document.querySelector('#btn-welcome-new-workspace')?.offsetWidth > 0`), 'Empty workspace list has one creation action');
+    await cdp.eval("document.querySelector('#btn-welcome-new-workspace').click()");
+    assert(await waitFor("document.querySelector('#ws-input-name').offsetWidth > 0"), 'New Workspace opens the creation form');
+    await cdp.eval('window.workbenchApp.workspacesView.closeEditorModal()');
+    const project = path.join(work, 'A & B');
+    fs.mkdirSync(project);
+    await cdp.eval(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, opts) => {
+        if (url !== '/api/workspace/browse') return original(url, opts);
+        window.fetch = original;
+        return Promise.resolve(Response.json({ projectCwd: ${JSON.stringify(project)} }));
+      };
+      document.getElementById('btn-browse-folder').click();
+    })()`);
+    assert(await waitFor(`document.querySelector('#ws-input-name').value === 'A & B'
+      && document.querySelector('#ws-input-root').value === ${JSON.stringify(project)}
+      && !window.workbenchApp.workspacesView.activeWorkspaceId`), 'Browse prefills the creation form before saving');
+    await cdp.eval(`document.querySelector('#btn-modal-ws-save').click()`);
+    assert(await waitFor(`window.workbenchApp.workspacesView.activeWorkspace?.name === 'A & B'
+      && document.querySelector('#ws-quick-switch').options.length === 1
+      && document.querySelector('#ws-quick-switch').value === window.workbenchApp.workspacesView.activeWorkspaceId`),
+      'Browse saves and opens a workspace by ID');
+    const workspaceId = await cdp.eval('window.workbenchApp.workspacesView.activeWorkspaceId');
+    assert(await cdp.eval("!document.querySelector('#btn-term-tour, .terminal-empty-action')"), 'Only New remains for terminal creation');
+    for (const [button, title] of [['new', 'Create a new terminal'], ['start', 'Play'],
+      ['restart', 'Restart'], ['stop', 'Stop'], ['clear', 'Clear']]) {
+      assert(await waitFor(`(() => {
+        const rect = document.querySelector('#btn-term-${button}').getBoundingClientRect();
+        const spot = document.querySelector('#tour-spotlight')?.getBoundingClientRect();
+        return document.querySelector('#tour-card-title')?.textContent === '${title}'
+          && document.querySelector('#tour-btn-next').textContent === '${button === 'clear' ? 'Finish' : 'Next'}'
+          && rect.width > 0 && spot && Math.abs(spot.left + spot.width / 2 - rect.left - rect.width / 2) < 2
+          && Math.abs(spot.top + spot.height / 2 - rect.top - rect.height / 2) < 2;
+      })()`), `Terminal tour highlights ${title}`);
+      await cdp.eval("document.querySelector('#tour-btn-next')?.click()");
+    }
+    assert(await waitFor("!document.querySelector('#tour-card, .tour-preview, .terminal-controls[inert]')")
+      && tm.listInstances().length === 0, 'Finish removes the preview without creating terminals');
+    assert(tm.listInstances().length === 0, 'Creation registers no terminals, including shells');
+    assert(await cdp.eval("document.querySelectorAll('#btn-ws-home').length === 1 && !!document.querySelector('#workspace-menu #btn-ws-home')"),
+      'The only Home control belongs to the workspace dropdown');
+    for (const label of ['Home', 'Back to workspace']) {
+      assert(await cdp.eval(`!Array.from(document.querySelectorAll('button')).some(button =>
+        button.offsetWidth && button.textContent.trim() === ${JSON.stringify(label)})`),
+        `${label} has no standalone button while the workspace dropdown is closed`);
+      await cdp.eval("document.querySelector('#workspace-switcher-bar').click()");
+      assert(await waitFor(`document.querySelector('#workspace-menu:popover-open #btn-ws-home')?.offsetWidth > 0
+        && document.querySelector('#btn-ws-home').textContent === ${JSON.stringify(label)}`),
+        `${label} is visible in the workspace dropdown`);
+      await cdp.eval("document.querySelector('#btn-ws-home').click()");
+      assert(await waitFor(`!document.querySelector('#workspace-menu:popover-open')
+        && !!document.querySelector('#workspace-welcome-panel').offsetWidth === ${label === 'Home'}
+        && window.workbenchApp.workspacesView.activeWorkspaceId === ${JSON.stringify(workspaceId)}`),
+        `${label} closes the dropdown and changes views while keeping the active workspace`);
+    }
+    await cdp.eval(`window.workbenchApp.workspacesView.createFromFolder(${JSON.stringify(project)})`);
+    assert(await waitFor(`document.querySelector('#ws-input-name').offsetWidth > 0
+      && document.querySelector('#ws-input-name').value === 'A & B'`), 'A saved folder still opens the editable form');
+    await cdp.eval(`window.workbenchApp.workspacesView.closeEditorModal()`);
+    assert(await waitFor(`window.workbenchApp.terminalView.getAgentTargets().length === 0`),
+      'A new workspace has no default agent terminals');
+    await cdp.eval(`(() => {
+      const select = document.querySelector('#agent-selector');
+      select.value = 'add:codex';
+      select.dispatchEvent(new Event('change'));
+    })()`);
+    assert(await waitFor(`window.workbenchApp.terminalView.getAgentTargets().length === 1`), 'New Task adds Codex');
+    const codex = await cdp.eval('window.workbenchApp.terminalView.getAgentTargets()[0]');
+    assert(codex?.integration === 'codex' && await waitFor(`document.querySelector('#agent-selector').value === ${JSON.stringify(codex.id)}`),
+      'New Task selects the first Codex terminal by instance ID');
+    await cdp.eval('window.workbenchApp.wsEvents.close()');
+    assert(await waitFor('window.workbenchApp.wsEvents.readyState === WebSocket.CLOSED'), 'Event stream disconnects');
+    server.store.saveTasks([{ correlationId: 'missed-call', workspaceId, fromAgent: 'claude',
+      toAgent: codex.id, state: 'COMPLETED', prompt: 'Offline delegation', createdAt: Date.now() }]);
+    assert(await waitFor("window.workbenchApp.taskView.tasks.has('missed-call') && +document.querySelector('#count-all').textContent > 0"),
+      'Reconnect restores a saved agent call to the task panel');
+    let output = '';
+    tm.startTerminal(codex.id, { cols: 120, rows: 40 }, chunk => { output += chunk; });
+    for (let i = 0; i < 80 && !output.includes('SIZE '); i++) await sleep(50);
+    tm.resize(codex.id, 169, 59);
+    for (let i = 0; i < 80 && !output.includes('SIZE 169x59'); i++) await sleep(50);
+    assert(output.includes('SIZE 169x59'), 'Full-screen CLI redraws after saving the workspace');
+    await cdp.eval(`document.getElementById('btn-ws-close').click()`);
+    await waitFor(`document.querySelector('#btn-dialog-confirm')?.offsetWidth > 0`);
+    await cdp.eval(`document.querySelector('#btn-dialog-confirm').click()`);
+    assert(await waitFor(`document.querySelector('#btn-welcome-new-workspace').offsetWidth > 0
+      && !window.workbenchApp.workspacesView.activeWorkspaceId`), 'Close returns to the workspace list');
+    assert(tm.terminals.get(codex.id)?.status !== 'RUNNING', 'Closing stops the CLI');
+    await cdp.eval("document.querySelector('#workspace-switcher-bar').click()");
+    assert(await waitFor(`document.querySelector('#workspace-menu:popover-open')
+      && document.querySelector('#btn-ws-home').offsetWidth === 0`), 'Home is hidden without an active workspace');
+    await cdp.eval(`(() => { const el = document.querySelector('#ws-quick-switch'); el.selectedIndex = 1; el.dispatchEvent(new Event('change')); })()`);
+    assert(await waitFor(`!document.querySelector('#workspace-welcome-panel').offsetWidth`), 'Quick list reopens the saved workspace');
+    assert(await cdp.eval("!document.querySelector('#tour-card')"), 'Reopening skips the terminal tour');
     await cdp.eval(`document.getElementById('btn-open-sessions').click()`);
     assert(await waitFor(`document.getElementById('btn-sessions-filter-codex').offsetWidth > 0`),
       'Codex filter is available even with no session history');
@@ -220,6 +323,7 @@ async function main() {
 
     // Start server 2 on a NEW port with the same database
     const server2 = new WorkbenchServer({ cwd: work, port: 0, homeDir, blankStart: false, dbPath: path.join(work, 'smoke.db') });
+    server2.terminalManager.getTerminalConfig = tm.getTerminalConfig;
     const { port: port2, sessionToken: token2 } = await server2.start();
     assert(port2 !== port, `New server instance bound to different port (${port2} vs ${port})`);
 

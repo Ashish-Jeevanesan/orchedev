@@ -28,9 +28,20 @@ function timeAgo(ts) {
   return `${day}d ago`;
 }
 
+export function confirmWorkspaceSwitch(target) {
+  return dialogService.confirm({
+    title: 'Switch Workspace',
+    message: 'Switch to "' + target + '" and restart all terminals? Running tasks may be interrupted.',
+    confirmText: 'Yes',
+    cancelText: 'No',
+    destructive: true
+  });
+}
+
 export class WorkspacesViewController {
-  constructor({ token, onToast = () => {}, onWorkspaceOpened = () => {}, onWorkspaceClosed = () => {} } = {}) {
+  constructor({ token, onToast = () => {}, onWorkspaceOpened = () => {}, onWorkspaceClosed = () => {}, onActiveRootChanged = () => {} } = {}) {
     this.token = token;
+    this.onActiveRootChanged = onActiveRootChanged;
     this.onToast = onToast;
     this.onWorkspaceOpened = onWorkspaceOpened;
     this.onWorkspaceClosed = onWorkspaceClosed;
@@ -41,6 +52,9 @@ export class WorkspacesViewController {
     this.lastOpenedId = null;
 
     // Elements: Header Switcher
+    this.homeButton = document.getElementById('btn-ws-home');
+    this.quickSwitch = document.getElementById('ws-quick-switch');
+    this.showHome = false;
     this.activeNameEl = document.getElementById('ws-active-name-display');
     this.btnSave = document.getElementById('btn-ws-save');
     this.btnSaveAs = document.getElementById('btn-ws-save-as');
@@ -75,6 +89,16 @@ export class WorkspacesViewController {
   }
 
   _bindEvents() {
+    this.homeButton?.addEventListener('click', () => {
+      this.showHome = !!this.activeWorkspace && !this.showHome;
+      this._updateViewMode();
+    });
+    this.quickSwitch?.addEventListener('change', () => {
+      const id = this.quickSwitch.value;
+      this.quickSwitch.value = this.activeWorkspaceId || '';
+      document.getElementById('workspace-menu')?.hidePopover?.();
+      this.openWorkspace(id);
+    });
     this.btnSave?.addEventListener('click', () => this.saveCurrentWorkspace());
     this.btnSaveAs?.addEventListener('click', () => this.openEditorModal({ isSaveAs: true }));
     this.btnSwitch?.addEventListener('click', () => this.openSwitchDialog());
@@ -122,6 +146,7 @@ export class WorkspacesViewController {
       if (!res.ok) return;
       const data = await res.json();
       this.workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
+      if (this.activeWorkspaceId !== data.activeId) this.showHome = false;
       this.activeWorkspaceId = data.activeId || null;
       this.lastOpenedId = data.lastOpenedId || null;
       this.activeWorkspace = this.workspaces.find(w => w.id === this.activeWorkspaceId) || null;
@@ -135,6 +160,17 @@ export class WorkspacesViewController {
   }
 
   _updateHeader() {
+    if (this.quickSwitch) {
+      const options = this.workspaces.map(w => new Option(w.name, w.id));
+      if (!this.activeWorkspace) {
+        const placeholder = new Option('Select workspace', '');
+        placeholder.disabled = true;
+        options.unshift(placeholder);
+      }
+      this.quickSwitch.replaceChildren(...options);
+      this.quickSwitch.value = this.activeWorkspaceId || '';
+      this.quickSwitch.style.display = this.workspaces.length ? 'block' : 'none';
+    }
     if (this.activeNameEl) {
       this.activeNameEl.textContent = this.activeWorkspace ? this.activeWorkspace.name : 'None';
       this.activeNameEl.title = this.activeWorkspace
@@ -154,7 +190,12 @@ export class WorkspacesViewController {
   }
 
   _updateViewMode() {
-    const hasActive = !!this.activeWorkspace;
+    const hasActive = !!this.activeWorkspace && !this.showHome;
+    if (this.homeButton) {
+      this.homeButton.hidden = !this.activeWorkspace;
+      this.homeButton.textContent = this.showHome ? 'Back to workspace' : 'Home';
+      this.homeButton.title = this.showHome ? 'Resume the active view' : 'Create or open a workspace';
+    }
 
     if (this.welcomePanel) {
       this.welcomePanel.style.display = hasActive ? 'none' : 'flex';
@@ -179,13 +220,9 @@ export class WorkspacesViewController {
         <div class="ws-empty-state">
           <div class="ws-empty-icon">${getIcon('folder-plus', 36, 'ws-icon-dim')}</div>
           <h3>No saved workspaces yet</h3>
-          <p>Create a workspace to preserve your project directory, open terminals, and task history.</p>
-          <button class="btn btn-primary" id="btn-empty-new-ws">+ Create Workspace</button>
+          <p>Create your first workspace to get started.</p>
         </div>
       `;
-      document.getElementById('btn-empty-new-ws')?.addEventListener('click', () => {
-        this.openEditorModal({ isSaveAs: false });
-      });
       return;
     }
 
@@ -220,7 +257,7 @@ export class WorkspacesViewController {
           </div>
           <div class="ws-card-actions">
             <button class="btn btn-sm ${isActive ? 'btn-secondary' : 'btn-primary'} btn-open-ws" data-id="${escapeHtml(w.id)}" title="Open workspace">
-              ${isActive ? 'Reopen' : 'Open'}
+              ${isActive ? 'Return' : 'Open'}
             </button>
             <button class="btn btn-sm btn-ghost btn-delete-ws" data-id="${escapeHtml(w.id)}" data-name="${escapeHtml(w.name)}" title="Delete workspace">
               Delete
@@ -248,8 +285,21 @@ export class WorkspacesViewController {
     });
   }
 
-  async openWorkspace(id) {
+  async openWorkspace(id, { created = false, confirmed = false } = {}) {
+    if (!id || this._openingWorkspace) return;
+    if (id === this.activeWorkspaceId) {
+      if (this.showHome) {
+        this.showHome = false;
+        this._updateViewMode();
+      }
+      return;
+    }
+    this._openingWorkspace = true;
     try {
+      if (this.activeWorkspaceId && !confirmed) {
+        const target = this.workspaces.find(w => w.id === id);
+        if (!await confirmWorkspaceSwitch(target?.name || id)) return;
+      }
       const res = await fetch(`/api/workspaces/${encodeURIComponent(id)}/open`, {
         method: 'POST',
         headers: {
@@ -274,13 +324,15 @@ export class WorkspacesViewController {
       }
 
       await this.refresh();
-      this.onWorkspaceOpened(data.workspace, data.warnings);
+      this.onWorkspaceOpened(data.workspace, data.warnings, { created });
     } catch (err) {
       await dialogService.alert({
         title: 'Workspace Error',
         message: err.message,
         icon: 'alert-triangle'
       });
+    } finally {
+      this._openingWorkspace = false;
     }
   }
 
@@ -470,14 +522,23 @@ export class WorkspacesViewController {
         headers: { 'X-Session-Token': this.token }
       });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Folder selection failed');
       if (data && !data.cancelled && data.projectCwd) {
         if (this.inputRootDir) {
           this.inputRootDir.value = data.projectCwd;
         }
       }
     } catch (err) {
-      console.error('Folder browse failed:', err);
+      this.onToast(err.message, 'error');
     }
+  }
+
+  async createFromFolder(rootDir) {
+    if (!rootDir) return;
+    const name = (rootDir.split(/[\\/]/).filter(Boolean).pop() || 'Workspace').slice(0, 64);
+    this.openEditorModal({ initialRootDir: rootDir });
+    this.inputName.value = name;
+    this.inputName.select();
   }
 
   async _submitEditorModal() {
@@ -502,20 +563,32 @@ export class WorkspacesViewController {
       return;
     }
 
+    await this._saveAndOpen(cleanName, rootDir);
+  }
+
+  async _saveAndOpen(cleanName, rootDir) {
     try {
+      const confirmed = !!this.activeWorkspaceId;
+      if (confirmed && !await confirmWorkspaceSwitch(cleanName + ' (' + rootDir + ')')) return;
+
       let res = await fetch('/api/workspaces', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Session-Token': this.token
         },
-        body: JSON.stringify({ name: cleanName, rootDir })
+        body: JSON.stringify({ name: cleanName, rootDir, empty: !this._pendingSaveAs })
       });
 
+      const created = res.ok;
       if (res.status === 409) {
+        // Updating the open workspace keeps its live tabs, just like Save.
+        const keepLayout = this._pendingSaveAs || this.activeWorkspace?.name.toLowerCase() === cleanName.toLowerCase();
         const overwrite = await dialogService.confirm({
           title: 'Workspace Exists',
-          message: `A workspace named "${cleanName}" already exists. Do you want to overwrite it with the current configuration?`,
+          message: keepLayout
+            ? `Overwrite "${cleanName}" with the current terminal layout?`
+            : `Overwrite "${cleanName}"? This replaces its saved terminal layout with an empty one.`,
           confirmText: 'Overwrite',
           destructive: true,
           icon: 'alert-triangle'
@@ -529,7 +602,7 @@ export class WorkspacesViewController {
             'Content-Type': 'application/json',
             'X-Session-Token': this.token
           },
-          body: JSON.stringify({ name: cleanName, rootDir, overwrite: true })
+          body: JSON.stringify({ name: cleanName, rootDir, empty: !keepLayout, overwrite: true })
         });
       }
 
@@ -544,11 +617,16 @@ export class WorkspacesViewController {
       }
 
       this.closeEditorModal();
+      this.showHome = false;
+      await this.refresh();
       this.onToast(`Workspace "${cleanName}" saved`, 'success');
       // Automatically activate the newly created workspace
-      if (data.workspace?.id) {
-        await this.openWorkspace(data.workspace.id);
+      if (data.workspace?.id && data.workspace.id !== this.activeWorkspaceId) {
+        await this.openWorkspace(data.workspace.id, { confirmed, created });
       } else {
+        if (confirmed && data.workspace?.rootDir) {
+          await this.onActiveRootChanged(data.workspace.rootDir);
+        }
         await this.refresh();
       }
     } catch (err) {

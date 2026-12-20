@@ -11,11 +11,11 @@ import { LayoutController, openLayer, closeLayer } from './ui_motion.js';
 import { SessionsViewController } from './sessions_view.js';
 import { SkillsViewController } from './skills_view.js';
 import { UsageView } from './usage_view.js';
-import { WorkspacesViewController } from './workspaces_view.js';
+import { WorkspacesViewController, confirmWorkspaceSwitch } from './workspaces_view.js';
 import { NotificationService } from './notification_service.js';
 import { ThemeService } from './theme_service.js';
 import { uiPrefs } from './ui_prefs.js';
-import { GuidedTour } from './guided_tour.js';
+import { GuidedTour, TERMINAL_STEPS } from './guided_tour.js';
 
 function extractAndClearToken() {
   const hash = window.location.hash;
@@ -81,6 +81,7 @@ class WorkbenchApp {
 
     this.taskView = new TaskViewController({
       token: this.token,
+      createTerminal: profileId => this.terminalView.createTerminal(profileId),
       onToast: (msg, type) => this.activityView.toast(msg, type)
     });
 
@@ -88,7 +89,9 @@ class WorkbenchApp {
       token: this.token,
       onStatusChange: (statuses) => this.terminalView.updateProcessStatuses(statuses),
       onToast: (msg, type) => this.activityView.toast(msg, type),
-      onAgentsChanged: (agents) => this.taskView.setAgentTargets(agents)
+      onAgentsChanged: (agents) => this.taskView.setAgentTargets(
+        this.blankStart && !this.activeWorkspaceId ? [] : agents
+      )
     });
 
     // Resizable / collapsible side panes (spring-driven, interruptible)
@@ -129,18 +132,19 @@ class WorkbenchApp {
 
     this.workspacesView = new WorkspacesViewController({
       token: this.token,
+      onActiveRootChanged: path => this._switchWorkingFolder(path, { confirmed: true }),
       onToast: (msg, type) => this.activityView.toast(msg, type),
-      onWorkspaceOpened: async (ws, warnings) => {
+      onWorkspaceOpened: async (ws, warnings, { created } = {}) => {
         this.activeWorkspaceId = ws.id;
+        this.taskView.setAgentTargets(this.terminalView.getAgentTargets());
         this.setWorkingFolderDisplay(ws.rootDir);
+        if (created) new GuidedTour({ steps: TERMINAL_STEPS }).start();
         await this.taskView.loadTasksForWorkspace(ws.id);
-        if (this.terminalView) {
-          const tabToOpen = Array.isArray(ws.terminals) && ws.terminals[0]?.id ? ws.terminals[0].id : 'claude';
-          this.terminalView.switchTab(tabToOpen);
-        }
+        if (ws.terminals?.[0]?.id) this.terminalView?.switchTab(ws.terminals[0].id);
       },
       onWorkspaceClosed: () => {
         this.activeWorkspaceId = null;
+        this.taskView.setAgentTargets([]);
         this.taskView.loadTasksForWorkspace(null);
       }
     });
@@ -198,6 +202,8 @@ class WorkbenchApp {
       }
       if (this._wsEverConnected) {
         this.refreshUsage();
+        if (this.activeWorkspaceId) this.taskView.loadTasksForWorkspace(this.activeWorkspaceId);
+        else if (!this.blankStart) this.taskView.loadInitialTasks();
         // skills_changed events sent while disconnected were missed.
         this.skillsView?.onReconnect();
       }
@@ -279,11 +285,13 @@ class WorkbenchApp {
           const ws = msg.payload?.workspace;
           if (ws?.rootDir) this.setWorkingFolderDisplay(ws.rootDir);
           this.activeWorkspaceId = ws?.id || null;
+          this.taskView.setAgentTargets(this.terminalView.getAgentTargets());
           this.workspacesView?.refresh();
           if (ws?.id) this.taskView?.loadTasksForWorkspace(ws.id);
           this.terminalView?.reconnectAll();
         } else if (msg.type === 'workspace_closed') {
           this.activeWorkspaceId = null;
+          this.taskView.setAgentTargets([]);
           this.workspacesView?.refresh();
           this.taskView?.loadTasksForWorkspace(null);
         } else if (msg.type === 'workspace_changed') {
@@ -963,17 +971,6 @@ class WorkbenchApp {
 
     const pathLabel = document.getElementById('workspace-path');
     if (pathLabel) pathLabel.textContent = cwd || '';
-    const switchEl = document.getElementById('ws-quick-switch');
-    if (!switchEl) return;
-    const roots = [...new Set([...(this.allowedRoots || []), cwd].filter(Boolean))];
-    this.allowedRoots = roots;
-    const names = roots.map(root => root.split(/[\\/]/).filter(Boolean).pop() || root);
-    switchEl.replaceChildren(...roots.map((root, i) => {
-      const name = names[i];
-      const label = names.indexOf(name) === names.lastIndexOf(name) ? name : root;
-      return new Option(label, root, false, root === cwd);
-    }));
-    switchEl.style.display = roots.length > 1 ? 'block' : 'none';
   }
 
   async _verifySession() {
@@ -1035,36 +1032,45 @@ class WorkbenchApp {
     }
   }
 
-  _bindGlobalActions() {
-    // 2. Quick Switch Dropdown for Authorized Roots
-    const switchEl = document.getElementById('ws-quick-switch');
-    if (switchEl) {
-      switchEl.addEventListener('change', async (e) => {
-        const targetPath = e.target.value;
-        if (!targetPath || targetPath === this.projectCwd) return;
-
-        try {
-          const res = await fetch('/api/workspace/select', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Session-Token': this.token
-            },
-            body: JSON.stringify({ path: targetPath })
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Failed to switch workspace');
-
-          this.setWorkingFolderDisplay(data.projectCwd);
-          this.activityView.toast(`Switched working folder to: ${data.projectCwd}`, 'info');
-        } catch (err) {
-          this.activityView.toast(`Workspace switch failed: ${err.message}`, 'error');
-          // Revert selection
-          switchEl.value = this.projectCwd;
-        }
-      });
+  async _switchWorkingFolder(targetPath, { confirmed = false } = {}) {
+    if (!targetPath || targetPath === this.projectCwd || this._switchingFolder) return;
+    this._switchingFolder = true;
+    try {
+      if (!confirmed && !await confirmWorkspaceSwitch(targetPath)) return;
+      const select = async (options = {}) => {
+        const res = await fetch('/api/workspace/select', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': this.token },
+          body: JSON.stringify({ path: targetPath, restartTerminals: true, ...options })
+        });
+        const result = await res.json();
+        if (!res.ok) throw new Error(result.error || 'Failed to switch workspace');
+        return result;
+      };
+      const data = await select();
+      this.setWorkingFolderDisplay(data.projectCwd);
+      if (data.warnings?.length) {
+        const retry = await dialogService.confirm({
+          title: 'Some terminals could not restart',
+          message: data.warnings.join('\n') + '\n\nRetry only the failed terminals?',
+          confirmText: 'Yes',
+          cancelText: 'No'
+        });
+        if (!retry) return;
+        const result = await select({ retryFailed: true });
+        if (result.warnings?.length) this.activityView.toast(result.warnings.join(' | '), 'warning');
+        else this.activityView.toast('Terminal retry completed', 'info');
+      } else {
+        this.activityView.toast('Switched working folder to ' + data.projectCwd, 'info');
+      }
+    } catch (err) {
+      this.activityView.toast('Workspace switch failed: ' + err.message, 'error');
+    } finally {
+      this._switchingFolder = false;
     }
+  }
 
+  _bindGlobalActions() {
     // 3. Browse Folder Dialog (Windows native PowerShell dialog)
     const browseBtn = document.getElementById('btn-browse-folder');
     if (browseBtn) {
@@ -1077,10 +1083,8 @@ class WorkbenchApp {
             headers: { 'X-Session-Token': this.token }
           });
           const data = await res.json();
-          if (data.projectCwd && !data.cancelled) {
-            this.setWorkingFolderDisplay(data.projectCwd);
-            this.activityView.toast(`Working folder updated: ${data.projectCwd}`, 'info');
-          }
+          if (!res.ok) throw new Error(data.error || 'Folder selection failed');
+          if (!data.cancelled) await this.workspacesView.createFromFolder(data.projectCwd);
         } catch (err) {
           this.activityView.toast(`Folder browse error: ${err.message}`, 'error');
         } finally {
