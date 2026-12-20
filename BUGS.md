@@ -4031,3 +4031,9 @@ The task panel replaced live changes with an older HTTP snapshot. A delayed resp
 Only the latest load can apply its snapshot. The controller merges live changes received during that load, invalidates requests on close and reloads tasks on reconnect. No change to direct prompt tracking or database retention.
 
 Windows verification with isolated profiles passed test_task_targets.js (3/3), test_direct_prompts.js (105/105) and test_workspaces.js (102/102). The full-screen fake CLI ran under ConPTY, redrew at 169x59 and exited with code 0. Chrome and Edge each passed test_ui_smoke.js (81/81) and test_onboarding_ui.js (62/62). The UI checks covered reconnect recovery, the automatic five-step terminal tour on creation, no terminal launched by Finish and no replay on reopen. Existing AttachConsole and repeated-shutdown auto-save warnings appeared during teardown.
+
+## BUG-053: Locked dependencies included vulnerable versions
+
+`npm audit` reported five fixable advisories in the release dependency tree: a critical Windows command injection in `cross-spawn`, a high severity WebSocket denial of service in `ws`, and moderate issues in `@hono/node-server`, `hono` and `semver`.
+
+`npm audit fix` updated the lockfile to patched versions without changing declared dependency ranges. The audit now reports **0 vulnerabilities** (5/5 advisory-affected packages resolved). The full release test gate will verify compatibility before this release is cut.

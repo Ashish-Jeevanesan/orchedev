@@ -16,6 +16,9 @@ AI coding agents are powerful, but coordinating several of them safely is hard. 
 - **Any terminal:** Claude Code, Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or your own command, as many as you need.
 - **Durable work queue:** tasks one agent sends to another are stored on disk and survive restarts.
 - **Saved workspaces:** save a project folder with its open terminals, then reopen it later to get the same terminals and its task history back.
+- **Global skills:** import and review a skill once, approve its exact version, then enable it for Claude Code, Gemini CLI or Codex across workspaces. Personal and hand-edited copies are preserved.
+- **Direct prompts in Activity:** see prompts and slash commands typed into agent terminals, track a prompt as a task, and choose how long prompt text is kept.
+- **Start workspaces cleanly:** new workspaces begin without terminals, so you choose what to open and which agent receives each task.
 - **Human control:** approve delegations, pause auto-run per terminal, hand a queued task to an idle terminal with **Pick up next**, answer native CLI permission prompts yourself. Approvals also show up as Windows or macOS notifications.
 - **Long tasks don't outgrow the context:** each agent tab shows how full its context is. When it gets large, the agent writes a handoff and OrcheDev continues the task in a fresh session. Workers can also start every task in a fresh session.
 - **Stays within limits:** OrcheDev keeps itself and its terminals under a memory limit (70% of RAM by default) and pauses new work instead of slowing your computer down.

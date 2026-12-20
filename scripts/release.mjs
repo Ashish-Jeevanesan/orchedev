@@ -69,6 +69,7 @@ const TEST_GATE = [
   'node tests/test_worker_reconnect.js',
   'node tests/test_worker_sessions.js',
   'node tests/test_direct_prompts.js',
+  'node tests/test_task_targets.js',
   ...(fs.existsSync('tests/test_workspaces.js') ? ['node tests/test_workspaces.js'] : []),
 ];
 

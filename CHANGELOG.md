@@ -5,7 +5,15 @@ All notable changes to OrcheDev are listed here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
-- **Global skills.** A new **Skills** window (in the header, and in Settings) installs skills for Claude Code, Gemini CLI and Codex in every workspace. Import a skill folder, a `SKILL.md`, or a `.zip` / `.skill` archive, review its files and `SKILL.md`, and approve the exact version by its hash. You can turn a skill on or off for each CLI, review and approve updates, roll back to the previous version, or delete it. The window also shows sync conflicts (personal and hand-edited copies are never overwritten) and lists terminals that need a restart; only the idle ones you choose are restarted.
+- **Global skills.** Import a skill, review its files and approve the exact version for Claude Code, Gemini CLI and Codex. Enable, update, roll back or remove skills across workspaces; personal and hand-edited copies are preserved.
+- **Direct prompts in Activity.** Messages and slash commands you type directly into an agent terminal are recorded locally. You can track a prompt as a task and set how long prompt text is kept.
+
+### Changed
+- **Workspaces start empty.** Choose which terminals to open in each new workspace. Switching folders asks before restarting running terminals, and New Task requires a selected agent.
+
+### Fixed
+- **Tasks stay visible after reconnects.** Work received while the events connection is down is loaded when it reconnects, without an older workspace snapshot replacing newer task updates.
+- **Updated vulnerable dependencies.** Windows process launching and WebSocket dependencies now include fixes for reported security advisories.
 
 ## [0.9.1] - 2026-12-10
 
