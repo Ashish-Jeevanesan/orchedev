@@ -1905,7 +1905,27 @@ export class WorkbenchServer {
         }
 
         const realResolved = fs.realpathSync(resolved);
-        this.workspaceAuth.addAllowedRoot(realResolved);
+        const sameFolder = !path.relative(this.currentProjectCwd, realResolved);
+        if (data.retryFailed && !sameFolder) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'The working folder has changed. Retry cancelled.' }));
+        }
+        if (sameFolder && !(data.retryFailed === true && data.restartTerminals === true && this._failedFolderRestarts?.size)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ projectCwd: this.currentProjectCwd }));
+        }
+        if (!this.workspaceAuth.addAllowedRoot(realResolved)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Directory is not allowed as a workspace root' }));
+        }
+        // Only the confirmed UI switch opts into interrupting existing sessions.
+        const running = data.restartTerminals === true
+          ? Object.entries(this.terminalManager.getAllStatuses()).filter(([id, term]) =>
+            sameFolder ? this._failedFolderRestarts.has(id) && term.status !== 'RUNNING' : term.status === 'RUNNING')
+          : [];
+        const failed = new Set();
+        this._failedFolderRestarts = failed;
+        if (running.length) this._recordSessionPairing();
         if (this.intercomService) {
           this.intercomService.addAllowedRoot(realResolved);
         }
@@ -1913,11 +1933,26 @@ export class WorkbenchServer {
         this.cliSessionRegistry = new CliSessionRegistry({ cwd: realResolved, homeDir: this.homeDir });
         this.terminalManager.setProjectCwd(realResolved);
         this.coordinatorService.setProjectCwd(realResolved);
+        const warnings = [];
+        for (const [id, { cols, rows }] of running) {
+          try {
+            this._releaseAgentPeer(id, 'Working folder changed');
+            this.activity?.clear(id);
+            await this.terminalManager.restartTerminal(id, { cwd: realResolved, cols, rows });
+          } catch (err) {
+            failed.add(id);
+            warnings.push('Failed to restart ' + id + ': ' + err.message);
+          }
+        }
+        if (running.length) {
+          this._recordSessionPairing();
+          this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
+        }
         this._scheduleWorkspaceAutoSave();
         this.broadcastEvent('workspace_changed', { projectCwd: realResolved });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ projectCwd: realResolved }));
+        return res.end(JSON.stringify({ projectCwd: realResolved, warnings }));
       } catch (e) {
         if (e.message === 'Payload Too Large') return;
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1941,17 +1976,7 @@ export class WorkbenchServer {
         }
 
         const realResolved = fs.realpathSync(resolved);
-        this.workspaceAuth.addAllowedRoot(realResolved);
-        if (this.intercomService) {
-          this.intercomService.addAllowedRoot(realResolved);
-        }
-        this.currentProjectCwd = realResolved;
-        this.cliSessionRegistry = new CliSessionRegistry({ cwd: realResolved, homeDir: this.homeDir });
-        this.terminalManager.setProjectCwd(realResolved);
-        this.coordinatorService.setProjectCwd(realResolved);
-        this._scheduleWorkspaceAutoSave();
-        this.broadcastEvent('workspace_changed', { projectCwd: realResolved });
-
+        // Picking a directory only previews it. Confirmation uses /workspace/select.
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ projectCwd: realResolved }));
       } catch (err) {
@@ -2022,7 +2047,12 @@ export class WorkbenchServer {
         }
 
         const id = existing ? existing.id : `ws_${slugify(cleanName).slice(0, 30) || 'workspace'}_${crypto.randomBytes(3).toString('hex')}`;
-        const terminals = this._snapshotTerminals(realRootDir);
+        // Only Save As explicitly requests a copy of the live layout.
+        const terminals = data.empty === false ? this._snapshotTerminals(realRootDir) : [];
+        // A different project root must not inherit the previous project's running directories.
+        if (path.relative(this.currentProjectCwd, realRootDir)) {
+          for (const terminal of terminals) terminal.cwd = realRootDir;
+        }
 
         const saved = this.store.saveWorkspace({
           id,
@@ -3984,6 +4014,7 @@ export class WorkbenchServer {
     }
 
     // Set CWD across services
+    this._failedFolderRestarts = null;
     this.currentProjectCwd = realRootDir;
     this.cliSessionRegistry = new CliSessionRegistry({ cwd: realRootDir, homeDir: this.homeDir });
     this.terminalManager.setProjectCwd(realRootDir);
@@ -4020,6 +4051,8 @@ export class WorkbenchServer {
         await this._cleanupAndRemoveInstance(id, 'Terminal closed by workspace switch');
       }
     }
+
+    this.terminalManager.syncWorkspacePrimaries(savedIds);
 
     // 2. Recreate / spawn workspace terminals
     for (const saved of savedTerminals) {
@@ -4128,9 +4161,10 @@ export class WorkbenchServer {
     }
 
     const updatedWs = this.store.getWorkspace(ws.id);
+    // Reconcile tabs before workspace_opened reconnects them.
+    this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
     this.broadcastEvent('workspace_opened', { workspace: updatedWs, warnings });
     this.broadcastEvent('workspace_changed', { projectCwd: realRootDir, activeWorkspace: updatedWs });
-    this.broadcastEvent('terminal_status', this.terminalManager.getAllStatuses());
     if (this.intercomService) {
       this.broadcastEvent('peer_status', this.intercomService.getPeers().map(peer => {
         const i = this.terminalManager.getInstance(peer.agentId);
@@ -4146,6 +4180,7 @@ export class WorkbenchServer {
   }
 
   async _closeWorkspace() {
+    this._failedFolderRestarts = null;
     this._flushWorkspaceAutoSave();
 
     for (const [id] of this.terminalManager.terminals.entries()) {

@@ -3999,3 +3999,35 @@ Clear the loading flag before rendering and rebuild the registry on folder selec
 Local verification on 2026-12-14 passed 33 assertions in test_sessions_and_timers.js before the sandbox blocked the REST listener, plus three history rendering checks and test_cli_session_registry.js. Codex CLI 0.177.4 accepted the generated resume arguments with --help. Its app server read and resumed an isolated rollout with the expected session ID and prompt (2/2). The UI smoke suite now checks the Codex empty state, workspace path and icons.
 
 Gemini completed all four suites with 203 passes and zero failures. Sessions and timers passed 47 checks, UI smoke passed 52, Global Skills UI passed 75 and Gemini session switching passed 29.
+
+## BUG-049: Workspace quick list included unsaved folders
+
+The selector used allowed roots and the current path, so an authorized directory could appear without a saved workspace. Browse also bypassed the editable creation form. The selector now uses saved workspace IDs. Browse fills the folder and name even for a previously saved path, then Save opens the workspace.
+
+Verified with node tests/test_ui_smoke.js on Windows, 59 passed and 0 failed. The headless browser checked exclusion of an extra authorized path, form prefill, saving and reopening by ID. The native folder picker was simulated. A full-screen fake CLI ran under ConPTY, redrew at 169x59 and stopped on workspace close.
+
+## BUG-050: New workspaces inherited terminals and New Task could select the wrong agent
+
+Creating a workspace took the same terminal snapshot as Save As. Even a saved empty list left the fixed Claude and Gemini IDs in the live registry and the UI allocated their panes. New Task defaulted to Gemini when no target was selected. Review also caught a draft routing risk if adding Codex failed while another agent was open.
+
+New Workspace now requests an empty layout. Save As and confirmed overwrites retain snapshot behavior. Opening a workspace reconciles the registry and tabs with its saved IDs. New Task can add a missing agent and selects its returned instance ID. Failed creation leaves the draft intact and requires an explicit selection.
+
+Both tests in tests/test_task_targets.js passed (2/2). They cover named primary agents leaving and returning to the registry, shell-only workspaces, failed creation, multiple Codex IDs and mentions. Eight isolated HTTP checks passed, including reopening an empty workspace, rejecting missing agents and routing a task for approval to the new Codex instance.
+
+Tester verified the change on Windows with an isolated profile and stub CLIs. tests/test_workspaces.js passed 100/100. The full-screen fake CLI ran under ConPTY, redrew at 169x59 and exited with code 0. Reopening restored only the manually added Codex terminal. tests/test_ui_smoke.js passed 69/69 in headless Edge, including empty workspace creation and Codex selection by instance ID in New Task. The first Edge launch timed out before assertions. The retry passed. Tester reported nonfatal AttachConsole and finalized auto-save statement warnings on shutdown.
+
+## BUG-051: Workspace creation could still copy running terminals
+
+The workspace API treated an omitted empty flag as a request to snapshot live terminals. The duplicate-name retry omitted the flag, so New Workspace could inherit the current layout. A regression check creates a workspace while three CLIs are running and checks the saved list before opening it.
+
+Creation now defaults to zero terminals. Save As and confirmed updates to the open workspace explicitly retain the current layout. Overwriting a different workspace through New Workspace warns that it will clear the saved layout. Home is first in the workspace dropdown. The optional Terminal tour previews New, Play, Restart, Stop and Clear without launching a process.
+
+Windows verification with isolated profiles and CLI overrides passed tests/test_workspaces.js (101/101), tests/test_ui_smoke.js (78/78), tests/test_onboarding_ui.js (62/62) and tests/test_task_targets.js (2/2). The full-screen fake CLI ran under ConPTY, redrew at 169x59 and exited with code 0. Headless Edge checked each spotlight and confirmed zero terminals after Finish. The sandbox blocked ConPTY pipes and browser startup, so the live checks ran outside it. The workspace suite used a test executable override for the missing Claude command.
+
+## BUG-052: Agent tasks could disappear during workspace loads or remain missing after reconnect
+
+The task panel replaced live changes with an older HTTP snapshot. A delayed response could also replace the next workspace's list. The events socket refreshed skills and usage on reconnect but left tasks stale. A controlled regression test delivers two concurrent calls before the snapshot and resolves older requests last. The browser test disconnects the socket and saves a delegation in SQLite during the gap.
+
+Only the latest load can apply its snapshot. The controller merges live changes received during that load, invalidates requests on close and reloads tasks on reconnect. No change to direct prompt tracking or database retention.
+
+Windows verification with isolated profiles passed test_task_targets.js (3/3), test_direct_prompts.js (105/105) and test_workspaces.js (102/102). The full-screen fake CLI ran under ConPTY, redrew at 169x59 and exited with code 0. Chrome and Edge each passed test_ui_smoke.js (81/81) and test_onboarding_ui.js (62/62). The UI checks covered reconnect recovery, the automatic five-step terminal tour on creation, no terminal launched by Finish and no replay on reopen. Existing AttachConsole and repeated-shutdown auto-save warnings appeared during teardown.

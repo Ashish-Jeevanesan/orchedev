@@ -6,12 +6,40 @@
 import { prefersReducedMotion } from './ui_motion.js';
 import { getIcon } from './icons.js';
 
+export const TERMINAL_STEPS = [
+  {
+    selector: '#btn-term-new',
+    title: 'Create a new terminal',
+    body: 'Choose New, pick a terminal type, give it a name, then choose Open Terminal. This tour only previews the controls.'
+  },
+  {
+    selector: '#btn-term-start',
+    title: 'Play',
+    body: 'New terminals start when you open them. To run a stopped terminal again, select its tab and press Play.'
+  },
+  {
+    selector: '#btn-term-restart',
+    title: 'Restart',
+    body: 'Save your work first. Choose Restart and confirm to stop the selected process and launch a fresh session.'
+  },
+  {
+    selector: '#btn-term-stop',
+    title: 'Stop',
+    body: 'Choose Stop and confirm Terminate Process to end the command and its child processes. The tab stays open.'
+  },
+  {
+    selector: '#btn-term-clear',
+    title: 'Clear',
+    body: 'Clear removes the visible output. The process keeps running and receives no input.'
+  }
+];
+
 export const TOUR_STEPS = [
   {
     id: 'workspace-bar',
     selector: '#workspace-switcher-bar',
     title: 'Workspace Switcher',
-    body: 'Switch between git repositories, workspaces, or open new project folders. All tasks and terminal sessions belong to your active workspace.'
+    body: 'Open this menu to switch workspaces or return Home. New workspaces start empty. Choose New to add a terminal.'
   },
   {
     id: 'terminal-tabs',
@@ -39,16 +67,28 @@ export const TOUR_STEPS = [
     body: 'Toggle unattended autonomous execution for overnight runs. Runs Gemini in YOLO mode while OrcheDev enforces hard policy deny-rules.'
   },
   {
-    id: 'settings',
-    selector: '#btn-settings',
-    title: 'Settings',
-    body: 'Configure automatic update checks, agent memory limits, idle hibernation, and external tool integrations.'
+    id: 'sessions',
+    selector: '#btn-open-sessions',
+    title: 'Sessions',
+    body: 'Filter past sessions by agent, then select a session to resume where you left off.'
+  },
+  {
+    id: 'skills',
+    selector: '#btn-open-skills',
+    title: 'Skills',
+    body: 'Select a skill to review before approving it. Approved skills are available to Claude Code, Gemini CLI, and Codex across all workspaces.'
   },
   {
     id: 'theme',
     selector: '#btn-theme-toggle',
     title: 'Appearance',
     body: 'Cycle between System, Dark, and Light themes. Stored on the server so your theme is ready before first paint.'
+  },
+  {
+    id: 'settings',
+    selector: '#btn-settings',
+    title: 'Settings',
+    body: 'Configure automatic update checks, agent memory limits, idle hibernation, and external tool integrations.'
   }
 ];
 
@@ -63,7 +103,8 @@ function isVisible(el) {
 }
 
 export class GuidedTour {
-  constructor({ onComplete = null } = {}) {
+  constructor({ onComplete = null, steps = TOUR_STEPS } = {}) {
+    this.steps = steps;
     this.onComplete = onComplete;
     this.currentIdx = 0;
     this.rootEl = null;
@@ -75,6 +116,12 @@ export class GuidedTour {
   }
 
   start() {
+    if (document.getElementById('orchedev-tour-root')) return;
+    if (this.steps === TERMINAL_STEPS) {
+      this.preview = document.querySelector('.no-terminals .terminal-controls');
+      this.preview?.classList.add('tour-preview');
+      if (this.preview) this.preview.inert = true;
+    }
     this.lastFocused = document.activeElement;
     this.currentIdx = 0;
 
@@ -92,7 +139,7 @@ export class GuidedTour {
   }
 
   next() {
-    if (this.currentIdx < TOUR_STEPS.length - 1) {
+    if (this.currentIdx < this.steps.length - 1) {
       this.currentIdx++;
       this._showCurrentStep();
     } else {
@@ -115,6 +162,10 @@ export class GuidedTour {
   }
 
   _teardown() {
+    if (this.preview) {
+      this.preview.classList.remove('tour-preview');
+      this.preview.inert = false;
+    }
     document.removeEventListener('keydown', this._onKeyDown, true);
     window.removeEventListener('resize', this._onResize);
 
@@ -183,7 +234,7 @@ export class GuidedTour {
 
   async _showCurrentStep() {
     if (!this.rootEl) return;
-    const step = TOUR_STEPS[this.currentIdx];
+    const step = this.steps[this.currentIdx];
     if (!step) {
       this.finish();
       return;
@@ -207,7 +258,7 @@ export class GuidedTour {
 
     // If still missing or hidden, skip to next step (Section 8 point 2)
     if (!isVisible(targetEl)) {
-      if (this.currentIdx < TOUR_STEPS.length - 1) {
+      if (this.currentIdx < this.steps.length - 1) {
         this.currentIdx++;
         await this._showCurrentStep();
       } else {
@@ -234,12 +285,12 @@ export class GuidedTour {
     const btnBack = this.rootEl.querySelector('#tour-btn-back');
     const btnNext = this.rootEl.querySelector('#tour-btn-next');
 
-    badge.textContent = `Step ${this.currentIdx + 1} of ${TOUR_STEPS.length}`;
+    badge.textContent = `Step ${this.currentIdx + 1} of ${this.steps.length}`;
     title.textContent = step.title;
     body.textContent = step.body;
 
     btnBack.style.display = this.currentIdx > 0 ? '' : 'none';
-    btnNext.textContent = this.currentIdx === TOUR_STEPS.length - 1 ? 'Finish' : 'Next';
+    btnNext.textContent = this.currentIdx === this.steps.length - 1 ? 'Finish' : 'Next';
 
     // Position tooltip card safely within viewport
     this._positionCard(card, rect);

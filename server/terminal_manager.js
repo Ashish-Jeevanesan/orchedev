@@ -295,6 +295,9 @@ export class TerminalManager {
       this.instanceCounters.set(id, 1);
     }
     for (const inst of this.instances.values()) inst.autoPickup = this._loadAutoPickup(inst.id);
+    // Legacy workspaces can still reference these fixed IDs. Keep their definitions
+    // separate from the live registry so an empty workspace has no routable agents.
+    this.primaryInstances = new Map(this.instances);
     this._hasWarnedAllowedExtensions = false;
     this._restoreInstances();
     this.migrateLegacyGeminiSettings();
@@ -740,6 +743,20 @@ export class TerminalManager {
     });
     this._notifyInstanceCreated(instance);
     return instance;
+  }
+
+  syncWorkspacePrimaries(savedIds) {
+    for (const [id, instance] of this.primaryInstances) {
+      if (savedIds.has(id)) {
+        this.instances.set(id, instance);
+      } else {
+        // The workspace switch has already terminated absent processes.
+        this.instances.delete(id);
+        this.terminals.delete(id);
+        this._lastSize.delete(id);
+        this.activeInstanceIds.delete(id);
+      }
+    }
   }
 
   async removeInstance(id) {
