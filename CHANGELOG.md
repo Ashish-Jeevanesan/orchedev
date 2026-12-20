@@ -2,7 +2,7 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-20
 
 ### Added
 - **Global skills.** Import a skill, review its files and approve the exact version for Claude Code, Gemini CLI and Codex. Enable, update, roll back or remove skills across workspaces; personal and hand-edited copies are preserved.
