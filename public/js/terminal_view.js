@@ -12,7 +12,9 @@ const PRIMARY_IDS = ['claude', 'gemini'];
 const PROFILE_ICONS = {
   claude: 'bot',
   gemini: 'sparkles',
-  codex: 'code'
+  codex: 'code',
+  opencode: 'code',
+  antigravity: 'sparkles'
 };
 
 function escapeHtml(str) {

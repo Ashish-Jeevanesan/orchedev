@@ -25,6 +25,13 @@ const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const BRIDGE_SCRIPT = path.join(PROJECT_ROOT, 'server', 'mcp', 'workbench_mcp_bridge.js');
 const TASKS_FILE = path.join(PROJECT_ROOT, '.workbench_tasks.json');
+const PROFILE_OVERRIDE_KEYS = [
+  'WORKBENCH_CLAUDE_BIN',
+  'WORKBENCH_GEMINI_BIN',
+  'WORKBENCH_CODEX_BIN',
+  'WORKBENCH_OPENCODE_BIN',
+  'WORKBENCH_ANTIGRAVITY_BIN'
+];
 
 let passed = 0;
 let failed = 0;
@@ -154,6 +161,8 @@ async function run() {
 
   let server = null;
   const clients = [];
+  const savedProfileOverrides = Object.fromEntries(PROFILE_OVERRIDE_KEYS.map((key) => [key, process.env[key]]));
+  for (const key of PROFILE_OVERRIDE_KEYS) process.env[key] = path.join(__dirname, 'helpers', 'stub_cli.mjs');
 
   try {
     // ──────────────────────────────────────────────────────────────────────
@@ -161,10 +170,16 @@ async function run() {
     // ──────────────────────────────────────────────────────────────────────
     const store = new TerminalProfileStore({ storePath: profileStorePath });
     const ids = store.list({ withAvailability: false }).map(p => p.id);
-    for (const id of ['claude', 'gemini', 'codex', 'powershell', 'cmd']) {
+    for (const id of ['claude', 'gemini', 'codex', 'opencode', 'antigravity', 'powershell', 'cmd']) {
       assert(ids.includes(id), `Built-in profile '${id}' present`);
     }
-    assert(BUILTIN_PROFILES.length === 5, 'Exactly five built-in presets');
+    assert(BUILTIN_PROFILES.length === 7, 'Exactly seven built-in presets');
+    const openCodeProfile = store.get('opencode');
+    const antigravityProfile = store.get('antigravity');
+    assert(openCodeProfile.command === 'opencode' && openCodeProfile.commandEnv === 'WORKBENCH_OPENCODE_BIN' && openCodeProfile.integration === 'opencode',
+      'OpenCode preset uses its command override and dedicated MCP integration');
+    assert(antigravityProfile.command === 'agy' && antigravityProfile.commandEnv === 'WORKBENCH_ANTIGRAVITY_BIN' && antigravityProfile.integration === 'env',
+      'Antigravity preset uses agy, its command override and generic agent integration');
 
     let err = null;
     try { validateProfileInput({ name: '', command: 'x' }); } catch (e) { err = e; }
@@ -239,6 +254,24 @@ async function run() {
     assert(!primaryArgs.includes('--role') && primaryArgs.includes('claude'), 'Primary Claude config unchanged (no role override)');
     assert(!fs.existsSync(path.join(tempWorkspace, '.workbench')), 'Project folder not polluted with Claude MCP configs');
 
+    const userOpenCodeConfigPath = path.join(tempWorkspace, 'opencode.json');
+    const userOpenCodeConfig = JSON.stringify({ theme: 'catppuccin', model: 'user-selected' }, null, 2);
+    fs.writeFileSync(userOpenCodeConfigPath, userOpenCodeConfig, 'utf8');
+    const openCode = tm.createInstance({ profileId: 'opencode', label: 'Orion' });
+    const oc = tm.getTerminalConfig(openCode.id, tempWorkspace);
+    const ocPath = oc.env.OPENCODE_CONFIG;
+    const ocJson = JSON.parse(fs.readFileSync(ocPath, 'utf8'));
+    const ocServer = ocJson.mcp.servers[`orchedev-${openCode.id}`];
+    assert(openCode.integration === 'opencode' && ocPath && fs.existsSync(ocPath), 'OpenCode gets a per-terminal config under the temp directory');
+    assert(ocServer.type === 'local' && ocServer.command[0] === process.execPath && ocServer.command[1] === BRIDGE_SCRIPT,
+      'OpenCode config starts the existing MCP bridge using the current Node executable');
+    assert(ocServer.environment.WORKBENCH_AGENT_ID === '{env:WORKBENCH_AGENT_ID}' && ocServer.environment.WORKBENCH_AGENT_ROLE === '{env:WORKBENCH_AGENT_ROLE}' && oc.env.WORKBENCH_AGENT_ID === openCode.id && oc.env.WORKBENCH_AGENT_ROLE === 'both' && oc.env.WORKBENCH_AGENT_NAME === 'Orion',
+      'OpenCode config maps this terminal ID and role through environment substitutions');
+    assert(!fs.readFileSync(ocPath, 'utf8').includes(tm.sessionToken) && !oc.args.join(' ').includes(tm.sessionToken),
+      'OpenCode config and CLI arguments do not contain the session token');
+    assert(!path.resolve(ocPath).startsWith(path.resolve(tempWorkspace) + path.sep), 'OpenCode config stays outside the project folder');
+    assert(fs.readFileSync(userOpenCodeConfigPath, 'utf8') === userOpenCodeConfig, 'Existing project OpenCode configuration is preserved');
+
     const gem2 = tm.createInstance({ profileId: 'gemini', label: 'Gemini helper' });
     const g2 = tm.getTerminalConfig(gem2.id, tempWorkspace);
     assert(gem2.id === 'gemini-2' && gem2.label === 'Gemini helper', 'gemini-2 created with custom label');
@@ -284,6 +317,8 @@ async function run() {
     assert(unknownErr && unknownErr.status === 404, 'Unknown profile rejected with 404');
     await tm.shutdownAll();
     assert(!fs.existsSync(c2File), 'Generated per-instance config files removed on shutdown');
+    assert(!fs.existsSync(ocPath), 'Generated OpenCode config removed on shutdown');
+    assert(fs.readFileSync(userOpenCodeConfigPath, 'utf8') === userOpenCodeConfig, 'Shutdown leaves existing project OpenCode configuration intact');
     const afterShutdown = fs.existsSync(geminiSettingsPath) ? JSON.parse(fs.readFileSync(geminiSettingsPath, 'utf8')) : {};
     assert(!afterShutdown.mcpServers && (afterShutdown.model === 'gemini-x' || !fs.existsSync(geminiSettingsPath)),
       'Shutdown prunes workbench entries from user-level Gemini settings without discarding Gemini\'s own changes');
@@ -304,6 +339,10 @@ async function run() {
     const profilesRes = await api('GET', '/api/terminal-profiles');
     assert(profilesRes.status === 200 && profilesRes.data.profiles.some(p => p.id === 'node-repl'), 'GET /api/terminal-profiles lists presets and custom profiles');
     assert(profilesRes.data.profiles.find(p => p.id === 'powershell').available === true, 'PowerShell preset reported as available');
+    for (const id of ['opencode', 'antigravity']) {
+      const profile = profilesRes.data.profiles.find(p => p.id === id);
+      assert(profile?.available === true && profile.integration === (id === 'opencode' ? 'opencode' : 'env'), `GET /api/terminal-profiles exposes available ${id} agent preset`);
+    }
 
     const badProfile = await api('POST', '/api/terminal-profiles', { name: 'x', command: '' });
     assert(badProfile.status === 400, 'Invalid custom profile rejected with 400');
@@ -338,6 +377,74 @@ async function run() {
     await waitFor(() => envTerm.output.includes('TOKENLEN='), 10000);
     assert(envTerm.output.includes(`AGENT=${tokenProbe.data.id}`) && envTerm.output.includes('TOKENLEN=48'),
       "'env' integration receives WORKBENCH_AGENT_ID and token");
+
+    // BUG-054: exercise both new built-ins through the real server and PTY with the
+    // full-screen stub. Each profile override points to this fake CLI process.
+    for (const profileId of ['opencode', 'antigravity']) {
+      const created = await api('POST', '/api/terminals', { profileId, label: `${profileId} BUG-054 test` });
+      const terminalId = created.data?.id;
+      assert(created.status === 201 && !!terminalId, `${profileId} opens as a terminal (HTTP ${created.status}: ${created.data?.error || 'no error'})`);
+      if (!terminalId) continue;
+      assert(server.terminalManager.getInstance(terminalId)?.integration === (profileId === 'opencode' ? 'opencode' : 'env') && server.terminalManager.listAgentInstances().some((agent) => agent.id === terminalId),
+        `${profileId} is included in the agent registry`);
+
+      const fakeCli = await connectTerminal(port, sessionToken, terminalId);
+      const ready = await waitFor(() => fakeCli.output.includes('Stub v') && fakeCli.output.includes('> '), 10000);
+      assert(ready, `${profileId} fake CLI starts in a real PTY`);
+      if (profileId === 'opencode') {
+        const mcpReady = await waitFor(() => fakeCli.output.includes('discover_peers') && fakeCli.output.includes('delegate_task'), 10000);
+        assert(mcpReady, 'OpenCode fake CLI reads its generated config and loads peer discovery and delegation tools over MCP');
+        const peerSeen = await waitFor(async () => (await api('GET', '/api/intercom/peers')).data.some(peer => peer.agentId === terminalId), 5000);
+        assert(peerSeen,
+          'OpenCode bridge registers its terminal with Intercom');
+
+        const codexTerminal = await api('POST', '/api/terminals', { profileId: 'codex', label: 'Codex MCP target' });
+        const ownInstance = server.serverInstanceId ? { ORCHEDEV_INSTANCE_ID: server.serverInstanceId } : {};
+        const codexPeer = new McpClient(['--agent', codexTerminal.data.id, '--port', String(port), '--token', sessionToken, '--cwd', PROJECT_ROOT], ownInstance);
+        await codexPeer.start();
+        clients.push(codexPeer);
+        const codexRegistered = await waitFor(async () => (await api('GET', '/api/intercom/peers')).data.some(peer => peer.agentId === codexTerminal.data.id), 5000);
+        assert(codexRegistered, 'Fake Codex peer registers as the OpenCode delegation target');
+
+        fakeCli.ws.send(JSON.stringify({ type: 'input', data: `delegate ${codexTerminal.data.id}\r` }));
+        const hasCorrelation = await waitFor(() => /Correlation ID:\s*CORR_[A-Za-z0-9_]+/.test(fakeCli.output), 5000);
+        const correlationMatch = fakeCli.output.match(/Correlation ID:\s*(CORR_[A-Za-z0-9_]+)/)?.[1];
+        assert(hasCorrelation && !!correlationMatch, 'OpenCode calls delegate_task through the configured bridge');
+        if (correlationMatch) {
+          await api('POST', `/api/intercom/approvals/${correlationMatch}/approve`, { approver: 'pnp-test' });
+          const inbox = JSON.parse((await codexPeer.call('get_inbox')).content[0].text).tasks;
+          assert(inbox.some(task => task.correlationId === correlationMatch), 'Codex receives OpenCode task in its MCP inbox');
+          await codexPeer.call('claim_task', { correlationId: correlationMatch });
+          await codexPeer.call('report_task_completion', { correlationId: correlationMatch, summary: 'OpenCode to Codex result delivered', modifiedFiles: [] });
+          fakeCli.ws.send(JSON.stringify({ type: 'input', data: `status ${correlationMatch}\r` }));
+          const gotStatus = await waitFor(() => fakeCli.output.includes('[OpenCode MCP status]'), 5000);
+          const taskResult = (await api('GET', `/api/intercom/tasks/${correlationMatch}`)).data;
+          const gotResult = gotStatus && taskResult?.state === 'COMPLETED' && JSON.stringify(taskResult).includes('OpenCode to Codex result delivered');
+          assert(gotResult, 'OpenCode retrieves the completed Codex result through get_delegation_status');
+        }
+        await codexPeer.stop();
+        await api('DELETE', `/api/terminals/${codexTerminal.data.id}`);
+      }
+
+      fakeCli.ws.send(JSON.stringify({ type: 'input', data: 'env\r' }));
+      const envSeen = await waitFor(() => fakeCli.output.includes(`\"WORKBENCH_AGENT_ID\":\"${terminalId}\"`), 5000);
+      assert(envSeen, `${profileId} receives its WORKBENCH_AGENT_ID through its launch environment`);
+
+      fakeCli.ws.send(JSON.stringify({ type: 'resize', cols: 117, rows: 43 }));
+      const redrawn = await waitFor(() => fakeCli.output.includes('[Resize] 117x43'), 5000);
+      assert(redrawn, `${profileId} fake CLI redraws after a PTY resize`);
+
+      fakeCli.ws.send(JSON.stringify({ type: 'input', data: 'exit 7\r' }));
+      const exited = await waitFor(async () => (await api('GET', '/api/terminals')).data[terminalId]?.status === 'EXITED', 5000);
+      const finalStatus = (await api('GET', '/api/terminals')).data[terminalId];
+      assert(exited && finalStatus.exitCode === 7, `${profileId} propagates fake-CLI exit code 7`);
+      fakeCli.ws.close();
+      const generatedConfigPath = profileId === 'opencode' ? server.terminalManager._openCodeConfigPaths.get(terminalId) : null;
+      await api('DELETE', `/api/terminals/${terminalId}`);
+      if (profileId === 'opencode') {
+        assert(!!generatedConfigPath && !fs.existsSync(generatedConfigPath), 'Closing an exited OpenCode terminal removes its generated MCP config');
+      }
+    }
 
     const plainProbe = await api('POST', '/api/terminals', { profileId: 'plain-probe' });
     const plainTerm = await connectTerminal(port, sessionToken, plainProbe.data.id);
@@ -467,6 +574,10 @@ async function run() {
   } finally {
     for (const c of clients) await c.stop();
     if (server) await server.shutdown();
+    for (const key of PROFILE_OVERRIDE_KEYS) {
+      if (savedProfileOverrides[key] === undefined) delete process.env[key];
+      else process.env[key] = savedProfileOverrides[key];
+    }
     if (tasksBackup) fs.writeFileSync(TASKS_FILE, tasksBackup);
     else if (fs.existsSync(TASKS_FILE)) fs.unlinkSync(TASKS_FILE);
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (e) {}
