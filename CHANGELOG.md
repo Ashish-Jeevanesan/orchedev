@@ -2,6 +2,11 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **More terminal choices.** Open OpenCode and Google Antigravity alongside Claude Code, Gemini CLI, Codex and other terminals. OpenCode can discover peers and delegate work through OrcheDev.
+
 ## [0.10.0] - 2026-12-20
 
 ### Added

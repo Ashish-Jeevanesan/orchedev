@@ -13,7 +13,7 @@ OrcheDev is a local-first, human-supervised orchestration workbench for AI codin
 AI coding agents are powerful, but coordinating several of them safely is hard. OrcheDev gives you a controlled workflow without hiding execution behind background model sessions.
 
 - **Visible execution:** work happens in real interactive CLI sessions that you can watch and type into.
-- **Any terminal:** Claude Code, Gemini CLI, OpenAI Codex CLI, PowerShell, Command Prompt, or your own command, as many as you need.
+- **Any terminal:** Claude Code, Gemini CLI, OpenAI Codex CLI, OpenCode, Google Antigravity, PowerShell, Command Prompt, or your own command, as many as you need. OpenCode can use OrcheDev tools to find peers and delegate work.
 - **Durable work queue:** tasks one agent sends to another are stored on disk and survive restarts.
 - **Saved workspaces:** save a project folder with its open terminals, then reopen it later to get the same terminals and its task history back.
 - **Global skills:** import and review a skill once, approve its exact version, then enable it for Claude Code, Gemini CLI or Codex across workspaces. Personal and hand-edited copies are preserved.
