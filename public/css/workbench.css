@@ -1416,6 +1416,7 @@ body.is-resizing .term-instance-container {
 }
 
 .terminal-tabs {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
@@ -1445,6 +1446,7 @@ body.is-resizing .term-instance-container {
   font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
+  touch-action: pan-y;
   transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-press) var(--ease-out);
 }
 
@@ -1537,6 +1539,46 @@ body.is-resizing .term-instance-container {
 
 .tab-btn-dynamic .tab-label {
   max-width: 140px;
+}
+
+/* Tab drag reorder (public/js/tab_drag.js) */
+.terminal-tabs.tab-drag-active {
+  cursor: grabbing;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.terminal-tabs .tab-btn.tab-dragging {
+  position: relative;
+  z-index: 2;
+  opacity: 0.85;
+  cursor: grabbing;
+  pointer-events: none;
+  transition: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35), inset 0 0 0 1px var(--accent-soft);
+}
+
+.tab-drop-indicator {
+  position: absolute;
+  top: 50%;
+  width: 3px;
+  height: 22px;
+  margin-left: -1.5px;
+  transform: translateY(-50%);
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.tab-drop-indicator[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-tabs .tab-btn.tab-dragging {
+    transition: none;
+  }
 }
 
 .toolbar-divider {

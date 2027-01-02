@@ -5,9 +5,11 @@
 import { dialogService } from './dialog_service.js';
 import { getIcon } from './icons.js';
 import { uiPrefs } from './ui_prefs.js';
+import { installTabDrag } from './tab_drag.js';
 import { formatAgo } from './task_time.js';
 
 const PRIMARY_IDS = ['claude', 'gemini'];
+const ORDER_KEY = 'orchedev.terminalOrder.v1';
 
 const PROFILE_ICONS = {
   claude: 'bot',
@@ -120,6 +122,17 @@ export class TerminalViewController {
   }
 
   init() {
+    this.tabOrder = [];
+    try {
+      const saved = JSON.parse(uiPrefs.getItem(ORDER_KEY));
+      if (Array.isArray(saved)) this.tabOrder = saved.filter(id => typeof id === 'string');
+    } catch { /* Ignore corrupt local preferences. */ }
+    installTabDrag(this.tabsEl, () => {
+      const ids = this._visibleTabs().map(tab => tab.dataset.term);
+      // Keep recent IDs from other workspaces within the 4 KiB preference limit.
+      this.tabOrder = [...new Set([...ids, ...this.tabOrder])].slice(0, 80);
+      uiPrefs.setItem(ORDER_KEY, JSON.stringify(this.tabOrder));
+    });
     for (const id of PRIMARY_IDS) {
       // Keep the legacy tab buttons, but allocate panes and sockets only for
       // terminals reported by the current workspace.
@@ -129,6 +142,21 @@ export class TerminalViewController {
     }
     this.switchTab(null);
     this.loadProfiles();
+  }
+
+  _visibleTabs() {
+    return [...this.tabsEl.querySelectorAll('.tab-btn[data-term]:not([hidden])')];
+  }
+
+  _restoreTabOrder() {
+    if (!this.tabOrder?.length) return;
+    const tabs = this._visibleTabs();
+    const rank = tab => {
+      const index = this.tabOrder.indexOf(tab.dataset.term);
+      return index < 0 ? Infinity : index;
+    };
+    const ordered = [...tabs].sort((a, b) => rank(a) - rank(b));
+    if (ordered.some((tab, i) => tab !== tabs[i])) this.tabsEl.append(...ordered);
   }
 
   _toast(msg, type = 'info') {
@@ -1016,6 +1044,12 @@ export class TerminalViewController {
       }
     }
 
+    // Status updates also arrive while the pointer is previewing a new order.
+    const membership = Object.keys(statuses).sort().join(',');
+    if (membership !== this.tabMembership) {
+      this.tabMembership = membership;
+      this._restoreTabOrder();
+    }
     if (!this.sessions[this.activeTab] && (this.activeTab || Object.keys(this.sessions).length)) {
       this.switchTab(null);
     }

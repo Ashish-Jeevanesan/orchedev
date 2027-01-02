@@ -7,7 +7,8 @@ const HANDLED_KEYS = new Set([
   'orchedev.theme',
   'orchedev.layout.v1',
   'orchedev.notifyApprovals',
-  'orchedev.hint.shiftSelect'
+  'orchedev.hint.shiftSelect',
+  'orchedev.terminalOrder.v1'
 ]);
 
 class UiPrefs {

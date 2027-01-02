@@ -1,14 +1,19 @@
 // server/ui_prefs_store.js
 // BUG-030: UI preferences kept on the server, because the desktop page's origin (and its
-// localStorage) changes at every launch. Only these four keys, each strictly validated when
+// localStorage) changes at every launch. Only these keys, each strictly validated when
 // written AND when read: index.html is served without a token and carries them in a <script>.
 
 export const UI_PREF_KEYS = Object.freeze([
   'orchedev.theme',
   'orchedev.layout.v1',
   'orchedev.notifyApprovals',
-  'orchedev.hint.shiftSelect'
+  'orchedev.hint.shiftSelect',
+  'orchedev.terminalOrder.v1'
 ]);
+
+// Terminal ids (terminal_manager INSTANCE_ID_RE): primaries and instance ids alike.
+const TERMINAL_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const TERMINAL_ORDER_MAX = 100;
 
 export const UI_PREF_MAX_BODY = 4096;
 
@@ -27,6 +32,17 @@ export function validateUiPref(key, value) {
       return value === 'on' || value === 'off' ? value : null;
     case 'orchedev.hint.shiftSelect':
       return value === 'true' ? value : null;
+    case 'orchedev.terminalOrder.v1': {
+      let parsed;
+      try { parsed = JSON.parse(value); } catch { return null; }
+      if (!Array.isArray(parsed) || parsed.length > TERMINAL_ORDER_MAX) return null;
+      const seen = new Set();
+      for (const id of parsed) {
+        if (typeof id !== 'string' || !TERMINAL_ID_RE.test(id) || seen.has(id)) return null;
+        seen.add(id);
+      }
+      return JSON.stringify(parsed);
+    }
     case 'orchedev.layout.v1': {
       let parsed;
       try { parsed = JSON.parse(value); } catch { return null; }
