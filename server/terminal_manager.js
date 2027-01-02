@@ -1504,6 +1504,13 @@ export class TerminalManager {
         );
       }
     } else if (inst.integration === 'opencode') {
+      // BUG-055 (real OpenCode v2.6.7 check): OpenCode v2 keeps config and MCP servers in a
+      // shared background service. That already-running service owns the project's config, so a
+      // terminal process's per-instance OPENCODE_CONFIG / WORKBENCH_* env never reaches it and
+      // the workbench bridge never starts. `--standalone` runs a private in-process server per
+      // terminal that DOES load this config/env; it also gives each OpenCode terminal its own
+      // agent identity and exits with the PTY. Verified end-to-end with the real CLI.
+      if (!args.includes('--standalone')) args.push('--standalone');
       if (connected) {
         const configPath = this._openCodeConfigPath(id);
         const serverName = `orchedev-${id}`;
@@ -1515,6 +1522,11 @@ export class TerminalManager {
                 type: 'local',
                 command: [process.execPath, bridgeScript],
                 cwd: resolvedCwd,
+                // Expose delegate_task / claim_task / ... as native tools instead of Code Mode
+                // wrappers, so the agent calls the same tool names the handoff prompts use.
+                codemode: false,
+                // The workbench bridge speaks the classic MCP handshake; skip the v2 revision probe.
+                protocol: 'legacy',
                 environment: {
                   WORKBENCH_AGENT_ID: '{env:WORKBENCH_AGENT_ID}',
                   WORKBENCH_AGENT_NAME: '{env:WORKBENCH_AGENT_NAME}',
@@ -1524,7 +1536,8 @@ export class TerminalManager {
                   WORKBENCH_PROJECT_CWD: '{env:WORKBENCH_PROJECT_CWD}',
                   ORCHEDEV_INSTANCE_ID: '{env:ORCHEDEV_INSTANCE_ID}'
                 },
-                timeout: MCP_TOOL_TIMEOUT_MS
+                // OpenCode v2 timeout is an object of milliseconds, not a bare number.
+                timeout: { startup: 30000, catalog: 30000, execution: MCP_TOOL_TIMEOUT_MS }
               }
             }
           }

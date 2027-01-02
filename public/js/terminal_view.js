@@ -600,6 +600,7 @@ export class TerminalViewController {
             { value: 'claude', label: 'Claude Code compatible (--mcp-config)' },
             { value: 'gemini', label: 'Gemini CLI compatible (.gemini/settings.json)' },
             { value: 'codex', label: 'Codex CLI compatible (-c mcp_servers.*)' },
+            { value: 'opencode', label: 'OpenCode CLI compatible (--standalone + per-terminal MCP config)' },
             { value: 'env', label: 'Environment variables (WORKBENCH_* for self-configuring tools)' }
           ],
           help: 'Agents with an integration can send and receive human-approved tasks.'

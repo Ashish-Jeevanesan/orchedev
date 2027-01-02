@@ -2,6 +2,14 @@
 
 All notable changes to OrcheDev are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **OpenCode and Google Antigravity terminals.** The New Terminal menu now includes built-in **OpenCode CLI** and **Google Antigravity (`agy`)** profiles, with `WORKBENCH_OPENCODE_BIN` / `WORKBENCH_ANTIGRAVITY_BIN` overrides. Antigravity starts as a generic agent terminal; OpenCode gets the full workbench MCP bridge.
+
+### Fixed
+- **OpenCode terminals now receive the OrcheDev MCP tools (BUG-055).** OpenCode v2 keeps MCP configuration in a shared background service, which ignored the per-terminal `OPENCODE_CONFIG` and agent environment, so an OpenCode terminal could not discover peers or delegate work. Each OpenCode terminal now runs its own `opencode --standalone` private server that loads an OrcheDev-owned per-instance config registering the workbench bridge. The generated entry uses the OpenCode v2 schema: native tool exposure (`codemode: false`), the legacy MCP handshake, and an object-form timeout. The session token stays in the process environment rather than the config file, two OpenCode terminals get distinct agent identities and config files, and the config is removed on shutdown or when an exited terminal is closed.
+
 ## [0.10.0] - 2026-12-20
 
 ### Added

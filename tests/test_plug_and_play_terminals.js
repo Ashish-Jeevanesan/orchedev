@@ -272,6 +272,29 @@ async function run() {
     assert(!path.resolve(ocPath).startsWith(path.resolve(tempWorkspace) + path.sep), 'OpenCode config stays outside the project folder');
     assert(fs.readFileSync(userOpenCodeConfigPath, 'utf8') === userOpenCodeConfig, 'Existing project OpenCode configuration is preserved');
 
+    // BUG-055 real-CLI compatibility (verified against OpenCode v2.6.7): each terminal must run
+    // its own --standalone server so the per-instance OPENCODE_CONFIG / WORKBENCH_* env is honoured,
+    // and the generated MCP entry must match the OpenCode v2 config schema.
+    assert(oc.args.includes('--standalone'),
+      'OpenCode launches with --standalone so its private server loads the per-terminal MCP config');
+    assert(ocServer.codemode === false, 'OpenCode workbench tools are exposed as native MCP tools (codemode:false)');
+    assert(ocServer.protocol === 'legacy', 'OpenCode MCP entry uses the legacy protocol');
+    assert(ocServer.timeout && Number.isInteger(ocServer.timeout.execution) && ocServer.timeout.execution > 0,
+      'OpenCode timeout is a v2 object with an integer execution value');
+    assert(!Number.isInteger(ocServer.timeout), 'OpenCode timeout is not the old bare-number form');
+
+    // A second OpenCode terminal is a separate agent with its own config file and MCP server name.
+    const openCode2 = tm.createInstance({ profileId: 'opencode', label: 'Orion Two' });
+    const oc2 = tm.getTerminalConfig(openCode2.id, tempWorkspace);
+    const oc2Path = oc2.env.OPENCODE_CONFIG;
+    const oc2Json = JSON.parse(fs.readFileSync(oc2Path, 'utf8'));
+    const oc2Server = oc2Json.mcp.servers[`orchedev-${openCode2.id}`];
+    assert(openCode2.id !== openCode.id && oc2Path !== ocPath, 'Two OpenCode terminals get distinct ids and config files');
+    assert(oc2.args.includes('--standalone') && oc2.env.WORKBENCH_AGENT_ID === openCode2.id,
+      'Second OpenCode terminal is standalone with its own agent identity');
+    assert(oc2Server && oc2Server.command[1] === BRIDGE_SCRIPT && oc2Server !== ocServer,
+      'Second OpenCode terminal starts its own workbench bridge entry');
+
     const gem2 = tm.createInstance({ profileId: 'gemini', label: 'Gemini helper' });
     const g2 = tm.getTerminalConfig(gem2.id, tempWorkspace);
     assert(gem2.id === 'gemini-2' && gem2.label === 'Gemini helper', 'gemini-2 created with custom label');
