@@ -13,11 +13,12 @@ import { logger } from './logger.js';
  *  - claude : Claude Code style, gets a per-instance --mcp-config file
  *  - gemini : Gemini CLI style, gets a workspace .gemini/settings.json MCP entry
  *  - codex  : OpenAI Codex CLI style, gets MCP server via `-c mcp_servers.*` overrides
+ *  - opencode : OpenCode V2 config with an OrcheDev-owned local MCP server
  *  - env    : generic tool, receives WORKBENCH_* environment variables to self-configure
  *  - none   : plain terminal (shells), no coordination access at all
  */
-export const INTEGRATIONS = Object.freeze(['claude', 'gemini', 'codex', 'env', 'none']);
-export const AGENT_INTEGRATIONS = Object.freeze(['claude', 'gemini', 'codex', 'env']);
+export const INTEGRATIONS = Object.freeze(['claude', 'gemini', 'codex', 'opencode', 'env', 'none']);
+export const AGENT_INTEGRATIONS = Object.freeze(['claude', 'gemini', 'codex', 'opencode', 'env']);
 
 /** Primary sessions that always exist (backward compatible IDs). */
 export const PRIMARY_TERMINALS = Object.freeze({
@@ -56,6 +57,26 @@ export const BUILTIN_PROFILES = Object.freeze([
     integration: 'codex',
     icon: 'code',
     description: 'Interactive Codex CLI session with workbench MCP tools'
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode CLI',
+    command: 'opencode',
+    commandEnv: 'WORKBENCH_OPENCODE_BIN',
+    args: [],
+    integration: 'opencode',
+    icon: 'code',
+    description: 'Interactive OpenCode CLI session with workbench MCP tools'
+  },
+  {
+    id: 'antigravity',
+    name: 'Google Antigravity CLI',
+    command: 'agy',
+    commandEnv: 'WORKBENCH_ANTIGRAVITY_BIN',
+    args: [],
+    integration: 'env',
+    icon: 'sparkles',
+    description: 'Interactive Google Antigravity CLI session with generic workbench environment variables'
   },
   {
     id: 'powershell',

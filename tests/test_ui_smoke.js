@@ -272,6 +272,46 @@ async function main() {
     tm.resize(codex.id, 169, 59);
     for (let i = 0; i < 80 && !output.includes('SIZE 169x59'); i++) await sleep(50);
     assert(output.includes('SIZE 169x59'), 'Full-screen CLI redraws after saving the workspace');
+    const view = 'window.workbenchApp.terminalView';
+    const middle = await cdp.evalAsync(`${view}.createTerminal('codex', 'Middle')`);
+    const last = await cdp.evalAsync(`${view}.createTerminal('codex', 'Last')`);
+    const order = `[...document.querySelectorAll('#terminal-tabs .tab-btn:not([hidden])')].map(t => t.dataset.term).join(',')`;
+    const original = [codex.id, middle.id, last.id].join(',');
+    const moved = [middle.id, last.id, codex.id].join(',');
+    const running = tm.terminals.get(codex.id);
+    async function dragAcross(from, to, cancel = false, edge = false) {
+      const pos = id => cdp.eval(`(() => {
+        const r = document.getElementById('tab-' + ${JSON.stringify(id)}).getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      const a = await pos(from), b = await pos(to);
+      const mouse = (type, x) => cdp.send('Input.dispatchMouseEvent', {
+        type, x, y: a.y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1
+      });
+      await mouse('mousePressed', a.x);
+      const end = edge ? await cdp.eval("document.querySelector('#terminal-tabs').getBoundingClientRect().right - 3")
+        : b.x + Math.sign(b.x - a.x) * 24;
+      for (let i = 1; i <= 8; i++) await mouse('mouseMoved', a.x + (end - a.x) * i / 8);
+      if (edge) assert(await waitFor("document.querySelector('#terminal-tabs').scrollLeft > 20"),
+        'Holding a tab at the right edge scrolls an overflowing strip');
+      if (cancel) await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+      await mouse('mouseReleased', end);
+      await sleep(250);
+    }
+    await sleep(400);
+    await cdp.eval("document.querySelector('#terminal-tabs').style.maxWidth = '220px'; document.querySelector('#terminal-tabs').scrollLeft = 0");
+    await dragAcross(codex.id, last.id, true, true);
+    await cdp.eval("document.querySelector('#terminal-tabs').style.maxWidth = ''");
+    await dragAcross(codex.id, last.id);
+    assert(await cdp.eval(order) === moved, 'Dragging an inactive tab from first to last reorders it', await cdp.eval(order));
+    assert(await cdp.eval(view + '.activeTab') === last.id && tm.terminals.get(codex.id) === running
+      && running.status === 'RUNNING', 'Drag preserves selection and the running full-screen CLI');
+    await dragAcross(codex.id, middle.id, true);
+    assert(await cdp.eval(order) === moved, 'Escape cancels a drag');
+    await dragAcross(codex.id, middle.id);
+    assert(await cdp.eval(order) === original, 'Dragging back to first restores the original order');
+    await dragAcross(codex.id, last.id);
+    await sleep(400);
     await cdp.eval(`document.getElementById('btn-ws-close').click()`);
     await waitFor(`document.querySelector('#btn-dialog-confirm')?.offsetWidth > 0`);
     await cdp.eval(`document.querySelector('#btn-dialog-confirm').click()`);
@@ -283,6 +323,7 @@ async function main() {
       && document.querySelector('#btn-ws-home').offsetWidth === 0`), 'Home is hidden without an active workspace');
     await cdp.eval(`(() => { const el = document.querySelector('#ws-quick-switch'); el.selectedIndex = 1; el.dispatchEvent(new Event('change')); })()`);
     assert(await waitFor(`!document.querySelector('#workspace-welcome-panel').offsetWidth`), 'Quick list reopens the saved workspace');
+    assert(await waitFor(`${order} === ${JSON.stringify(moved)}`), 'Reopening the workspace restores tab order');
     assert(await cdp.eval("!document.querySelector('#tour-card')"), 'Reopening skips the terminal tour');
     await cdp.eval(`document.getElementById('btn-open-sessions').click()`);
     assert(await waitFor(`document.getElementById('btn-sessions-filter-codex').offsetWidth > 0`),
@@ -334,6 +375,8 @@ async function main() {
     await sleep(800);
 
     const injectedTheme = await cdp.eval(`document.documentElement.dataset.theme`);
+    assert(await cdp.eval(`JSON.parse(window.__ORCHEDEV_UI__['orchedev.terminalOrder.v1']).join(',')`) === moved,
+      'Terminal order survives a server restart on a different port');
     assert(injectedTheme === 'light', `Server injected light theme before paint on new port (got: "${injectedTheme}")`);
 
     const restoredLayout = await cdp.eval(`window.workbenchApp.layout.saved`);

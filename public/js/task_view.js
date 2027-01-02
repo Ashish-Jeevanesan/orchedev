@@ -718,6 +718,7 @@ export class TaskViewController {
     if (agentId === 'gemini') return 'Gemini';
     if (agentId === 'claude') return 'Claude';
     if (agentId === 'user') return 'User';
+    if (agentId === 'opencode' || String(agentId).startsWith('opencode-')) return 'OpenCode';
     return agentId;
   }
 
