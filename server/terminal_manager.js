@@ -221,6 +221,9 @@ export class TerminalManager {
     this.tempDir = tempDir || (isIsolated ? path.join(this.homeDir, 'tmp') : os.tmpdir());
     try { fs.mkdirSync(this.tempDir, { recursive: true }); } catch {}
     this.serverInstanceId = serverInstanceId || null;
+    this._openCodeConfigOwner = serverInstanceId || crypto.randomUUID();
+    this._openCodeConfigPaths = new Map();
+    this._openCodeConfigContents = new Map();
     this.cliOverrides = cliOverrides || null;
     this.projectCwd = cwd;
     this.terminals = new Map(); // id -> terminalRecord (live process state)
@@ -824,6 +827,14 @@ export class TerminalManager {
 
   _claudeSettingsPath(id) {
     return this._claudeTempFile('orchedev_claude_settings', id);
+  }
+
+  _openCodeConfigPath(id) {
+    if (!this._openCodeConfigPaths.has(id)) {
+      this._openCodeConfigPaths.set(id, path.join(this.tempDir,
+        `orchedev_opencode_mcp_config_${id}_${this._openCodeConfigOwner}.json`));
+    }
+    return this._openCodeConfigPaths.get(id);
   }
 
   /** Arguments for the activity/usage relay script (agent_hook.mjs). */
@@ -1492,6 +1503,55 @@ export class TerminalManager {
           '-c', `mcp_servers.workbench.tool_timeout_sec=${Math.round(MCP_TOOL_TIMEOUT_MS / 1000)}`
         );
       }
+    } else if (inst.integration === 'opencode') {
+      if (connected) {
+        const configPath = this._openCodeConfigPath(id);
+        const serverName = `orchedev-${id}`;
+        const bridgeScript = path.join(__serverDir, 'mcp', 'workbench_mcp_bridge.js');
+        const config = {
+          mcp: {
+            servers: {
+              [serverName]: {
+                type: 'local',
+                command: [process.execPath, bridgeScript],
+                cwd: resolvedCwd,
+                environment: {
+                  WORKBENCH_AGENT_ID: '{env:WORKBENCH_AGENT_ID}',
+                  WORKBENCH_AGENT_NAME: '{env:WORKBENCH_AGENT_NAME}',
+                  WORKBENCH_AGENT_ROLE: '{env:WORKBENCH_AGENT_ROLE}',
+                  WORKBENCH_PORT: '{env:WORKBENCH_PORT}',
+                  WORKBENCH_TOKEN: '{env:WORKBENCH_TOKEN}',
+                  WORKBENCH_PROJECT_CWD: '{env:WORKBENCH_PROJECT_CWD}',
+                  ORCHEDEV_INSTANCE_ID: '{env:ORCHEDEV_INSTANCE_ID}'
+                },
+                timeout: MCP_TOOL_TIMEOUT_MS
+              }
+            }
+          }
+        };
+        const contents = JSON.stringify(config, null, 2);
+        try {
+          if (fs.existsSync(configPath)) {
+            if (!this.generatedFiles.has(configPath) || fs.readFileSync(configPath, 'utf8') !== contents) {
+              throw new Error('Refusing to overwrite an existing OpenCode config');
+            }
+          } else {
+            fs.writeFileSync(configPath, contents, { encoding: 'utf8', flag: 'wx' });
+            this.generatedFiles.add(configPath);
+            this._openCodeConfigContents.set(configPath, contents);
+          }
+          env.WORKBENCH_AGENT_ID = id;
+          env.WORKBENCH_AGENT_NAME = inst.name || inst.label || id;
+          env.WORKBENCH_AGENT_ROLE = inst.primary ? 'both' : (inst.role || 'both');
+          env.WORKBENCH_PORT = String(this.workbenchPort);
+          env.WORKBENCH_TOKEN = this.sessionToken;
+          env.WORKBENCH_PROJECT_CWD = resolvedCwd;
+          env.WORKBENCH_MCP_BRIDGE = bridgeScript;
+          env.OPENCODE_CONFIG = configPath;
+        } catch (err) {
+          logger.error('TERMINAL:OPENCODE_CONFIG_ERROR', `Failed to write OpenCode MCP config: ${err.message}`, { terminalId: id, error: err.message });
+        }
+      }
     } else if (inst.integration === 'env') {
       if (connected) {
         env.WORKBENCH_AGENT_ID = id;
@@ -1677,6 +1737,13 @@ export class TerminalManager {
     }
     if (filePath.includes('orchedev_claude_settings')) {
       return this._isOurClaudeSettingsFile(filePath);
+    }
+    if (filePath.includes('orchedev_opencode_mcp_config_')) {
+      try {
+        return this._openCodeConfigContents.get(filePath) === fs.readFileSync(filePath, 'utf8');
+      } catch (e) {
+        return false;
+      }
     }
     return true;
   }
@@ -2428,6 +2495,24 @@ export class TerminalManager {
       this.generatedFiles.delete(configFile);
       return;
     }
+    if (integration === 'opencode') {
+      const configFile = this._openCodeConfigPaths.get(id);
+      if (configFile) {
+        try {
+          const expected = this._openCodeConfigContents.get(configFile);
+          if (expected && fs.existsSync(configFile) && fs.readFileSync(configFile, 'utf8') === expected) {
+            fs.unlinkSync(configFile);
+          }
+        } catch (err) {
+          logger.warn('TERMINAL:CONFIG_CLEANUP_WARN', `Could not clean OpenCode config ${configFile}: ${err.message}`, { error: err.message });
+        }
+        this.generatedFiles.delete(configFile);
+        this.preExistingConfigs.delete(configFile);
+        this._openCodeConfigContents.delete(configFile);
+        this._openCodeConfigPaths.delete(id);
+      }
+      return;
+    }
     if (integration === 'gemini') {
       const serverKey = this._geminiServerName(id);
       const extDir = this._geminiExtensionDir();
@@ -2514,6 +2599,10 @@ export class TerminalManager {
         id,
         pid: term.pid
       });
+    } else {
+      // A CLI may exit on its own before the user closes the terminal. Its owned config
+      // still needs pruning when the exited instance is removed.
+      this._cleanupTerminalConfig(id, instanceId, term.cwd, false);
     }
   }
 
